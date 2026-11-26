@@ -1545,7 +1545,7 @@ an earlier package created says so in brackets.
 | WP-2 Checks and fuzzer | #19–#22; #18 (adds its exports); #5 (adds `fuzz`); #51; #52 | WP-0 | `test_input_checks_invariants.py` and `test_fuzzer.py` pass; shrink cap set |
 | WP-3 Fingerprints and layout | #26; #29; #24 (adds `compute_table_digest`); #53 | WP-0 | `test_hashing_attestation.py` passes |
 | WP-4 Provenance | #27; #54 | WP-0, WP-1 | `test_provenance.py` passes |
-| WP-5 Runner | #30; #5 (adds `run_pipeline`); #48 (adds `published`); #55 | WP-1 to WP-4 | `test_wap_runner.py` passes |
+| WP-5 Runner | #30; #5 (adds `run_pipeline`); #10 (adds the product-name check); #29 (adds the name rule, the flushes and a pointer file per run); #48 (adds `published` and `BAD_PRODUCT_NAMES`); #49 and #53 (add their tests); #55 | WP-1 to WP-4 | `test_wap_runner.py` passes |
 | WP-6 Consumer tools | #31–#36; #5 (adds the four consumer functions); #48 (adds `resign_evidence`); #56–#58 | WP-3, WP-5 | `test_consumer_verifier.py`, `test_replay.py`, `test_trace_report.py` pass |
 | WP-7 CLI, docs, end-to-end | #4; #6; #37; #38; #59 | all | the whole Verification Plan passes |
 
@@ -2617,7 +2617,12 @@ the "Fail closed" rule requires.
     *   WP-5: `published`, session-scoped: one successful `run_pipeline`
         with the fuzzer on and `now=FIXED_NOW`, into a folder from
         `tmp_path_factory`; and `published_copy`, a per-test
-        `shutil.copytree` copy for tests that change files.
+        `shutil.copytree` copy for tests that change files. Both return a
+        `PublishedProduct`: the root, the `RunResult` and the key ID, with
+        properties for the paths under the root. A copy's `RunResult`
+        still names the session's folder. `BAD_PRODUCT_NAMES` lists the
+        names #49 and #53 test, such as `../escape`, `..`, an absolute
+        path, 129 characters, a NUL and a trailing newline.
     *   WP-6: `resign_evidence(evidence_path, mutate, private_key_path) -> None`
         loads the file as JSON, calls `mutate(payload)` on the payload dict,
         signs the result with `canonical_payload_bytes` and the given key,
@@ -2762,18 +2767,29 @@ the "Fail closed" rule requires.
 
 *   **Type / Scope**: Integration tests, WP-5.
 *   **Proposed Changes**: A static failure and a fuzz failure each leave no
-    `runs/`, no `CURRENT` and no staging folder. A failing input check or
-    invariant leaves `failed_evidence.json` in staging, with `CURRENT` and
-    earlier runs unchanged. A check patched to raise gives `audit_failed`, not
-    a publish. A success creates the run folder with three files, points
-    `CURRENT` at it, and produces evidence that `verify_dataset` accepts, with
-    fingerprints matching the files. A second success moves `CURRENT` and
-    leaves the first run intact. Two runs on the same inputs give identical
-    output and provenance fingerprints. Inside a temporary git repository the evidence records the
-    commit, and `git_dirty` turns true after the SQL is edited without
-    committing. Outside a repository both fields are `null` and the run still
-    publishes. The published output equals the output of the unmodified SQL.
-    A missing private key raises `KeyFileError` before anything is written.
+    `runs/`, no `CURRENT` and no staging folder. A failing input check, a SQL
+    error, a failing invariant or a failing provenance check leaves
+    `failed_evidence.json` in staging, with `CURRENT` and earlier runs
+    unchanged. A check patched to raise, or an unreadable input, gives
+    `audit_failed`, not a publish. A success creates the run folder with
+    three files and points `CURRENT` at it. Its evidence verifies with the
+    producer's key through `verify_bundle_signature`, with fingerprints
+    matching the files; WP-6 adds the assertion that `verify_dataset`
+    accepts it. A second success moves `CURRENT` and leaves the first run
+    intact. Two runs on the same inputs give identical output and provenance
+    fingerprints. Inside a temporary git repository the evidence records the
+    commit, and `git_dirty` turns true after the SQL, the contract, the
+    reference SQL or the ODCS file is edited without committing, stays true
+    once staged, and turns false once committed. Untracked and ignored SQL
+    is dirty. Outside a repository, in one without commits, and when git is
+    missing, fails or hangs, both fields are `null` and the run still
+    publishes. A planted fsmonitor command, filter driver or partial-clone
+    remote never runs, though a plain git command runs it. The published
+    output equals the output of the unmodified SQL. A missing private key
+    (`KeyFileError`), the product name `../escape` (`ContractError`) and a
+    `now` without a time zone (`VerieltError`) each raise before anything is
+    written. A `now` in another zone is recorded in UTC. A `TIMESTAMP_S`
+    output column fails `output_types` on the file read back.
 
 #### 56. `./tests/test_consumer_verifier.py` (Create)
 
