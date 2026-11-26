@@ -195,7 +195,9 @@ evidence about itself.
 
 ## Open Questions
 
-None open. Q1–Q15 were settled while drafting, and Q16 after WP-4; see
+Whether v1 should promise that a published run survives power loss on macOS
+is open; see Layer 3c, "Known limits". Q1 to Q15 were settled while drafting,
+and Q16 after WP-4; see
 "Decisions" at the end of
 the Technical Plan. One fact had to be measured, not decided: the shrink cap
 that gets the fan-out witness to 4 rows (Q14). WP-2 measured it, and
@@ -981,13 +983,36 @@ run_fuzzer=True, fuzz_cases=50, seed=42, now=None) -> RunResult`.**
 
 A reader resolves `CURRENT` once and then reads only inside that run folder,
 and published run folders never change, so a reader never sees a mix of runs.
-Rolling back means pointing `CURRENT` at an earlier run ID. Each step of
-step 7 reaches the disk before the next starts, so after a crash `CURRENT`
-never names a run whose files are missing. Each run writes its own pointer
-file, so two runs that publish at once never write the same file, and the
-last `os.replace` wins. If the pointer write or the swap fails, `promote`
-deletes the pointer file and raises, and `CURRENT` keeps naming the
-previous run.
+Rolling back means pointing `CURRENT` at an earlier run ID. Step 7 flushes
+each change to disk before the next starts, so after a crash `CURRENT`
+never names a run whose files are missing (but see Known limits for
+macOS). Each run writes its own pointer file, so two runs that publish at
+once never write the same file, and the last `os.replace` wins. If the
+pointer write or the swap fails, `promote` deletes the pointer file and
+raises, and `CURRENT` keeps naming the previous run.
+
+**Known limits.** The first two cases were run through `run_pipeline` on
+main.
+
+*   SQL that gives a `TIMESTAMP_S` output column cannot publish. Parquet has
+    no seconds unit, so pyarrow writes the column in milliseconds. The run
+    then fails the `provenance` check, since the instrumented copy's column
+    stays `TIMESTAMP_S` and the file's does not. A contract that declares
+    `TIMESTAMP_S` also fails `output_types`, with
+    `<column> is TIMESTAMP_MS, declared TIMESTAMP_S`. Do not declare
+    `TIMESTAMP_S`. Cast the column to `TIMESTAMP_MS` or `TIMESTAMP` in the
+    SQL and declare that type; both publish.
+*   A failed `CURRENT` swap leaves a signed run in `runs/` that `CURRENT`
+    does not name, since the rename came first. With `os.replace` made to
+    fail on a second run, `run_pipeline` raised `OSError`, `runs/` held both
+    runs, `CURRENT` named the first, and the unnamed run's evidence verified
+    with the producer key. Readers go through `CURRENT`, so they never see
+    that run, but it stays on disk.
+*   On macOS, `os.fsync` passes the data to the drive but does not flush the
+    drive's own cache (`man 2 fsync`). `fcntl.F_FULLFSYNC` does, and
+    `promote` does not call it. So on macOS the flush order does not
+    promise that a published run survives power loss. Whether v1 should
+    promise it is open (see Open Questions).
 
 ### Layer 4: Consumer tools (`consumer/`)
 
