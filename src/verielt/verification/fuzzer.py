@@ -35,6 +35,8 @@ from verielt.verification.strategies import (
 )
 
 MAX_SHRINK_RUNS = 500
+# find gives up after this many cases for each database num_cases asks it to check.
+SEARCH_BUDGET = 10
 
 
 @dataclass(frozen=True)
@@ -43,9 +45,18 @@ class _Case:
     failures: list[CheckResult]
 
 
+class _Enough(BaseException):
+    """Ends find once num_cases databases have reached the SQL.
+
+    Hypothesis lets a BaseException other than SystemExit and GeneratorExit through, as it
+    does KeyboardInterrupt, so find stops instead of reading this as a failure.
+    """
+
+
 @dataclass
 class _Search:
     run_case: Callable[[Database], _Case]
+    num_cases: int
     max_shrink_runs: int
     results: dict[str, bool] = field(default_factory=dict)
     examples_run: int = 0
@@ -57,7 +68,7 @@ class _Search:
     def checked(self) -> int:
         return self.examples_run - self.discarded
 
-    def condition(self, database: Database) -> bool:
+    def fails(self, database: Database) -> bool:
         key = json.dumps(database, sort_keys=True, default=str)
         # The cache answers before the cap can: Hypothesis replays the example it settles on,
         # and a "no" for a case that failed earlier makes find raise FlakyFailure.
@@ -74,6 +85,16 @@ class _Search:
         self.failed = self.failed or bool(case.failures)
         return bool(case.failures)
 
+    def condition(self, database: Database) -> bool:
+        failed = self.fails(database)
+        # Hypothesis counts repeats and discards toward max_examples, so the search counts
+        # checked databases and stops itself. Marking repeats invalid with assume would give a
+        # database two answers, and find raises FlakyFailure when shrinking re-runs a case and
+        # gets the other one.
+        if not self.failed and self.checked >= self.num_cases:
+            raise _Enough
+        return failed
+
 
 def fuzz(
     contract: LoadedContract,
@@ -87,11 +108,11 @@ def fuzz(
     with connect() as conn:
         lock_down(conn)
         run_case = partial(_run_case, conn, contract, sql, schemas)
-        search = _Search(run_case, max_shrink_runs)
-        forced = (database for database in forced_cases(contract) if search.condition(database))
+        search = _Search(run_case, num_cases, max_shrink_runs)
+        forced = (database for database in forced_cases(contract) if search.fails(database))
         example = next(forced, None)
-        if example is None:
-            example = _find(strategy, search, num_cases, seed)
+        if example is None and search.checked < num_cases:
+            example = _find(strategy, search, seed)
         witness = None if example is None else _witness(conn, contract, run_case(example))
     return FuzzResult(
         passed=witness is None,
@@ -135,11 +156,10 @@ def forced_cases(contract: LoadedContract) -> list[Database]:
 def _find(
     strategy: hypothesis.strategies.SearchStrategy[Database],
     search: _Search,
-    num_cases: int,
     seed: int,
 ) -> Database | None:
     search_settings = settings(
-        max_examples=num_cases,
+        max_examples=SEARCH_BUDGET * search.num_cases,
         database=None,
         deadline=None,
         phases=[Phase.generate, Phase.shrink],
@@ -153,7 +173,7 @@ def _find(
         return find(
             strategy, search.condition, settings=search_settings, random=random.Random(seed)
         )
-    except NoSuchExample:
+    except (NoSuchExample, _Enough):
         return None
 
 
