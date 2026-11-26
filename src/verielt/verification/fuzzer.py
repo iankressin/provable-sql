@@ -63,6 +63,7 @@ class _Search:
     discarded: int = 0
     shrink_runs: int = 0
     failed: bool = False
+    errored: bool = False
 
     @property
     def checked(self) -> int:
@@ -78,7 +79,12 @@ class _Search:
             if self.shrink_runs >= self.max_shrink_runs:
                 return False
             self.shrink_runs += 1
-        case = self.run_case(database)
+        try:
+            case = self.run_case(database)
+        except Exception:
+            # find shrinks an error as it does a failure, and then raises it.
+            self.errored = True
+            raise
         self.examples_run += 1
         self.discarded += case.reached == "assumptions"
         self.results[key] = bool(case.failures)
@@ -91,7 +97,7 @@ class _Search:
         # checked databases and stops itself. Marking repeats invalid with assume would give a
         # database two answers, and find raises FlakyFailure when shrinking re-runs a case and
         # gets the other one.
-        if not self.failed and self.checked >= self.num_cases:
+        if not (self.failed or self.errored) and self.checked >= self.num_cases:
             raise _Enough
         return failed
 

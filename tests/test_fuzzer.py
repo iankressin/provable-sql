@@ -319,6 +319,24 @@ def test_run_whose_every_case_breaks_an_assumption_passes_with_none_checked(
     assert (result.passed, result.checked, result.discarded) == (True, 0, 5)
 
 
+def test_error_on_some_generated_databases_is_raised(
+    corrected: LoadedContract, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_case = fuzzer._run_case
+
+    def run_case_that_errors_on_three_orders(*args: Any) -> Any:
+        if len(args[-1]["orders"]) >= 3:
+            raise ContractError("assumption refunds_within_order: cannot run")
+        return run_case(*args)
+
+    monkeypatch.setattr(fuzzer, "_run_case", run_case_that_errors_on_three_orders)
+
+    # find shrinks the error, and the smaller databases it tries pass. They must not reach
+    # num_cases and end the search as a pass.
+    with pytest.raises(ContractError, match="refunds_within_order: cannot run"):
+        fuzz(corrected, corrected.sql_text, num_cases=20)
+
+
 def test_same_seed_gives_an_identical_result(
     fanout: LoadedContract, fanout_result: FuzzResult
 ) -> None:
