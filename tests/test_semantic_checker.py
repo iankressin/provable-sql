@@ -207,6 +207,82 @@ def test_sem003_off_when_fanout_allowed(contract: DataProductContract) -> None:
     assert rule_ids(with_flags(contract, allow_fanout=True), sql) == []
 
 
+JOINED = (
+    "WITH joined AS ("
+    "SELECT o.order_date, o.gross_amount * o.fx_rate AS usd, r.refund_amount "
+    f"FROM orders o {FANOUT})"
+)
+NET_REVENUE = (
+    JOINED + " SELECT order_date, SUM(usd) AS gross_revenue, "
+    "SUM(refund_amount) AS total_refunds, SUM(usd) - SUM(refund_amount) AS net_revenue "
+    "FROM joined GROUP BY order_date"
+)
+PER_ORDER = (
+    "WITH per_order AS ("
+    "SELECT o.order_id, o.order_date, o.gross_amount * o.fx_rate AS usd, "
+    f"SUM(r.refund_amount) AS refunded FROM orders o {FANOUT} "
+    "GROUP BY o.order_id, o.order_date, o.gross_amount, o.fx_rate) "
+)
+REFUNDED_ORDERS = (
+    "WITH refunded AS ("
+    "SELECT DISTINCT o.order_id, o.order_date, o.gross_amount * o.fx_rate AS usd "
+    f"FROM orders o {FANOUT}) "
+)
+
+
+def outer(amount: str, source: str = "joined") -> str:
+    return f"SELECT order_date, {amount} AS amount FROM {source} GROUP BY order_date"
+
+
+def test_sem003_reports_a_join_repeated_in_an_earlier_scope(example: DataProductContract) -> None:
+    result = check_sql(example, NET_REVENUE)
+
+    assert [(item.rule_id, item.sql_snippet) for item in result.violations] == [
+        (SEM003, "JOIN refunds AS r ON r.order_id = o.order_id")
+    ]
+
+
+def test_sem003_across_scopes_off_when_fanout_allowed(example: DataProductContract) -> None:
+    assert rule_ids(with_flags(example, allow_fanout=True), NET_REVENUE) == []
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        (
+            JOINED + ", kept AS (SELECT order_date, usd FROM joined) " + outer("SUM(usd)", "kept"),
+            [SEM003],
+        ),
+        (JOINED + " " + outer("COUNT(*)"), [SEM003]),
+        (
+            JOINED
+            + ", ranked AS (SELECT order_date, usd, MIN(usd) OVER (PARTITION BY order_date) AS low "
+            "FROM joined) " + outer("SUM(usd)", "ranked"),
+            [SEM003],
+        ),
+        (JOINED + " " + outer("SUM(refund_amount)"), []),
+        (JOINED + " " + outer("MIN(usd)"), []),
+        (JOINED + " " + outer("COUNT(DISTINCT refund_amount)"), []),
+        (PER_ORDER + outer("SUM(usd - refunded)", "per_order"), []),
+        (REFUNDED_ORDERS + outer("SUM(usd)", "refunded"), []),
+    ],
+    ids=[
+        "two-levels",
+        "count-star",
+        "through-window",
+        "sum-refund-amounts",
+        "min",
+        "count-distinct",
+        "grouped-per-order",
+        "distinct",
+    ],
+)
+def test_sem003_unsafe_join_fanout_across_scopes(
+    contract: DataProductContract, sql: str, expected: list[str]
+) -> None:
+    assert rule_ids(contract, sql) == expected
+
+
 @pytest.mark.parametrize(
     ("joined", "expected"),
     [
