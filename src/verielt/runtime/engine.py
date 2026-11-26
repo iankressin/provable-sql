@@ -107,6 +107,11 @@ def run_into(conn: duckdb.DuckDBPyConnection, sql: str, table: str) -> None:
     conn.register(table, conn.sql(sql).to_arrow_table())
 
 
+def query(conn: duckdb.DuckDBPyConnection, sql: str) -> list[tuple[Any, ...]]:
+    check_contract_sql(conn, sql)
+    return conn.execute(sql).fetchall()
+
+
 def fetch_arrow(conn: duckdb.DuckDBPyConnection, table: str) -> pa.Table:
     return conn.sql(f"SELECT * FROM {quote_identifier(table)}").to_arrow_table()
 
