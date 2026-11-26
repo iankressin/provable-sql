@@ -11,6 +11,7 @@ from hypothesis import HealthCheck, Phase, given, seed, settings
 from verielt import load_contract
 from verielt.contracts import LoadedContract
 from verielt.errors import ContractError
+from verielt.results import CounterexampleWitness, FuzzResult
 from verielt.verification import fuzz
 from verielt.verification.strategies import Database, database_strategy
 
@@ -69,16 +70,39 @@ def fanout() -> LoadedContract:
     return example_contract("buggy_fanout.sql")
 
 
-def test_fanout_sql_fails_with_a_witness_of_at_most_four_rows(fanout: LoadedContract) -> None:
-    result = fuzz(fanout, fanout.sql_text)
+@pytest.fixture(scope="module")
+def fanout_result(fanout: LoadedContract) -> FuzzResult:
+    return fuzz(fanout, fanout.sql_text)
 
-    assert not result.passed
-    assert result.witness is not None
-    orders, refunds = result.witness.inputs["orders"], result.witness.inputs["refunds"]
+
+@pytest.fixture(scope="module")
+def witness(fanout_result: FuzzResult) -> CounterexampleWitness:
+    assert fanout_result.witness is not None
+    return fanout_result.witness
+
+
+def test_fanout_sql_fails_with_a_witness_of_at_most_four_rows(
+    fanout_result: FuzzResult, witness: CounterexampleWitness
+) -> None:
+    assert not fanout_result.passed
+    orders, refunds = witness.inputs["orders"], witness.inputs["refunds"]
     assert len(orders) == 1
     assert len(refunds) >= 2
     assert len(orders) + len(refunds) <= 4
-    assert "inv_money_conservation" in {failure.id for failure in result.witness.failures}
+    assert "inv_money_conservation" in {failure.id for failure in witness.failures}
+
+
+def test_fanout_witness_reads_in_small_whole_numbers(witness: CounterexampleWitness) -> None:
+    amounts = [
+        *(
+            order[name]
+            for order in witness.inputs["orders"]
+            for name in ("gross_amount", "fx_rate")
+        ),
+        *(refund["refund_amount"] for refund in witness.inputs["refunds"]),
+    ]
+
+    assert [amount for amount in amounts if not (amount.is_integer() and 0 <= amount <= 10)] == []
 
 
 @pytest.mark.perf

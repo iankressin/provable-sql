@@ -60,6 +60,7 @@ class Interval:
 
 
 EVERY_NUMBER = Interval()
+SMALL = Interval(Decimal(-10), Decimal(10))
 # A per-row check of the form `column > 5` narrows the column to the values that pass it.
 NARROWINGS: Mapping[type, Callable[[Decimal], Interval]] = {
     exp.GT: lambda number: Interval(low=number, low_open=True),
@@ -81,6 +82,13 @@ class Domain:
     forced: Any
 
 
+def _small_whole_numbers(
+    allowed: Interval, convert: Callable[[int], Any]
+) -> list[st.SearchStrategy[Any]]:
+    whole = SMALL.within(allowed).multiples(Decimal(1))
+    return [st.integers(whole[0], whole[-1]).map(convert)] if whole else []
+
+
 def _double(outer: Interval, pool: Sequence[float], checked: Interval) -> Domain:
     allowed = outer.within(checked)
     if allowed.low > allowed.high or (
@@ -97,32 +105,38 @@ def _double(outer: Interval, pool: Sequence[float], checked: Interval) -> Domain
         allow_infinity=False,
     )
     pooled = [st.sampled_from(in_pool)] if in_pool else []
-    return Domain(st.one_of(*pooled, floats), 1.0)
+    return Domain(st.one_of(*_small_whole_numbers(allowed, float), *pooled, floats), 1.0)
 
 
 def _decimal(checked: Interval, precision: int, scale: int) -> Domain:
     quantum = Decimal(10) ** -scale
     bound = min(Decimal(10) ** 6, Decimal(10) ** (precision - scale) - quantum)
-    grid = Interval(-bound, bound).within(checked).multiples(quantum)
+    allowed = Interval(-bound, bound).within(checked)
+    grid = allowed.multiples(quantum)
     if not grid:
         raise ContractError(NO_VALUES)
     decimals = st.decimals(
         grid[0] * quantum, grid[-1] * quantum, places=scale, allow_nan=False, allow_infinity=False
     )
-    return Domain(decimals, min(Decimal(1), bound))
+    small = _small_whole_numbers(allowed, lambda number: Decimal(number).quantize(quantum))
+    return Domain(st.one_of(*small, decimals), min(Decimal(1), bound))
 
 
 def _integer(checked: Interval) -> Domain:
-    whole = Interval(Decimal(-1_000_000), Decimal(1_000_000)).within(checked).multiples(Decimal(1))
+    allowed = Interval(Decimal(-1_000_000), Decimal(1_000_000)).within(checked)
+    whole = allowed.multiples(Decimal(1))
     if not whole:
         raise ContractError(NO_VALUES)
-    return Domain(st.integers(whole[0], whole[-1]), 1)
+    integers = st.integers(whole[0], whole[-1])
+    return Domain(st.one_of(*_small_whole_numbers(allowed, int), integers), 1)
 
 
 def _fixed(values: st.SearchStrategy[Any], forced: Any) -> Callable[[Interval], Domain]:
     return lambda _checked: Domain(values, forced)
 
 
+# Small whole numbers come first in each numeric domain, so a witness shrinks to an order of
+# 1.0 with refunds of 1.0 and not to the pool's 1e6 and 1e-9.
 DOMAINS: Mapping[tuple[str, Role], Callable[..., Domain]] = {
     ("DOUBLE", None): partial(
         _double, Interval(Decimal(-1_000_000), Decimal(1_000_000)), [0.0, -0.01, 1e-9, 1e6]
