@@ -135,6 +135,16 @@ SAME = [
         one_column(pa.array([[1, None]], pa.large_list(pa.field("element", pa.int32())))),
         id="list versus large_list with another field name",
     ),
+    pytest.param(
+        one_column(pa.array([Decimal("1.50"), None], pa.decimal128(9, 2))),
+        one_column(pa.array([Decimal("1.50"), None], pa.decimal32(9, 2))),
+        id="decimal128 versus decimal32",
+    ),
+    pytest.param(
+        one_column(pa.array([Decimal("1.50"), None], pa.decimal128(10, 2))),
+        one_column(pa.array([Decimal("1.50"), None], pa.decimal256(10, 2))),
+        id="decimal128 versus decimal256",
+    ),
 ]
 
 DIFFERENT = [

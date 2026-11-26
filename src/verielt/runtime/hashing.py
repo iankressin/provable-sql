@@ -52,6 +52,9 @@ def fold_type(arrow_type: pa.DataType) -> pa.DataType:
         return fold_type(arrow_type.value_type)
     if arrow_type.id in _LIST_IDS:
         return pa.list_(fold_type(arrow_type.value_type))
+    # Parquet stores a decimal's precision and scale, not its Arrow width.
+    if pa.types.is_decimal(arrow_type) and arrow_type.precision <= _DECIMAL128_PRECISION:
+        return pa.decimal128(arrow_type.precision, arrow_type.scale)
     return _FOLDED.get(arrow_type.id, arrow_type)
 
 
@@ -150,6 +153,7 @@ _INTEGERS = (
     *(pa.uint8(), pa.uint16(), pa.uint32(), pa.uint64()),
 )
 _DECIMALS = (pa.decimal32(1), pa.decimal64(1), pa.decimal128(1), pa.decimal256(1))
+_DECIMAL128_PRECISION = 38
 
 _ENCODERS: dict[int, CellEncoder] = {
     **{t.id: _each(_integer_text) for t in _INTEGERS},
