@@ -1,6 +1,7 @@
 import hashlib
 import os
 import platform
+import shutil
 import subprocess
 import time
 from datetime import datetime, timedelta, timezone
@@ -579,6 +580,31 @@ def test_git_dirty_turns_true_after_an_uncommitted_edit(
     assert (env.git_commit, env.git_dirty) == (git(repo, "rev-parse", "HEAD"), True)
 
 
+def test_git_dirty_stays_true_when_staged_and_turns_false_once_committed(
+    repo: Path, keys: KeyInfo
+) -> None:
+    with (repo / "models" / "mart_daily_revenue.sql").open("a", encoding="utf-8") as handle:
+        handle.write("\n-- edited\n")
+    git(repo, "add", "models/mart_daily_revenue.sql")
+
+    staged = run_env(repo / "contract.yaml", keys)
+    git(repo, "commit", "-q", "-m", "edit")
+    committed = run_env(repo / "contract.yaml", keys)
+
+    assert staged.git_dirty is True
+    assert (committed.git_commit, committed.git_dirty) == (git(repo, "rev-parse", "HEAD"), False)
+    assert committed.git_commit != staged.git_commit
+
+
+def test_git_dirty_is_true_for_an_untracked_reference_sql_file(repo: Path, keys: KeyInfo) -> None:
+    git(repo, "rm", "-q", "--cached", "models/ref_daily_revenue.sql")
+    git(repo, "commit", "-q", "-m", "untrack the reference SQL")
+
+    env = run_env(repo / "contract.yaml", keys)
+
+    assert (env.git_commit, env.git_dirty) == (git(repo, "rev-parse", "HEAD"), True)
+
+
 @pytest.mark.parametrize("ignored", [False, True], ids=["untracked", "ignored"])
 def test_git_dirty_is_true_for_sql_that_no_commit_holds(
     repo: Path, keys: KeyInfo, ignored: bool
@@ -648,15 +674,16 @@ def test_git_never_runs_the_fsmonitor_command_a_repository_names(
     assert marker.exists(), "a plain git status runs the planted command"
 
 
+@pytest.mark.parametrize("attributes", [".gitattributes", ".git/info/attributes"])
 @pytest.mark.parametrize("setting", ["clean", "process"])
 def test_git_never_runs_a_filter_driver_a_repository_names(
-    repo: Path, keys: KeyInfo, tmp_path: Path, setting: str
+    repo: Path, keys: KeyInfo, tmp_path: Path, setting: str, attributes: str
 ) -> None:
     marker = tmp_path / "filter_ran"
     driver = shell_script(tmp_path / "filter", f"touch '{marker}'\ncat")
-    git(repo, "config", f"filter.planted.{setting}", str(driver))
-    (repo / ".git" / "info").mkdir(exist_ok=True)
-    (repo / ".git" / "info" / "attributes").write_text("*.sql filter=planted\n", encoding="utf-8")
+    git(repo, "config", f"filter.evil.{setting}", str(driver))
+    (repo / attributes).parent.mkdir(exist_ok=True)
+    (repo / attributes).write_text("* filter=evil\n", encoding="utf-8")
     # Same bytes, newer time: git must read the file, through its filter, to compare it.
     sql = repo / "models" / "mart_daily_revenue.sql"
     times = sql.stat()
@@ -667,9 +694,30 @@ def test_git_never_runs_a_filter_driver_a_repository_names(
 
     assert not marker.exists()
     assert (env.git_commit, env.git_dirty) == (git(repo, "rev-parse", "HEAD"), False)
-    assert (repo / ".git" / "index").read_bytes() == index, "status must not rewrite the index"
+    assert (repo / ".git" / "index").read_bytes() == index, "git must not rewrite the index"
     plain_git_status(repo)
     assert marker.exists(), "a plain git status runs the planted driver"
+
+
+def test_git_never_fetches_through_a_remote_a_partial_clone_names(
+    repo: Path, keys: KeyInfo, tmp_path: Path
+) -> None:
+    git(repo, "config", "uploadpack.allowFilter", "true")
+    partial = tmp_path / "partial"
+    git(tmp_path, "clone", "-q", "--no-checkout", "--filter=tree:0", f"file://{repo}", str(partial))
+    shutil.copytree(repo, partial, ignore=shutil.ignore_patterns(".git"), dirs_exist_ok=True)
+    marker = tmp_path / "fetch_ran"
+    remote = shell_script(tmp_path / "remote", f"touch '{marker}'\nexit 1")
+    git(partial, "config", "remote.origin.url", f"ext::{remote}")
+    git(partial, "config", "protocol.ext.allow", "always")
+
+    env = run_env(partial / "contract.yaml", keys)
+
+    assert not marker.exists()
+    # The clone holds no trees, so without a fetch HEAD's files cannot be compared.
+    assert (env.git_commit, env.git_dirty) == (None, None)
+    subprocess.run(["git", "ls-tree", "HEAD"], cwd=partial, capture_output=True, timeout=5)
+    assert marker.exists(), "a plain git ls-tree fetches through the planted remote"
 
 
 @pytest.mark.parametrize("script", ["exit 1", "exec sleep 5"], ids=["fails", "hangs"])

@@ -48,18 +48,16 @@ FailedStage = AuditStage | Literal["exception"]
 
 FAILED_EVIDENCE = "failed_evidence.json"
 GIT_TIMEOUT_SECONDS = 5.0
-# The SQL's folder may hold a .git that someone else made, such as one in an extracted archive.
-# Its config can name commands for git to run, so every call turns those settings off.
-_SAFE_GIT = (
-    "--no-pager",
-    "--no-optional-locks",
-    "-c",
-    "core.fsmonitor=false",
-    "-c",
-    f"core.hooksPath={os.devnull}",
-    "-c",
-    "core.untrackedCache=false",
-)
+# The SQL's folder may hold a .git that someone else made, such as one in an extracted archive,
+# and its config can name commands. So git_state runs only commands that read objects, never
+# status, and every call turns off the fsmonitor and any transport a lazy fetch could start.
+_SAFE_GIT = ("--no-lazy-fetch", "-c", "core.fsmonitor=false")
+_SAFE_GIT_ENV = {
+    "GIT_NO_LAZY_FETCH": "1",
+    "GIT_ALLOW_PROTOCOL": "none",
+    "GIT_TERMINAL_PROMPT": "0",
+    "GIT_OPTIONAL_LOCKS": "0",
+}
 _UTC_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 
@@ -300,9 +298,12 @@ def _execution_env(git_commit: str | None, git_dirty: bool | None) -> ExecutionE
 
 
 def git_state(loaded: LoadedContract, contract_path: Path) -> tuple[str | None, bool | None]:
-    """HEAD of the SQL file's work tree, and whether the SQL or a contract file differs from it.
+    """HEAD of the SQL file's work tree, and whether a watched file differs from HEAD.
 
-    Information only, so any git problem gives (None, None) and never fails a run.
+    The watched files are the SQL, the contract and the files the contract names. One is dirty
+    when HEAD lacks it or holds other bytes. The bytes are hashed with no filter, so a file that
+    only line-ending conversion changes counts as dirty where git status would not: this errs
+    toward dirty. Information only, so any git problem gives (None, None) and never fails a run.
     """
     spec = loaded.spec
     tables = [*spec.inputs.values(), spec.output]
@@ -321,52 +322,33 @@ def git_state(loaded: LoadedContract, contract_path: Path) -> tuple[str | None, 
     ]
     folder = loaded.sql_path.parent
     try:
-        commit = _git(folder, "rev-parse", "--verify", "HEAD").decode("ascii").strip()
-        # --ignored: an ignored file is in no commit, so HEAD cannot find it either.
-        changes = _git(
-            folder,
-            *_filter_drivers_off(folder),
-            "status",
-            "--porcelain",
-            "--untracked-files=all",
-            "--ignored",
-            "--ignore-submodules=all",
-            "--",
-            *map(str, files),
-        )
+        commit = _git(folder, "rev-parse", "--verify", "HEAD")
+        # Every file is checked, so a failing call anywhere gives null, not a partial answer.
+        differs = [_head_blob(folder, path) != _working_blob(folder, path) for path in files]
     except (OSError, ValueError, subprocess.SubprocessError):
         return None, None
-    return commit, bool(changes.strip())
+    return commit, any(differs)
 
 
-def _filter_drivers_off(folder: Path) -> list[str]:
-    """Blanks every configured filter driver: status reads a changed file through its driver."""
-    try:
-        listed = _git(folder, "config", "-z", "--name-only", "--get-regexp", r"^filter\.")
-    except subprocess.CalledProcessError as exc:
-        if exc.returncode != 1:  # 1 means no key matched
-            raise
-        return []
-    drivers = {os.fsdecode(key).rpartition(".")[0] for key in listed.split(b"\0") if key}
-    if any("=" in driver for driver in drivers):
-        raise ValueError("git -c cannot name a filter driver that holds '='")
-    return [
-        option
-        for driver in sorted(drivers)
-        for setting in ("clean", "smudge", "process")
-        for option in ("-c", f"{driver}.{setting}=")
-    ]
+def _head_blob(folder: Path, path: Path) -> str:
+    """The object ID HEAD holds at path, or an empty string when HEAD has nothing there."""
+    return _git(folder, "ls-tree", "--format=%(objectname)", "HEAD", "--", str(path))
 
 
-def _git(folder: Path, *args: str) -> bytes:
+def _working_blob(folder: Path, path: Path) -> str:
+    return _git(folder, "hash-object", "--no-filters", "--", str(path))
+
+
+def _git(folder: Path, *args: str) -> str:
     completed = subprocess.run(
         ["git", *_SAFE_GIT, *args],
         cwd=folder,
+        env={**os.environ, **_SAFE_GIT_ENV},
         capture_output=True,
         check=True,
         timeout=GIT_TIMEOUT_SECONDS,
     )
-    return completed.stdout
+    return completed.stdout.decode("ascii").strip()
 
 
 def _utc_timestamp(now: datetime | None) -> str:
