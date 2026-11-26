@@ -8,12 +8,14 @@ import pytest
 import yaml
 
 from verielt import load_contract, load_policy, write_policy
-from verielt.contracts import Requirements
+from verielt.contracts import DataProductContract, Requirements
 from verielt.errors import ContractError, PolicyError
 from verielt.runtime.attestation import KeyInfo
+from verielt.runtime.engine import connect, create_tables, normalize_type
 
 Change = Callable[[dict[str, Any]], None]
 INVARIANT_IDS = ["inv_money_conservation", "inv_non_negative_gross", "inv_reference_equivalence"]
+INJECTED_TYPE = "INTEGER)); SELECT 42; SELECT typeof(CAST(NULL AS INTEGER"
 
 
 def edit_yaml(path: Path, change: Change) -> None:
@@ -158,6 +160,12 @@ LOAD_ERRORS = [
         id="non-identifier input name",
     ),
     pytest.param(
+        lambda c: column(c, "orders", "order_date").update(type=INJECTED_TYPE),
+        "inputs.orders.columns.order_date.type",
+        "unsupported type",
+        id="type string carrying SQL",
+    ),
+    pytest.param(
         lambda c: c["transformation"].update(allow_fan_out=True),
         "transformation.allow_fan_out",
         "Extra inputs are not permitted",
@@ -270,6 +278,48 @@ def test_odcs_unknown_logical_type_fails(example_dir: Path, contract_path: Path)
     assert str(odcs_path.resolve()) in message
     assert "schema[refunds].properties[refund_amount].logicalType" in message
     assert "unknown logical type 'money'" in message
+
+
+def test_odcs_physical_type_carrying_sql_fails(example_dir: Path, contract_path: Path) -> None:
+    odcs_path = example_dir / "odcs" / "refunds.yaml"
+    edit_yaml(
+        odcs_path, lambda o: o["schema"][0]["properties"][2].update(physicalType=INJECTED_TYPE)
+    )
+
+    with pytest.raises(ContractError) as error:
+        load_contract(contract_path)
+
+    message = str(error.value)
+    assert str(odcs_path.resolve()) in message
+    assert "schema[refunds].properties[refund_amount].physicalType" in message
+    assert "unsupported type" in message
+
+
+@pytest.mark.parametrize(
+    ("name", "normalized"),
+    [
+        ("VARCHAR", "VARCHAR"),
+        ("DECIMAL(18, 3)", "DECIMAL(18,3)"),
+        ("TIMESTAMP WITH TIME ZONE", "TIMESTAMP WITH TIME ZONE"),
+        ("INTEGER[]", "INTEGER[]"),
+    ],
+)
+def test_normalize_type_accepts(name: str, normalized: str) -> None:
+    assert normalize_type(name) == normalized
+
+
+def test_create_tables_rejects_a_type_carrying_sql(contract_path: Path) -> None:
+    data = yaml.safe_load(contract_path.read_text(encoding="utf-8"))
+    column(data, "orders", "order_id")["type"] = (
+        "INTEGER); CREATE TABLE injected (x INTEGER); CREATE TABLE t (y INTEGER"
+    )
+    contract = DataProductContract.model_validate(data)
+    conn = connect()
+
+    with pytest.raises(ContractError, match="unsupported type"):
+        create_tables(conn, contract)
+
+    assert conn.execute("SELECT table_name FROM duckdb_tables()").fetchall() == []
 
 
 def test_odcs_ambiguous_schema_fails(example_dir: Path, contract_path: Path) -> None:

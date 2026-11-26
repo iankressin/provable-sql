@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from functools import cache
 from typing import TYPE_CHECKING, Any
@@ -41,7 +42,8 @@ def load_tables(conn: duckdb.DuckDBPyConnection, tables: Mapping[str, pa.Table])
 def create_tables(conn: duckdb.DuckDBPyConnection, contract: DataProductContract) -> None:
     for name, table in contract.inputs.items():
         columns = ", ".join(
-            f"{quote_identifier(column)} {spec.type}" for column, spec in table.columns.items()
+            f"{quote_identifier(column)} {normalize_type(spec.type or '')}"
+            for column, spec in table.columns.items()
         )
         conn.execute(f"CREATE TABLE {quote_identifier(name)} ({columns})")
 
@@ -75,6 +77,10 @@ def column_types(conn: duckdb.DuckDBPyConnection, table: str) -> dict[str, str]:
 
 @cache
 def normalize_type(name: str) -> str:
+    if not re.fullmatch(r"^[A-Za-z][A-Za-z0-9_ ]*(\([0-9, ]+\))?(\[\])?$", name):
+        raise ContractError(
+            f"unsupported type {name!r}; expected a name like VARCHAR, DECIMAL(18, 3) or INTEGER[]"
+        )
     conn = connect()
     try:
         lock_down(conn)
