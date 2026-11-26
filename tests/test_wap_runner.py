@@ -384,3 +384,36 @@ def test_unreadable_input_gives_audit_failed(published_copy: PublishedProduct) -
     assert failed.error.startswith(f"VerieltError: {orders}: cannot read Parquet file")
     assert staged_files(result) == ["failed_evidence.json"]
     assert published_files(published_copy) == before
+
+
+def test_second_success_moves_current_and_leaves_the_first_run_intact(
+    published_copy: PublishedProduct,
+) -> None:
+    before = published_files(published_copy)
+    first_run = {name: data for name, data in before.items() if name != "CURRENT"}
+
+    result = rerun(published_copy)
+
+    assert result.status == "published" and result.run_dir is not None
+    assert result.run_id != published_copy.result.run_id
+    assert resolve_current(published_copy.product_dir) == result.run_dir
+    after = published_files(published_copy)
+    assert {name: after[name] for name in first_run} == first_run
+    runs = published_copy.product_dir / "runs"
+    assert sorted(path.name for path in runs.iterdir()) == sorted(
+        [published_copy.run_dir.name, result.run_dir.name]
+    )
+
+
+def test_two_runs_on_the_same_inputs_give_identical_fingerprints(
+    published_copy: PublishedProduct,
+) -> None:
+    first = payload(published_copy)
+
+    result = rerun(published_copy)
+
+    assert result.evidence_path is not None
+    second = load_evidence(result.evidence_path)[0].payload
+    assert second.artifacts.output == first.artifacts.output
+    assert second.artifacts.provenance == first.artifacts.provenance
+    assert second.model_dump(exclude={"run_id"}) == first.model_dump(exclude={"run_id"})
