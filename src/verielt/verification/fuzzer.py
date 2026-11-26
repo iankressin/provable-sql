@@ -1,0 +1,172 @@
+import json
+import random
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from functools import partial
+from typing import Literal
+
+import duckdb
+import hypothesis
+from hypothesis import HealthCheck, Phase, find, settings
+from hypothesis.errors import NoSuchExample
+
+from verielt.contracts import LoadedContract
+from verielt.results import CheckResult, CounterexampleWitness, FuzzResult
+from verielt.runtime.engine import (
+    build_tables,
+    connect,
+    fetch_arrow,
+    load_tables,
+    lock_down,
+    run_into,
+)
+from verielt.verification.input_checks import (
+    assumptions_hold,
+    drop_rows_failing_row_checks,
+    relationship_order,
+)
+from verielt.verification.invariants import OUTPUT_TABLE, evaluate_invariants, invariant_checks
+from verielt.verification.strategies import (
+    Database,
+    database_strategy,
+    input_domains,
+    with_parent_keys,
+)
+
+MAX_SHRINK_RUNS = 500
+
+
+@dataclass(frozen=True)
+class _Case:
+    reached: Literal["assumptions", "sql", "checks"]
+    failures: list[CheckResult]
+
+
+@dataclass
+class _Search:
+    run_case: Callable[[Database], _Case]
+    max_shrink_runs: int
+    results: dict[str, bool] = field(default_factory=dict)
+    examples_run: int = 0
+    discarded: int = 0
+    shrink_runs: int = 0
+    failed: bool = False
+
+    def condition(self, database: Database) -> bool:
+        key = json.dumps(database, sort_keys=True, default=str)
+        # The cache answers before the cap can: Hypothesis replays the example it settles on,
+        # and a "no" for a case that failed earlier makes find raise FlakyFailure.
+        if key in self.results:
+            return self.results[key]
+        if self.failed:
+            if self.shrink_runs >= self.max_shrink_runs:
+                return False
+            self.shrink_runs += 1
+        case = self.run_case(database)
+        self.examples_run += 1
+        self.discarded += case.reached == "assumptions"
+        self.results[key] = bool(case.failures)
+        self.failed = self.failed or bool(case.failures)
+        return bool(case.failures)
+
+
+def fuzz(
+    contract: LoadedContract,
+    sql: str,
+    num_cases: int = 50,
+    seed: int = 42,
+    max_shrink_runs: int = MAX_SHRINK_RUNS,
+) -> FuzzResult:
+    strategy = database_strategy(contract)
+    with connect() as conn:
+        lock_down(conn)
+        run_case = partial(_run_case, conn, contract, sql)
+        search = _Search(run_case, max_shrink_runs)
+        failing = (case for case in forced_cases(contract) if search.condition(case))
+        example = next(failing, None)
+        if example is None:
+            example = _find(strategy, search, num_cases, seed)
+        witness = None if example is None else _witness(conn, contract, run_case(example))
+    return FuzzResult(
+        passed=witness is None,
+        engine="hypothesis",
+        engine_version=hypothesis.__version__,
+        seed=seed,
+        num_cases=num_cases,
+        examples_run=search.examples_run,
+        discarded=search.discarded,
+        max_shrink_runs=max_shrink_runs,
+        shrink_runs=search.shrink_runs,
+        witness=witness,
+    )
+
+
+def forced_cases(contract: LoadedContract) -> list[Database]:
+    order = relationship_order(contract.spec)
+    return [_one_row_each(contract, order, empty) for empty in (set(order), *({n} for n in order))]
+
+
+def _one_row_each(contract: LoadedContract, order: list[str], empty: set[str]) -> Database:
+    domains = input_domains(contract)
+    database: Database = {}
+    for name in order:
+        table = contract.spec.inputs[name]
+        parents = [database[relationship.references.input] for relationship in table.relationships]
+        if name in empty or not all(parents):
+            database[name] = []
+            continue
+        row = {column: domain.forced for column, domain in domains[name].items()}
+        database[name] = [with_parent_keys(table, row, [rows[0] for rows in parents])]
+    return database
+
+
+def _find(
+    strategy: hypothesis.strategies.SearchStrategy[Database],
+    search: _Search,
+    num_cases: int,
+    seed: int,
+) -> Database | None:
+    search_settings = settings(
+        max_examples=num_cases,
+        database=None,
+        deadline=None,
+        phases=[Phase.generate, Phase.shrink],
+        suppress_health_check=[
+            HealthCheck.too_slow,
+            HealthCheck.data_too_large,
+            HealthCheck.large_base_example,
+        ],
+    )
+    try:
+        return find(
+            strategy, search.condition, settings=search_settings, random=random.Random(seed)
+        )
+    except NoSuchExample:
+        return None
+
+
+def _run_case(
+    conn: duckdb.DuckDBPyConnection, contract: LoadedContract, sql: str, database: Database
+) -> _Case:
+    load_tables(conn, build_tables(contract.spec, database))
+    drop_rows_failing_row_checks(conn, contract)
+    if not assumptions_hold(conn, contract):
+        return _Case("assumptions", [])
+    try:
+        run_into(conn, sql, OUTPUT_TABLE)
+    except duckdb.Error as exc:
+        error = f"transformation SQL failed: {exc}"
+        return _Case("sql", [check.fail(error) for check in invariant_checks(contract)])
+    results = evaluate_invariants(conn, contract)
+    return _Case("checks", [result for result in results if not result.passed])
+
+
+def _witness(
+    conn: duckdb.DuckDBPyConnection, contract: LoadedContract, case: _Case
+) -> CounterexampleWitness:
+    return CounterexampleWitness(
+        inputs={name: fetch_arrow(conn, name).to_pylist() for name in contract.spec.inputs},
+        # After a failed transformation the connection still holds an earlier case's output.
+        output=fetch_arrow(conn, OUTPUT_TABLE).to_pylist() if case.reached == "checks" else [],
+        failures=case.failures,
+    )
