@@ -462,6 +462,8 @@ imported from ODCS `required: false`; a missing `sql_path`,
 invariant type or additivity value; an ID used twice across invariants,
 checks and assumptions; an input
 name that is not a plain SQL identifier (inputs become DuckDB table names);
+a `metadata.name` that is not 1 to 128 letters, digits, `.`, `_` or `-`,
+starting with a letter or digit (the name becomes a folder and file names);
 `unit` and `unit_column` both set, or `unit_column` naming a column outside the
 same table; a relationship whose referenced columns are not exactly the
 referenced input's grain, or whose types differ; relationships that form a
@@ -954,9 +956,11 @@ run_fuzzer=True, fuzz_cases=50, seed=42, now=None) -> RunResult`.**
     (`blocked_static`); nothing is written.
 2.  If `run_fuzzer`, run the fuzzer. Stop on a counterexample
     (`blocked_fuzz`); nothing is written.
-3.  Create `.staging/<run_id>/`. Read each input once with pyarrow,
-    fingerprint it, and register the same Arrow table in DuckDB, so the data
-    hashed is the data queried.
+3.  Check the product name again, and check that the product folder
+    resolves directly under `publish_dir`. Either failure raises
+    `VerieltError` before anything is written. Create `.staging/<run_id>/`.
+    Read each input once with pyarrow, fingerprint it, and register the same
+    Arrow table in DuckDB, so the data hashed is the data queried.
 4.  Run the input checks, and stop after a failed one without running the
     SQL. Run the SQL into `__output__`. If the SQL errors, every invariant
     and output check fails with the SQL's error (stage `transformation`). Write
@@ -1692,6 +1696,8 @@ the "Fail closed" rule requires.
     typos and the removed `require_valid_signature` field fail at load.
     *   `DataProductContract(apiVersion: Literal["verielt/v1"], kind: Literal["DataProductContract"], metadata: MetadataSpec, inputs: dict[str, TableSpec], assumptions: list[AssumptionSpec] = [], transformation: TransformationSpec, output: OutputSpec, invariants: list[InvariantSpec])`.
     *   `MetadataSpec(name, version, owner, description: str | None = None)`.
+        `name` must pass `is_product_name` from `runtime/layout.py` (#29),
+        so the product-name rule is defined once.
     *   `TableSpec(path, grain: list[str] | None = None, columns: dict[str, ColumnSpec], odcs: OdcsRef | None = None, relationships: list[RelationshipSpec] = [], checks: list[RowCheckSpec] = [])`;
         `OutputSpec` is the same without `path`, `relationships` and `checks`.
     *   `ColumnSpec(type: str | None, nullable: bool | None, unit: str | None, unit_column: str | None, additivity: Literal["additive", "semi_additive", "non_additive"] | None, converts: ConvertsSpec | None)`;
@@ -1717,8 +1723,9 @@ the "Fail closed" rule requires.
         `first-draft.md` §2.3's defaults, minus `require_valid_signature`.
 
     Field validators cover single-field rules: additivity values, `unit` versus
-    `unit_column`, identifier names, `apiVersion` and `kind`. Rules that span
-    tables run in `loader.py` after ODCS columns are merged.
+    `unit_column`, identifier names, the product name, `apiVersion` and
+    `kind`. Rules that span tables run in `loader.py` after ODCS columns are
+    merged.
 
 #### 11. `./src/verielt/contracts/odcs.py` (Create)
 
@@ -2090,7 +2097,13 @@ the "Fail closed" rule requires.
 
 *   **Type / Scope**: Publish layout.
 *   **Proposed Changes**: The Layer 3c layout:
-    `product_dir(publish_dir, product) -> Path`;
+    `product_dir(publish_dir, product) -> Path` raises `VerieltError` when
+    `product` breaks the product-name rule, or when the product folder
+    resolves anywhere but directly under `publish_dir`, as a symlink can
+    make it. `is_product_name` and `PRODUCT_NAME_RULE` hold the rule, 1 to
+    128 letters, digits, `.`, `_` or `-`, starting with a letter or digit,
+    matched in full. `models.py` checks it at load (#10), and `product_dir`
+    checks it again where it builds the folder;
     `new_staging_dir(product_dir) -> tuple[str, Path]`;
     `promote(product_dir, run_id) -> Path`: a folder rename, then
     `CURRENT.tmp` is written with the run ID and a newline, passed to
@@ -2582,9 +2595,10 @@ the "Fail closed" rule requires.
     table, relationship to non-grain columns, relationship type mismatch,
     relationship cycle, an ID used twice across invariants, checks and
     assumptions, non-identifier input name, missing SQL or ODCS file, unknown
-    field. ODCS import: types, nullability and grain are taken; a type
-    conflict, an unknown column, an unknown logical type and an ambiguous
-    schema each fail. Contract fingerprint: unchanged by YAML reformatting,
+    field, and each product name in `BAD_PRODUCT_NAMES` (#48). A
+    128-character product name loads. ODCS import: types, nullability and
+    grain are taken; a type conflict, an unknown column, an unknown logical
+    type and an ambiguous schema each fail. Contract fingerprint: unchanged by YAML reformatting,
     comments, input data paths or transformation SQL edits; changed by an
     invariant tolerance, a reference SQL file or an imported ODCS file.
     Policy: a `key_id` mismatch, an empty `approved_contract_sha256` and
@@ -2666,7 +2680,9 @@ the "Fail closed" rule requires.
     `.staging/<run_id>/` with a UUIDv4 ID; `promote` moves it to
     `runs/<run_id>/` and `CURRENT` names it; `resolve_current` raises on a
     missing, empty or dangling `CURRENT`; `resolve_target` finds
-    `X.provenance.parquet` next to an explicit `X.parquet`.
+    `X.provenance.parquet` next to an explicit `X.parquet`; `product_dir`
+    raises on each name in `BAD_PRODUCT_NAMES` (#48) and on a symlinked
+    product folder that points elsewhere.
 
 #### 54. `./tests/test_provenance.py` (Create)
 
