@@ -626,6 +626,11 @@ FALLBACKS = [
     ),
     pytest.param(
         "a table or CTE alias used as a value",
+        "SELECT o.order_date, x.r FROM orders o, (SELECT o AS r) x",
+        id="outer-alias-as-value",
+    ),
+    pytest.param(
+        "a table or CTE alias used as a value",
         f"WITH {ONE_ORDER_PER_DATE}, c AS (SELECT order_date, r.* FROM y) {BY_DATE}",
         id="alias-as-value-then-struct-star",
     ),

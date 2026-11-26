@@ -105,12 +105,12 @@ def _is_star_modifier(node: exp.Expr) -> bool:
     return pattern or any(node.args.get(key) for key in ("except_", "replace", "rename"))
 
 
-# Checked over the whole tree before any rewrite. A set operation needs no entry: its scope
-# is not a SELECT, and _instrument names it.
+# Checked over the whole tree before any rewrite. A set operation and PIVOT need no entry:
+# _instrument names a scope that is not a SELECT, and the allow-list names a node not on it.
 UNSUPPORTED: tuple[tuple[str, Callable[[exp.Expr], bool]], ...] = (
     ("recursive CTE", lambda node: isinstance(node, exp.With) and bool(node.args.get("recursive"))),
+    # sqlglot parses UNPIVOT as a Pivot node, which the allow-list would name PIVOT.
     ("UNPIVOT", lambda node: isinstance(node, exp.Pivot) and bool(node.args.get("unpivot"))),
-    ("PIVOT", lambda node: isinstance(node, exp.Pivot) and not node.args.get("unpivot")),
     ("a window function", lambda node: isinstance(node, exp.Window)),
     ("IN (SELECT ...)", lambda node: isinstance(node, exp.In) and bool(node.args.get("query"))),
     ("a scalar subquery", _is_scalar_subquery),
