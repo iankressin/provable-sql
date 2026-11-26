@@ -195,7 +195,9 @@ evidence about itself.
 
 ## Open Questions
 
-None open. Q1–Q15 were settled while drafting; see "Decisions" at the end of
+Whether the loader should reject an input grain column declared
+`nullable: true` is open; see Layer 3a, "Known limits". Q1–Q15 were settled
+while drafting; see "Decisions" at the end of
 the Technical Plan. One fact had to be measured, not decided: the shrink cap
 that gets the fan-out witness to 4 rows (Q14). WP-2 measured it, and
 "Decisions" gives the numbers.
@@ -814,6 +816,36 @@ one answer per input.
 `_prov_<input>` column per contract input, in contract order, fingerprinted
 like any other table. Rows are sorted by grain. An input the query does not
 read holds `[]` in every row.
+
+**Known limits.** Each case below was run through `capture_provenance` on
+the #54 rows, in which `o1` has two refunds, or on databases from the
+fuzzer's strategy. These pass the check, though a sum over the IDs is
+not the published value:
+
+*   `FILTER` or `CASE` inside an aggregate. The list holds the whole group,
+    as the group-level rule says. For 2026-10-01,
+    `SUM(gross_amount) FILTER (WHERE currency = 'USD')` is 50, but the
+    `gross_amount` of its IDs, `o1` and `o3`, sums to 150.
+*   A join that fans out. Each ID appears once, so in `buggy_fanout.sql` the
+    IDs for 2026-10-01 give 160 while `gross_revenue` is 210. #54's
+    flat-join sum holds only without a fan-out.
+
+These fail the check on valid SQL, so the run fails closed:
+
+*   A scope whose only aggregates are DuckDB macros, such as
+    `json_group_object` or `json_group_array`, with no `GROUP BY` or
+    `HAVING`. `duckdb_functions()` lists them as macros, not aggregates, so
+    the rewriter carries the list instead of merging it, and DuckDB rejects
+    the copy. With a `GROUP BY` they trace.
+*   DOUBLE cells in a contract that declares no tolerance. On 25 of 3,000
+    generated databases, the copy of `ref_daily_revenue.sql` differed from
+    the output by up to 4.66e-10, so the check failed. At the example's 0.01
+    it passed on all 3,000.
+*   A NULL in the grain of an input the query reads. The input checks let it
+    through when the grain column is declared `nullable: true`, since the
+    grain check allows one NULL key, and the loader accepts such a contract.
+    Whether the loader should reject a nullable grain column is an open
+    question.
 
 ### Layer 3b: Fingerprints and signing (`runtime/hashing.py`, `runtime/attestation.py`)
 
