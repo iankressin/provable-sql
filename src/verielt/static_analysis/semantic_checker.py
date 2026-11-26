@@ -15,6 +15,7 @@ from verielt.static_analysis.lineage import (
     Source,
     and_terms,
     parse,
+    referenced_tables,
     scope_views,
 )
 from verielt.static_analysis.units import (
@@ -37,6 +38,8 @@ CHECKER_ERROR = "SEM000_CHECKER_ERROR"
 NON_ADDITIVE_AGG = "SEM001_NON_ADDITIVE_AGG"
 UNSAFE_JOIN_FANOUT = "SEM003_UNSAFE_JOIN_FANOUT"
 CROSS_JOIN = "SEM004_CROSS_JOIN"
+OUTPUT_SCHEMA_MISMATCH = "SEM005_OUTPUT_SCHEMA_MISMATCH"
+UNKNOWN_INPUT = "SEM006_UNKNOWN_INPUT"
 MIXED_UNIT_AGG = "SEM007_MIXED_UNIT_AGG"
 
 
@@ -179,6 +182,27 @@ def cross_join(context: Context) -> list[SemanticViolation]:
     return found
 
 
+def output_schema_mismatch(context: Context) -> list[SemanticViolation]:
+    actual, expected = set(context.root.shape.columns), set(context.output.columns)
+    parts = [
+        f"{label} {', '.join(sorted(names))}"
+        for label, names in (("missing", expected - actual), ("extra", actual - expected))
+        if names
+    ]
+    if not parts:
+        return []
+    message = f"output columns differ from the contract: {'; '.join(parts)}"
+    return [finding(OUTPUT_SCHEMA_MISMATCH, message, None)]
+
+
+def unknown_input(context: Context) -> list[SemanticViolation]:
+    unknown = referenced_tables(context.tree) - set(context.inputs)
+    return [
+        finding(UNKNOWN_INPUT, f"reads {name}, which is neither a contract input nor a CTE", None)
+        for name in sorted(unknown)
+    ]
+
+
 def mixed_unit_agg(context: Context) -> list[SemanticViolation]:
     found = []
     for scope in context.scopes:
@@ -198,6 +222,8 @@ RULES: tuple[Rule, ...] = (
     unit_mismatch,
     unsafe_join_fanout,
     cross_join,
+    output_schema_mismatch,
+    unknown_input,
     mixed_unit_agg,
 )
 

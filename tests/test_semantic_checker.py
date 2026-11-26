@@ -5,7 +5,7 @@ from typing import Any
 import pytest
 
 from verielt.contracts import ColumnSpec, DataProductContract, OutputSpec, load_contract
-from verielt.static_analysis import check_sql
+from verielt.static_analysis import check_sql, semantic_checker
 from verielt.static_analysis.lineage import sql_fingerprints
 
 SEM000 = "SEM000_CHECKER_ERROR"
@@ -224,6 +224,56 @@ def test_sem004_cross_join(contract: DataProductContract, joined: str, expected:
 
 
 @pytest.mark.parametrize(
+    ("sql", "expected", "names"),
+    [
+        (
+            "SELECT o.order_date, o.fx_rate AS amount, o.currency FROM orders o",
+            [SEM005],
+            "extra currency",
+        ),
+        ("SELECT o.order_date FROM orders o", [SEM005], "missing amount"),
+        ("SELECT o.order_date, o.fx_rate AS amount FROM orders o", [], ""),
+        (
+            "WITH t AS (SELECT o.order_date, o.fx_rate AS amount FROM orders o) SELECT * FROM t",
+            [],
+            "",
+        ),
+    ],
+    ids=["extra", "missing", "exact", "star-over-cte"],
+)
+def test_sem005_output_schema_mismatch(
+    contract: DataProductContract, sql: str, expected: list[str], names: str
+) -> None:
+    result = check_sql(contract, sql)
+
+    assert [violation.rule_id for violation in result.violations] == expected
+    assert all(names in violation.message for violation in result.violations)
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ("SELECT c.order_date, c.amount FROM customers c", [SEM006]),
+        ("SELECT t.order_date, t.amount FROM read_csv('/tmp/orders.csv') AS t", [SEM006]),
+        (
+            "WITH daily AS (SELECT o.order_date, o.fx_rate AS amount FROM orders o) "
+            "SELECT d.order_date, d.amount FROM daily d",
+            [],
+        ),
+    ],
+    ids=["unknown-table", "table-function", "cte-name"],
+)
+def test_sem006_unknown_input(contract: DataProductContract, sql: str, expected: list[str]) -> None:
+    assert rule_ids(contract, sql) == expected
+
+
+def test_sem006_names_the_table(contract: DataProductContract) -> None:
+    [violation] = check_sql(contract, "SELECT c.order_date, c.amount FROM customers c").violations
+
+    assert violation.message == "reads customers, which is neither a contract input nor a CTE"
+
+
+@pytest.mark.parametrize(
     ("sql", "expected"),
     [
         (daily("SUM(o.gross_amount)"), [SEM007]),
@@ -279,6 +329,46 @@ def test_sem000_unparsable_sql(contract: DataProductContract, sql: str) -> None:
     [violation] = result.violations
     assert violation.rule_id == SEM000
     assert violation.message.startswith("cannot parse the SQL: ")
+
+
+def test_sem000_a_rule_that_raises_does_not_stop_the_others(
+    contract: DataProductContract, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def cross_join(context: semantic_checker.Context) -> list[Any]:
+        raise RuntimeError("boom")
+
+    rules = tuple(
+        cross_join if rule is semantic_checker.cross_join else rule
+        for rule in semantic_checker.RULES
+    )
+    monkeypatch.setattr(semantic_checker, "RULES", rules)
+
+    result = check_sql(contract, "SELECT c.order_date, c.amount FROM customers c")
+
+    assert not result.passed
+    assert [(item.rule_id, item.message) for item in result.violations] == [
+        (SEM000, "cross_join failed: RuntimeError: boom"),
+        (SEM006, "reads customers, which is neither a contract input nor a CTE"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        ("mart_daily_revenue.sql", []),
+        ("ref_daily_revenue.sql", []),
+        ("buggy_fanout.sql", [SEM003]),
+        ("buggy_sum_fx_rate.sql", [SEM001, SEM007]),
+        ("buggy_unit_mix.sql", [SEM002]),
+        ("buggy_unconverted_currency.sql", [SEM007]),
+    ],
+)
+def test_example_models(
+    example: DataProductContract, contract_path: Path, model: str, expected: list[str]
+) -> None:
+    sql = (contract_path.parent / "models" / model).read_text(encoding="utf-8")
+
+    assert rule_ids(example, sql) == expected
 
 
 def test_canonical_fingerprint_ignores_layout_comments_and_case() -> None:
