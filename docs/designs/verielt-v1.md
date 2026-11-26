@@ -926,10 +926,11 @@ NULL with an error message. `payload` keeps `first-draft.md`'s fields and adds:
     the package imports the root `verielt` namespace ("Import rules"). The
     git fields are both `null` when the SQL file is outside a git work tree
     or git cannot answer (#30). `git_dirty` is true if the SQL file, the
-    contract or any file the contract references is missing from `HEAD` or
-    holds other bytes there. Both are information only, since
-    `sql_raw_sha256` already fixes the SQL: they help a reader find the SQL
-    in history, and `verify` does not check them.
+    contract, or a reference SQL or ODCS file the contract names is missing
+    from `HEAD` or holds other bytes there. Input data does not count. Both
+    are information only, since `sql_raw_sha256` already fixes the SQL:
+    they help a reader find the SQL in history, and `verify` does not check
+    them.
 *   `proofs: []`, reserved for a later `ProofBackend`.
 
 `verify_bundle_signature(bundle, public_key, raw_payload) -> bool` takes the
@@ -963,8 +964,8 @@ run_fuzzer=True, fuzz_cases=50, seed=42, now=None) -> RunResult`.**
     `VerieltError` before anything is written. Create `.staging/<run_id>/`.
     Read each input once with pyarrow, fingerprint it, and register the same
     Arrow table in DuckDB, so the data hashed is the data queried.
-4.  Run the input checks, and stop after a failed one without running the
-    SQL. Run the SQL into `__output__`. If the SQL errors, every invariant
+4.  Run every input check. If any fails, stop without running the SQL.
+    Run the SQL into `__output__`. If the SQL errors, every invariant
     and output check fails with the SQL's error (stage `transformation`).
     Write `<product>.parquet` to staging, read it back, and register the
     table read back as `__output__`, so the output checks, the provenance
@@ -987,9 +988,9 @@ Rolling back means pointing `CURRENT` at an earlier run ID. Step 7 flushes
 each change to disk before the next starts, so after a crash `CURRENT`
 never names a run whose files are missing (but see Known limits for
 macOS). Each run writes its own pointer file, so two runs that publish at
-once never write the same file, and the last `os.replace` wins. If the
-pointer write or the swap fails, `promote` deletes the pointer file and
-raises, and `CURRENT` keeps naming the previous run.
+once never write the same pointer file, and the last `os.replace` onto
+`CURRENT` wins. If the pointer write or the swap fails, `promote` deletes
+the pointer file and raises, and `CURRENT` keeps naming the previous run.
 
 **Known limits.** The first two cases were run through `run_pipeline` on
 main.
@@ -2143,9 +2144,10 @@ the "Fail closed" rule requires.
     the folder to `runs/<run_id>/` and flushes `runs/`, which gained the
     entry, and the product folder. It then writes the run ID and a newline
     to `CURRENT.<run_id>.tmp`, flushes it, moves it onto `CURRENT` with
-    `os.replace`, and flushes the product folder again. On an `OSError` in
-    those last steps it deletes the pointer file and raises. It returns the
-    run folder. `resolve_current(product_dir) -> Path` raises `VerieltError`
+    `os.replace`, and flushes the product folder again. If writing the
+    pointer file or the swap raises `OSError`, it deletes the pointer file
+    and raises. It returns the run folder.
+    `resolve_current(product_dir) -> Path` raises `VerieltError`
     when `CURRENT` is missing or empty, names something other than a UUIDv4,
     or names a missing run folder. Without the UUIDv4 check,
     `../.staging/<run_id>` would resolve to an unpublished run.
@@ -2169,9 +2171,9 @@ the "Fail closed" rule requires.
     file. It sets `run_dir` only for a published run and `staging_dir` only
     for a failed audit, since a published run's staging folder has moved.
     `evidence_path` names the signed evidence or `failed_evidence.json`.
-    Before step 1 it loads the contract, the SQL and the private key and
-    takes the timestamp; a problem there, such as a `now` without a time
-    zone, raises `VerieltError`, and nothing is written.
+    Step 1 loads the contract, the SQL and the private key and takes the
+    timestamp before any check runs; a problem there, such as a `now`
+    without a time zone, raises `VerieltError`, and nothing is written.
     `read_inputs(loaded) -> tuple[dict[str, pa.Table], dict[str, InputArtifact]]`
     performs step 3's reads and fingerprints.
     `audit(loaded, input_tables: Mapping[str, pa.Table], out_dir: Path) -> AuditOutcome(stage, input_checks, invariants, output: OutputArtifact | None, provenance: ProvenanceResult | None, sidecar: ProvenanceArtifact | None)`
@@ -2779,8 +2781,8 @@ the "Fail closed" rule requires.
     intact. Two runs on the same inputs give identical output and provenance
     fingerprints. Inside a temporary git repository the evidence records the
     commit, and `git_dirty` turns true after an uncommitted edit to the SQL,
-    the contract, the reference SQL or the ODCS file, stays true once the
-    edit is staged, and turns false once it is committed. Untracked and ignored SQL
+    the contract, the reference SQL or the ODCS file. A SQL edit stays dirty
+    once staged and turns clean once committed. Untracked and ignored SQL
     is dirty. Outside a repository, in one without commits, and when git is
     missing, fails or hangs, both fields are `null` and the run still
     publishes. A planted fsmonitor command, filter driver or partial-clone
