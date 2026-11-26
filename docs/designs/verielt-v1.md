@@ -351,22 +351,28 @@ in-memory database.
     in the last bits and change the output fingerprint. The fuzzer gets
     `random.Random(seed)` (default 42). Provenance ID lists are sorted.
     Anything that reads the clock takes an optional `now` argument.
+    Every connection also sets `TimeZone = 'UTC'`, so zoned timestamps leave
+    DuckDB the same way on every machine.
 *   **Consumer keys only.** The verifier checks signatures with keys loaded from
     the consumer's policy. The key embedded in the evidence is for display.
 *   **Contract SQL runs locked down.** Transformation, invariant, check and
     assumption SQL comes from the contract author, and `replay` runs it on the
     consumer's machine. DuckDB SQL can read and write local files and load
-    extensions over the network. Every connection therefore loads its inputs
-    first, then sets `enable_external_access = false`, turns off extension
-    auto-install and auto-load, and sets `lock_configuration = true` before
-    any contract SQL runs. Results leave DuckDB as Arrow tables, and pyarrow
-    writes the Parquet files. Locking down blocks file and network access but
-    not writes inside the connection. So contract SQL must be exactly one
-    `SELECT` statement, checked with DuckDB's own parser, and the connection
-    that runs it holds no base tables: inputs and results are registered Arrow
-    views, which DuckDB refuses to write to. The second rule is needed because
-    DuckDB 2.0 accepts `DELETE`, `INSERT` and `UPDATE` inside a CTE of a
-    statement that parses as a `SELECT`.
+    extensions over the network. Every connection turns off DuckDB's Python
+    replacement scans, which would let SQL read Python objects by name. Before
+    any contract SQL runs, it sets `enable_external_access = false`, turns off
+    extension auto-install and auto-load, and sets
+    `lock_configuration = true`; registering Arrow inputs is still allowed
+    after that. Results leave DuckDB as Arrow tables, and pyarrow writes the
+    Parquet files. Locking down blocks file and network access but not writes
+    inside the connection. So contract SQL must be exactly one `SELECT`
+    statement, checked with DuckDB's own parser, and the connection that runs
+    it holds no base tables: inputs and results are registered Arrow views,
+    which DuckDB refuses to write to. The second rule is needed because DuckDB
+    2.0 accepts `DELETE`, `INSERT` and `UPDATE` inside a CTE of a statement
+    that parses as a `SELECT`. `engine.check_contract_sql` checks all three
+    conditions (locked down, no base tables, exactly one `SELECT`) before
+    every run of contract SQL.
 
 ### Layer 1: Contract (`contracts/`)
 
@@ -586,15 +592,15 @@ for which `condition` is true, or raises `NoSuchExample`.
     −0.01, 1e-9 and 1e6 (rates from 1e-6, 1.0 and 100). Every value is
     finite and bounded, so float rounding cannot break an absolute tolerance
     (the plan's #21 gives the bounds).
-2.  **Condition.** Load the example into one DuckDB connection reused for the
-    whole fuzz run (tables replaced each time). Delete rows that break a
-    per-row check, then delete child rows whose parent was removed. If any
-    multi-input assumption fails, discard the case: the condition returns
-    false and the discard count goes up. A shrunk case that breaks an
-    assumption is discarded the same way, so a witness always satisfies the
-    contract's assumptions. Otherwise run the SQL and every invariant plus the
-    always-run output checks. The condition is true if anything fails,
-    including a SQL error on generated data.
+2.  **Condition.** Register the example's tables as Arrow views on one DuckDB
+    connection reused for the whole fuzz run (re-registered each time). Drop
+    rows that break a per-row check, then drop child rows whose parent was
+    removed. If any multi-input assumption fails, discard the case: the
+    condition returns false and the discard count goes up. A shrunk case that
+    breaks an assumption is discarded the same way, so a witness always
+    satisfies the contract's assumptions. Otherwise run the SQL and every
+    invariant plus the always-run output checks. The condition is true if
+    anything fails, including a SQL error on generated data.
     **Shrink cap.** Once a failure has been found, each later call counts as a
     shrink run. After `max_shrink_runs` (default 500, tuned in the first fuzzer
     test) the condition returns false for any example it has not run before,
@@ -1616,11 +1622,13 @@ closed" rule requires.
 *   **Proposed Changes**: `evaluate_invariants(conn, contract) -> list[CheckResult]`
     with the four declared types and the three always-run output checks.
     Output types are compared after normalising contract type names through
-    DuckDB (`typeof(CAST(NULL AS <type>))`), so `FLOAT8` and `DOUBLE` match.
-    NULL and non-finite values fail, as Layer 2b states. `assertion` needs one
-    row with one column, and passes when that value equals `expected`:
-    numbers compare as numbers (`0` equals `0.0`); strings and booleans
-    compare exactly.
+    DuckDB (`engine.normalize_type`), so `FLOAT8` and `DOUBLE` match.
+    `__output__` is a view over the Arrow result, so its types are the ones
+    Arrow carries; `normalize_type` puts declared types through the same round
+    trip, so the two compare like for like. NULL and non-finite values fail,
+    as Layer 2b states. `assertion` needs one row with one column, and passes
+    when that value equals `expected`: numbers compare as numbers (`0` equals
+    `0.0`); strings and booleans compare exactly.
 
 #### 21. `./src/verielt/verification/strategies.py` (Create)
 
@@ -1702,29 +1710,30 @@ closed" rule requires.
 
 *   **Type / Scope**: The only module that opens DuckDB.
 *   **Proposed Changes**: `connect() -> DuckDBPyConnection` (in-memory,
-    `threads = 1`, extension auto-install and auto-load off).
+    `threads = 1`, `TimeZone = 'UTC'`, Python replacement scans, extension
+    auto-install and auto-load off).
     `load_tables(conn, tables: Mapping[str, pa.Table])` registers each Arrow
     table as a view named after its input.
     `build_tables(contract, rows) -> dict[str, pa.Table]` builds typed Arrow
     tables for the fuzzer on its own connection, where `create_tables` and
     `insert_rows` create typed tables and fill them with parameter-bound
-    inserts. `lock_down(conn)` turns external
-    access off and locks the configuration; every caller runs it after loading
-    inputs and before any contract SQL. `run_into(conn, sql, table)` runs a
-    query and registers its Arrow result as a view named `table`; it raises if
-    the connection holds a base table. `require_single_select(conn, sql)` raises
-    `ContractError` unless DuckDB's parser (`conn.extract_statements`) finds
-    exactly one `SELECT` statement. `run_into` calls it, and so must every
-    later function that runs contract SQL (checks, assumptions, invariants,
-    reference SQL). `fetch_arrow(conn, table) -> pa.Table`.
-    `normalize_type(name) -> str` returns DuckDB's name for a type
-    (`typeof(CAST(NULL AS <name>))`, so `FLOAT8` gives `DOUBLE`) on its own
-    locked-down in-memory connection, and raises `ContractError` for an
-    unknown type. It first checks `name` against
-    `^[A-Za-z][A-Za-z0-9_ ]*(\([0-9, ]+\))?(\[\])?$`, so a contract's type
-    string never reaches SQL unchecked, and `create_tables` writes only
-    normalized types. `column_types(conn, table) -> dict[str, str]` reads
-    `DESCRIBE <table>`.
+    inserts. `lock_down(conn)` turns external access off and locks the
+    configuration; every caller runs it after loading inputs and before any
+    contract SQL. `run_into(conn, sql, table)` runs a query and registers its
+    Arrow result as a view named `table`. `check_contract_sql(conn, sql)`
+    raises unless the connection is locked down, holds no base tables, and
+    DuckDB's parser (`conn.extract_statements`) finds exactly one `SELECT`
+    statement. `run_into` calls it, and so must every later function that runs
+    contract SQL (checks, assumptions, invariants, reference SQL).
+    `fetch_arrow(conn, table) -> pa.Table`. `normalize_type(name) -> str`
+    returns the type as DuckDB reports it after an Arrow round trip, the form
+    inputs, outputs and published files carry (`FLOAT8` gives `DOUBLE`,
+    `HUGEINT` gives `DECIMAL(38,0)`), on its own locked-down in-memory
+    connection, and raises `ContractError` for an unknown type. It first
+    checks `name` against `^[A-Za-z][A-Za-z0-9_ ]*(\([0-9, ]+\))?(\[\])?$`, so
+    a contract's type string never reaches SQL unchecked, and `create_tables`
+    writes only normalized types.
+    `column_types(conn, table) -> dict[str, str]` reads `DESCRIBE <table>`.
 
 #### 26. `./src/verielt/runtime/hashing.py` (Create)
 
