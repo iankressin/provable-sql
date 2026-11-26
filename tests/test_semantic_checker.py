@@ -4,7 +4,7 @@ from typing import Any
 
 import pytest
 
-from verielt.contracts import ColumnSpec, DataProductContract, OutputSpec, load_contract
+from verielt.contracts import ColumnSpec, DataProductContract, OutputSpec, TableSpec, load_contract
 from verielt.static_analysis import check_sql, semantic_checker
 from verielt.static_analysis.lineage import sql_fingerprints
 
@@ -23,6 +23,8 @@ REFUND_TOTALS = (
 )
 DAILY = "SELECT o.order_date, {amount} AS amount FROM orders o {rest} GROUP BY o.order_date"
 FANOUT = "JOIN refunds r ON r.order_id = o.order_id"
+REVERSED = "FROM refunds r JOIN orders o ON o.order_id = r.order_id"
+TO_CUSTOMERS = "JOIN customers c ON c.customer_id = o.customer_id"
 
 
 @pytest.fixture
@@ -55,6 +57,24 @@ def with_balance(contract: DataProductContract) -> DataProductContract:
     balance = ColumnSpec(type="DOUBLE", nullable=False, unit="USD", additivity="semi_additive")
     columns = {**orders.columns, "balance": balance}
     inputs = {**contract.inputs, "orders": orders.model_copy(update={"columns": columns})}
+    return contract.model_copy(update={"inputs": inputs})
+
+
+def with_customers(contract: DataProductContract) -> DataProductContract:
+    customer_id = ColumnSpec(type="VARCHAR", nullable=False)
+    credit_limit = ColumnSpec(type="DOUBLE", nullable=False, unit="USD", additivity="additive")
+    customers = TableSpec(
+        path="./data/raw/customers.parquet",
+        grain=["customer_id"],
+        columns={"customer_id": customer_id, "credit_limit": credit_limit},
+    )
+    orders = contract.inputs["orders"]
+    columns = {**orders.columns, "customer_id": customer_id}
+    inputs = {
+        **contract.inputs,
+        "orders": orders.model_copy(update={"columns": columns}),
+        "customers": customers,
+    }
     return contract.model_copy(update={"inputs": inputs})
 
 
@@ -174,6 +194,22 @@ def test_sem002_converted_amount_is_in_the_target_unit(
             "JOIN refunds r2 ON r2.order_id = o.order_id GROUP BY o.order_date",
             [SEM003],
         ),
+        (
+            f"SELECT MIN(o.order_date) AS order_date, SUM(r.refund_amount) AS amount {REVERSED}",
+            [],
+        ),
+        (
+            "SELECT r.order_id AS order_date, SUM(r2.refund_amount) AS amount FROM refunds r "
+            "JOIN refunds r2 ON r2.order_id = r.order_id GROUP BY r.order_id",
+            [SEM003],
+        ),
+        (
+            daily(
+                "SUM(o2.gross_amount * o2.fx_rate)",
+                f"{FANOUT} JOIN orders o2 ON o2.order_id = o.order_id",
+            ),
+            [SEM003],
+        ),
     ],
     ids=[
         "sum-order-amounts",
@@ -186,12 +222,28 @@ def test_sem002_converted_amount_is_in_the_target_unit(
         "max",
         "count-distinct",
         "chain-sums-earlier-side",
+        "reversed-sum-earlier-side",
+        "self-join-sums-later-side",
+        "chain-sums-a-covered-side-after-a-fanout",
     ],
 )
 def test_sem003_unsafe_join_fanout(
     contract: DataProductContract, sql: str, expected: list[str]
 ) -> None:
     assert rule_ids(contract, sql) == expected
+
+
+@pytest.mark.parametrize(
+    ("amount", "expected"),
+    [("SUM(c.credit_limit)", [SEM003]), ("SUM(r.refund_amount)", [])],
+    ids=["sum-after-a-fanned-out-join", "sum-a-covered-side"],
+)
+def test_sem003_unsafe_join_fanout_in_a_chain(
+    contract: DataProductContract, amount: str, expected: list[str]
+) -> None:
+    sql = daily(amount, f"{FANOUT} {TO_CUSTOMERS}")
+
+    assert rule_ids(with_customers(contract), sql) == expected
 
 
 def test_sem003_reports_the_join_and_the_uncovered_grain(contract: DataProductContract) -> None:
@@ -212,10 +264,21 @@ JOINED = (
     "SELECT o.order_date, o.gross_amount * o.fx_rate AS usd, r.refund_amount "
     f"FROM orders o {FANOUT})"
 )
-NET_REVENUE = (
-    JOINED + " SELECT order_date, SUM(usd) AS gross_revenue, "
+REVERSED_JOINED = (
+    "WITH joined AS ("
+    f"SELECT o.order_date, o.gross_amount * o.fx_rate AS usd, r.refund_amount {REVERSED})"
+)
+NET_REVENUE_OF_JOINED = (
+    " SELECT order_date, SUM(usd) AS gross_revenue, "
     "SUM(refund_amount) AS total_refunds, SUM(usd) - SUM(refund_amount) AS net_revenue "
     "FROM joined GROUP BY order_date"
+)
+NET_REVENUE = JOINED + NET_REVENUE_OF_JOINED
+REVERSED_NET_REVENUE = (
+    "SELECT o.order_date, SUM(o.gross_amount * o.fx_rate) AS gross_revenue, "
+    "SUM(r.refund_amount) AS total_refunds, "
+    f"SUM(o.gross_amount * o.fx_rate) - SUM(r.refund_amount) AS net_revenue {REVERSED} "
+    "GROUP BY o.order_date"
 )
 PER_ORDER = (
     "WITH per_order AS ("
@@ -240,6 +303,21 @@ def test_sem003_reports_a_join_repeated_in_an_earlier_scope(example: DataProduct
     assert [(item.rule_id, item.sql_snippet) for item in result.violations] == [
         (SEM003, "JOIN refunds AS r ON r.order_id = o.order_id")
     ]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [REVERSED_NET_REVENUE, REVERSED_JOINED + NET_REVENUE_OF_JOINED],
+    ids=["one-scope", "across-scopes"],
+)
+def test_sem003_reports_the_later_side_repeating(example: DataProductContract, sql: str) -> None:
+    [violation] = check_sql(example, sql).violations
+
+    assert violation.rule_id == SEM003
+    assert violation.sql_snippet == "JOIN orders AS o ON o.order_id = r.order_id"
+    assert "of r does not cover its grain [refund_id], so rows of o can repeat" in (
+        violation.message
+    )
 
 
 def test_sem003_across_scopes_off_when_fanout_allowed(example: DataProductContract) -> None:
