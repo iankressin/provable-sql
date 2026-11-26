@@ -779,7 +779,8 @@ until someone adds it to the list. These fall back too:
 *   `IN (SELECT ...)`, scalar subqueries, `EXISTS` and any other subquery
     outside `FROM`;
 *   `COLUMNS(...)`; star modifiers (`EXCLUDE`, `REPLACE`, `RENAME`, or a
-    `LIKE`, `GLOB` or `SIMILAR TO` pattern); `.*` on a struct; and `*` over a
+    `LIKE`, `ILIKE`, `GLOB` or `SIMILAR TO` pattern; a star with any argument
+    falls back); `.*` on a struct; and `*` over a
     `USING` or `NATURAL` join or over a column with no name;
 *   a table or CTE alias used as a value, which DuckDB reads as the whole row,
     list column included;
