@@ -1949,24 +1949,48 @@ closed" rule requires.
 
 *   **Type / Scope**: Row-level provenance.
 *   **Proposed Changes**:
-    `rewrite_for_provenance(sql, contract) -> Rewritten | Fallback` applies the
-    Layer 3a rules using the lineage scope helpers. A query with aggregates
-    and no `GROUP BY` counts as one group, so each `_prov_t` merges every
-    row's list.
-    `source_row_id(alias, grain) -> exp.Expression` builds `_src_rid`:
+    `rewrite_for_provenance(sql, contract, input_columns=None) -> Rewritten(sql, columns) | Fallback(reason)`
+    applies the Layer 3a rules using the lineage scope helpers. A query with
+    aggregates and no `GROUP BY` counts as one group, so each `_prov_t`
+    merges every row's list. `input_columns` maps each input to its column
+    names in DuckDB's order, for star expansion. It defaults to the
+    contract's columns, whose order can differ from DuckDB's and which can
+    miss columns, since the schema check allows undeclared ones.
+    `Rewritten.columns` maps each input the query reads to the result column
+    that holds its list. `Rewritten.sql` changes on every call, since those
+    names carry the per-run suffix. A construct the rewriter refuses gives
+    the reason `row-level provenance does not support <construct>`; any
+    other exception gives its type and text.
+    `source_row_id(alias, grain) -> exp.Expr` builds `_src_rid`:
     `CAST(c AS VARCHAR)` for a one-column grain, and
-    `to_json([CAST(c1 AS VARCHAR), CAST(c2 AS VARCHAR), ...])` for more, since
-    a DuckDB list needs one element type. The tracer calls the same function.
-    `capture_provenance(conn, sql, contract) -> ProvenanceResult(mode, fallback_reason, table, inputs, check)`
-    runs the rewritten query into `__prov__`, keeps the grain and `_prov_*`
-    columns, writes `coalesce(_prov_t, [])` so an unmatched outer-join row
-    holds an empty list, and checks that the grain-key sets match
-    `__output__`. `check` is the `provenance` `CheckResult`. It fails, with
-    the error text or the count of unmatched keys, when the rewritten query
-    errors or the sets differ, and the audit then fails. An exception while
-    rewriting becomes a fallback whose reason is the exception text; the
-    fallback sidecar has one column, `input` (VARCHAR), with one row per
-    contract input, and `check` passes.
+    `CAST(to_json([CAST(c1 AS VARCHAR), CAST(c2 AS VARCHAR), ...]) AS VARCHAR)`
+    for more, since a DuckDB list needs one element type and every list is
+    `VARCHAR[]`. The tracer calls the same function.
+    `capture_provenance(conn, sql, contract) -> ProvenanceResult(fallback_reason, table, inputs, check)`
+    reads each input's columns with `DESCRIBE`, so every contract input must
+    be registered on `conn`; a missing one raises a DuckDB error. It fails
+    the check on a NULL grain value in an input the query reads. It then
+    runs the rewritten query into `__prov__` and requires the last columns
+    to be the list columns the rewrite made, as `VARCHAR[]`, once each. A
+    view renames a repeated column (`p`, `p_1`) while `SELECT p` still reads
+    the first copy, so a copy of a list column would show there. It runs
+    the Layer 3a row check against `__output__`, then replaces `__prov__`
+    with the sidecar, which holds the grain columns and, for each contract
+    input, `coalesce(_prov_t, [])` so an unmatched outer-join row holds an
+    empty list, or `[]` when the query does not read that input. `check` is
+    the `provenance` `CheckResult`, with `tolerance` set and `observed` the
+    count of unmatched rows. It fails, with the error text or that count,
+    when a traced grain value is NULL, the rewritten query errors, the list
+    columns are wrong or the rows differ, and the audit then fails. The row
+    check replaces the planned grain-key check, which a copy that kept the
+    keys but changed other cells would pass. `mode` is a property,
+    `tuple_level` when `fallback_reason` is `None` and
+    `table_level_fallback` otherwise, so the two cannot disagree. `inputs`
+    is the contract's input names in order, in both modes. `table` is the
+    sidecar. It is `None` when the check fails before the sidecar is built,
+    and present when only the row check fails. On a fallback, `table` has one
+    column, `input` (VARCHAR), with one row per contract input, and `check`
+    passes.
 
 #### 28. `./src/verielt/runtime/attestation.py` (Create)
 
@@ -2542,19 +2566,33 @@ closed" rule requires.
 *   **Type / Scope**: Unit tests, WP-4.
 *   **Proposed Changes**: A flat join with `GROUP BY` gives `tuple_level`, and
     summing the traced `gross_amount * fx_rate` reproduces `gross_revenue`
-    within 1e-9. In the pre-aggregated refunds CTE, refund IDs reach the outer
+    within 1e-9. That test gives each order at most one refund, since with a
+    fan-out each order ID appears once and the sum cannot match. A second
+    test pins that each ID appears once. In the
+    pre-aggregated refunds CTE, refund IDs reach the outer
     row, and summing them reproduces `total_refunds` within 1e-9. Unmatched
-    left-join rows hold `[]`, not NULL. A self-join merges lists.
+    left-join rows hold `[]`, not NULL. A self-join merges lists, and so does
+    an input read twice through a CTE.
     `SELECT DISTINCT` merges the lists of the rows it collapses, as
     `GROUP BY` does. An aggregate with no `GROUP BY` gives one row holding
-    every source ID. Lists are sorted and identical across two runs.
+    every source ID, for `SUM`, `fsum` and `HAVING true`. Lists are sorted and
+    identical across two runs.
     Multi-column grain IDs over a VARCHAR and an INTEGER column bind without
-    error and don't collide. A forced grain-set mismatch and a rewritten query
-    that errors each fail the `provenance` check. A recursive CTE, `UNION`,
-    `INTERSECT`, `EXCEPT`, `PIVOT`, `UNPIVOT`, a window function,
-    `IN (SELECT ...)`, a scalar subquery and `LATERAL` each give
-    `table_level_fallback` with a reason naming the construct and a sidecar
-    with one `input` column, and raise nothing.
+    error and don't collide. A missing or repeated grain key, a DOUBLE cell
+    0.02 off, a changed integer cell, an extra output column, a NULL in a
+    traced input's grain, a list column the rewrite did not make and a
+    rewritten query that errors each fail the `provenance` check. A DOUBLE gap
+    of 1e-12 passes at the example's 0.01 and fails when the contract declares
+    no tolerance. A NULL grain in an input the query does not read passes.
+    Stars expand to the columns DuckDB sees and never copy a list column, and
+    names the SQL or the inputs choose cannot change the IDs. A case for each
+    construct in Layer 3a's fallback list, and `random`, `uuid`,
+    `gen_random_uuid`, `now`, `current_date`, `CURRENT_TIMESTAMP`, `ago` and
+    `current_query` in a filter, gives `table_level_fallback` with a reason
+    naming the construct and a sidecar with one `input` column, and raises
+    nothing. `nextval` and a `PIVOT` statement, which DuckDB never runs as
+    contract SQL, fall back in the rewriter. `year`, `date_trunc` and
+    `assert_true` stay `tuple_level`.
 
 #### 55. `./tests/test_wap_runner.py` (Create)
 
