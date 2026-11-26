@@ -679,37 +679,54 @@ for which `condition` is true, or raises `NoSuchExample`.
     already ran returns its stored result, and `find` keeps and returns the
     smallest failing case found so far. The cap counts runs, not
     seconds, so every machine returns the same witness.
-3.  **Forced cases.** Before calling `find`, evaluate the condition on these
-    fixed databases: every input empty, and each input empty in turn, with the
-    inputs that reference it also empty and the others holding one row (the
-    plan's #22 gives the values). These are tried first, since Hypothesis may not
-    produce them within 50 examples.
-4.  **Settings.** `max_examples = fuzz_cases` (default 50), `database = None`,
-    `deadline = None`, `phases = [generate, shrink]`, and the `too_slow`,
-    `data_too_large` and `large_base_example` health checks suppressed.
-    Discarded cases, and cases that repeat an earlier database, count toward
-    `max_examples`.
-5.  **Result.** `NoSuchExample` means the fuzz check passed. Otherwise the
-    `CounterexampleWitness` holds the rows per input after per-row deletions,
-    the output those rows produce (none after a SQL error), and every failing
-    check with its values. The evidence records the Hypothesis version, seed,
-    examples run, cases discarded, the shrink cap and the shrink runs used.
+3.  **Forced cases.** Before calling `find`, evaluate the condition, without
+    its stop, on these fixed databases: every input empty, and each input
+    empty in turn, with the inputs that reference it also empty and the
+    others holding one row (the plan's #22 gives the values). These are tried
+    first, since Hypothesis may not produce them within 50 examples.
+4.  **Settings.** `max_examples = 10 × fuzz_cases` (default 50 cases, so
+    500), `database = None`, `deadline = None`, `phases = [generate, shrink]`,
+    and the `too_slow`, `data_too_large` and `large_base_example` health
+    checks suppressed. `find` itself suppresses every health check.
+    Hypothesis counts discarded and repeated cases toward `max_examples`, so
+    the condition counts the distinct databases that reach the SQL, forced
+    cases included, and stops `find` once `fuzz_cases` of them have passed
+    (#22). `max_examples` only bounds the search. Marking repeats invalid
+    with `assume(False)` instead would change a database's answer once it
+    had run, and `find` raises `FlakyFailure` when shrinking re-runs a case
+    and gets a new answer.
+5.  **Result.** `NoSuchExample`, or the stop at `fuzz_cases`, means the fuzz
+    check passed. Otherwise the `CounterexampleWitness` holds the rows per
+    input after per-row deletions, the output those rows produce (none after
+    a SQL error), and every failing check with its values. The evidence
+    records the Hypothesis version, seed, examples run, cases discarded,
+    databases checked, the shrink cap and the shrink runs used.
     `examples_run` counts each database the condition ran, forced cases and
     shrink runs included. Cache answers and the final witness run do not
-    count. `discarded` counts the cases an assumption rejected.
+    count. `discarded` counts the cases an assumption rejected. `checked`
+    counts the rest, the distinct databases that reached the SQL, so
+    `examples_run` is `checked` plus `discarded`. A pass checks `fuzz_cases`
+    databases, unless the forced cases alone exceed that or the search gives
+    up first. A run that gives up still passes (see Known limits).
 
 Hypothesis shrinks by emptying slots and simplifying values, so a witness
 reads in small whole numbers, not random amounts: at seed 42, one order of
 1.0 at a rate of 2.0 with two refunds of 1.0. If shrinking is slow, the step
 cap above decides what gives way (Q14).
 
-**Known limits.** A pass rests on fewer checked databases than `num_cases`,
-since discarded and repeated cases count toward it. With the corrected
-example SQL and 50 cases, 16 distinct databases reach the SQL at seed 42, 28
-at seed 1 and 12 at seed 2, forced cases included. The rest repeat an earlier
-database or break `refunds_within_order`. The evidence shows this through
-`examples_run` and `discarded`. At 50 cases the fuzzer finds the example
-fan-out bug in 190 of 200 seeds (0 to 199). The other 10 pass.
+**Known limits.** A pass rests on `checked` databases. That is `num_cases`
+unless the search gives up first. `find` tries at most 10 × `num_cases`
+cases, so it falls short when more than nine cases in ten repeat a database
+or break an assumption. A table whose only column is a BOOLEAN key, for
+example, can hold just five distinct contents, so its run checks 5. Such a
+run still passes, since every database it reached passed, and `checked`
+records the count. With the example SQL and 50 cases, no seed from 0 to 199
+gives up: reaching 50 databases takes 69 to 237 cases (median 136.5), and
+`refunds_within_order` discards 2 to 143 of them. At 50 cases the fuzzer
+finds the example fan-out bug in 199 of 200 seeds (0 to 199). Seed 120
+checks 50 databases and passes. A run of the corrected SQL takes a median
+of 0.87 seconds and at most 1.26, measured with other work running on the
+same machine.
 
 ### Layer 3a: Row-level provenance (`runtime/provenance.py`)
 
@@ -799,7 +816,7 @@ NULL with an error message. `payload` keeps `first-draft.md`'s fields and adds:
 *   `input_checks`: one result per grain, non-null, relationship, per-row
     check and multi-input assumption.
 *   `fuzz_checks`: `engine: "hypothesis"`, `engine_version`, `seed`,
-    `examples_run`, `discarded`, `max_shrink_runs`, `shrink_runs`.
+    `examples_run`, `discarded`, `checked`, `max_shrink_runs`, `shrink_runs`.
 *   `provenance.fallback_reason` when the mode is `table_level_fallback`.
 *   `execution_env`: `verielt_version`, `duckdb_version`, `sqlglot_version`,
     `python_version`, `threads: 1`, `git_commit` and `git_dirty`; the git
@@ -1013,9 +1030,10 @@ Made by the author:
     real inputs and obeyed by the fuzzer by discarding cases.
 *   **Q14 – Slow shrinking:** cap the number of shrink runs, not the time.
     The default of 500 stays. On `buggy_fanout.sql` at 50 cases over seeds 0
-    to 199, the fuzzer finds the bug in 190 of 200 seeds. Shrinking takes 39
-    to 84 runs (57 at seed 42), so the cap never binds. Every witness has 3
-    rows, one order and two refunds.
+    to 199, the fuzzer finds the bug in 199 of 200 seeds. Shrinking takes 39
+    to 84 runs (58 at seed 42), so the cap never binds. Every witness has 3
+    rows, one order and two refunds. A run takes a median of 1.12 seconds and
+    at most 1.82.
 *   **Q15 – Replay tolerance:** exact match only, unless the consumer passes
     `--accept-tolerance`.
 *   **Git commit (from reconciling with `docs/sota.md`):** recorded as optional
@@ -1493,7 +1511,7 @@ closed" rule requires.
     `output_grain`, `output_not_null`, `output_types` and `provenance`.
     Per-row checks, assumptions and invariants use their contract IDs.
     `CounterexampleWitness(inputs: dict[str, list[dict]], output: list[dict], failures: list[CheckResult])`;
-    `FuzzResult(passed, engine, engine_version, seed, num_cases, examples_run, discarded, max_shrink_runs, shrink_runs, witness)`.
+    `FuzzResult(passed, engine, engine_version, seed, num_cases, examples_run, discarded, checked, max_shrink_runs, shrink_runs, witness)`.
 
 #### 7a. `./src/verielt/errors.py` (Create)
 
@@ -1526,7 +1544,7 @@ closed" rule requires.
             Paths are file names in the evidence file's folder.
         *   `static_checks: StaticCheckResult`.
         *   `fuzz_checks`:
-            `{passed, engine, engine_version, seed, num_cases, examples_run, discarded, max_shrink_runs, shrink_runs}`,
+            `{passed, engine, engine_version, seed, num_cases, examples_run, discarded, checked, max_shrink_runs, shrink_runs}`,
             or `null` when the run used `--no-fuzz`. A published run never
             has a witness, so none is stored.
         *   `input_checks: list[CheckResult]`.
@@ -1790,7 +1808,7 @@ closed" rule requires.
     calling `build_tables` per case, which opens a DuckDB connection each time,
     about 10 ms and half the cost of a case. A test checks that both paths
     type a case the same way.
-    *   **Forced cases** run first, through the condition: every input empty;
+    *   **Forced cases** run first, through the cache below: every input empty;
         then, for each input in relationship order, that input empty, every
         input that references it (directly or through others) empty, and
         every other input holding one row. That row holds VARCHAR `"a"`,
@@ -1800,19 +1818,24 @@ closed" rule requires.
         columns copy the parent's row. Forced values ignore the narrowing in
         #21. Identical databases run once. A forced case that fails becomes the
         witness at once: `find` is not called and `shrink_runs` is 0. Forced
-        cases count toward `examples_run`, and toward `discarded` when an
-        assumption rejects them.
+        cases count toward `examples_run`, toward `discarded` when an
+        assumption rejects them, and toward `checked` otherwise. `find` runs
+        only when they leave fewer than `num_cases` checked.
     *   **Search.** `hypothesis.find` gets the Layer 2b settings,
         `random=random.Random(seed)`, and a condition that wraps `_run_case`
-        with a cache and the shrink cap. The cache keys each example by
-        `json.dumps(example, sort_keys=True, default=str)`. A key seen before
+        with a cache, the shrink cap and a stop. The cache keys each example
+        by `json.dumps(example, sort_keys=True, default=str)`. A key seen before
         returns its stored result without running anything and is not a
         shrink run. After the first failure each new key counts as one shrink
         run; once `max_shrink_runs` new keys have run, a new key returns false
         without running anything and is not stored. Before `find` returns,
         Hypothesis replays the example it chose; that example always ran
         before, so the cache answers true and `find` returns instead of
-        raising `FlakyFailure`.
+        raising `FlakyFailure`. Before any failure, once `checked` reaches
+        `num_cases`, the condition raises `_Enough`, a `BaseException`.
+        Hypothesis lets it through, as it does `KeyboardInterrupt`, and `fuzz`
+        reads it as a pass. No database ever gets two different answers,
+        which Hypothesis needs when it re-runs a case.
     *   **Witness.** `_run_case` runs once more, without the cap, on the
         returned example, to collect the rows and the failing checks. This
         run does not count toward `examples_run`.
