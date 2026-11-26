@@ -112,7 +112,7 @@ class Context:
                 self.contract.transformation.allow_mixed_units,
             )
             repeated = _repeated(view, sources, env)
-            shape = _scope_shape(view, env, repeated)
+            shape = _scope_shape(view, sources, env, repeated)
             shapes[view.scope] = shape
             checked.append(CheckedScope(view, sources, env, shape, repeated))
         return checked
@@ -321,7 +321,10 @@ def _sides(
 
 
 def _scope_shape(
-    view: ScopeView, env: Env, repeated: Mapping[Fanout, set[tuple[str, str]]]
+    view: ScopeView,
+    sources: Mapping[str, TableShape],
+    env: Env,
+    repeated: Mapping[Fanout, set[tuple[str, str]]],
 ) -> TableShape:
     query = view.scope.expression
     if not isinstance(query, exp.Select):
@@ -331,13 +334,15 @@ def _scope_shape(
     columns = {name: infer(node, env)[0] for name, node in named}
     exposed: dict[Varies, str] = {}
     for name, node in named:
-        if isinstance(node, exp.Column) and (found := env.resolve(node)):
+        column = node.unalias()
+        if isinstance(column, exp.Column) and (found := env.resolve(column)):
             exposed.setdefault(Varies(*found), name)
     own = {
         name: meta.map_varies(lambda unit: Varies(SELF, exposed.get(unit, unit.column)))
         for name, meta in columns.items()
     }
-    return TableShape(own, _grain(view, named), _carried(view, env, named, repeated))
+    grain = _grain(view, named, sources, exposed)
+    return TableShape(own, grain, _carried(view, env, named, repeated))
 
 
 def _carried(
@@ -378,14 +383,37 @@ def _expand(projection: exp.Expr, env: Env) -> list[tuple[str, exp.Expr]]:
     ]
 
 
-def _grain(view: ScopeView, named: list[tuple[str, exp.Expr]]) -> frozenset[str] | None:
+def _grain(
+    view: ScopeView,
+    named: list[tuple[str, exp.Expr]],
+    sources: Mapping[str, TableShape],
+    exposed: Mapping[Varies, str],
+) -> frozenset[str] | None:
     if view.distinct:
         return frozenset(name for name, _ in named)
+    if not view.group_by:
+        return _source_grain(view, sources, exposed)
     by_expression = {node.unalias(): name for name, node in named}
     keys = [by_expression.get(key) for key in view.group_by]
-    if not keys or None in keys:
+    if None in keys:
         return None
     return frozenset(key for key in keys if key is not None)
+
+
+def _source_grain(
+    view: ScopeView, sources: Mapping[str, TableShape], exposed: Mapping[Varies, str]
+) -> frozenset[str] | None:
+    # Filtering one source only drops rows, so its grain holds. UNNEST in the projection
+    # is a UDTF that repeats rows, and PIVOT reshapes them.
+    if view.joins or len(sources) != 1 or _collapses(view) or view.scope.find(exp.UDTF, exp.Pivot):
+        return None
+    [(alias, shape)] = sources.items()
+    if shape.grain is None:
+        return None
+    columns = [Varies(alias, column) for column in shape.grain]
+    if not all(column in exposed for column in columns):
+        return None
+    return frozenset(exposed[column] for column in columns)
 
 
 def _join_keys(
