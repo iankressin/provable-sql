@@ -1,9 +1,11 @@
 import base64
 import hashlib
 import json
+import os
 import re
 import stat
 import struct
+import threading
 import uuid
 from collections.abc import Callable, Sequence
 from datetime import date
@@ -15,6 +17,7 @@ import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from conftest import BAD_PRODUCT_NAMES
 from pydantic import ValidationError
 
 from verielt.errors import KeyFileError, VerieltError
@@ -658,3 +661,135 @@ def test_evidence_round_trips_through_a_file(
     assert raw["runtime_invariants"][0]["rhs"] is None
     assert loaded == bundle
     assert verify_bundle_signature(loaded, load_public_key(keys.public_path), raw)
+
+
+@pytest.mark.parametrize("name", BAD_PRODUCT_NAMES)
+def test_product_dir_rejects_a_name_that_is_not_a_plain_folder_name(
+    tmp_path: Path, name: str
+) -> None:
+    with pytest.raises(VerieltError, match="letters, digits"):
+        product_dir(tmp_path / "publish", name)
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_product_dir_rejects_a_folder_that_resolves_outside_the_publish_folder(
+    tmp_path: Path,
+) -> None:
+    publish = tmp_path / "publish"
+    publish.mkdir()
+    (tmp_path / "elsewhere").mkdir()
+    (publish / "mart").symlink_to(tmp_path / "elsewhere", target_is_directory=True)
+
+    with pytest.raises(VerieltError, match="outside"):
+        product_dir(publish, "mart")
+
+
+def test_product_dir_names_a_folder_directly_under_the_publish_folder(tmp_path: Path) -> None:
+    assert product_dir(tmp_path, "mart_daily-revenue.v2") == tmp_path / "mart_daily-revenue.v2"
+
+
+def test_two_promotes_at_once_each_leave_a_whole_current(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = product_dir(tmp_path, "mart")
+    run_ids = [new_staging_dir(folder)[0] for _ in range(2)]
+    both_written = threading.Barrier(2, timeout=5)
+    real_replace = os.replace
+
+    def replace_together(source: Path, target: Path) -> None:
+        both_written.wait()
+        real_replace(source, target)
+
+    monkeypatch.setattr(os, "replace", replace_together)
+    errors: list[BaseException] = []
+
+    def publish(run_id: str) -> None:
+        try:
+            promote(folder, run_id)
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=publish, args=(run_id,)) for run_id in run_ids]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
+    assert (folder / "CURRENT").read_text(encoding="ascii") in {f"{run}\n" for run in run_ids}
+    assert resolve_current(folder).name in run_ids
+    assert sorted(path.name for path in folder.iterdir()) == [".staging", "CURRENT", "runs"]
+
+
+def test_failed_current_swap_removes_its_pointer_file_and_keeps_current(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = product_dir(tmp_path, "mart")
+    first_id, _ = new_staging_dir(folder)
+    promote(folder, first_id)
+    second_id, _ = new_staging_dir(folder)
+
+    def refuse(source: Path, target: Path) -> None:
+        raise OSError("no space left on device")
+
+    monkeypatch.setattr(os, "replace", refuse)
+
+    with pytest.raises(OSError, match="no space left"):
+        promote(folder, second_id)
+
+    assert sorted(path.name for path in folder.iterdir()) == [".staging", "CURRENT", "runs"]
+    assert resolve_current(folder).name == first_id
+    # The rename came first, so the new run stays in runs/ with no CURRENT naming it.
+    assert (folder / "runs" / second_id).is_dir()
+
+
+def test_promote_flushes_the_run_before_the_rename_and_current_after_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = product_dir(tmp_path, "mart")
+    run_id, staging = new_staging_dir(folder)
+    (staging / "mart.parquet").write_bytes(b"data")
+    (staging / "mart.evidence.json").write_bytes(b"{}")
+    opened: dict[int, Path] = {}
+    events: list[tuple[str, ...]] = []
+    real_open, real_fsync, real_rename, real_replace = os.open, os.fsync, os.rename, os.replace
+
+    def where(path: Any) -> str:
+        return str(Path(path).relative_to(folder))
+
+    def recording_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        fd = real_open(path, flags, *args, **kwargs)
+        opened[fd] = Path(path)
+        return fd
+
+    def recording_fsync(fd: int) -> None:
+        events.append(("fsync", where(opened[fd]) if fd in opened else "a file opened elsewhere"))
+        real_fsync(fd)
+
+    def recording_rename(source: Any, target: Any) -> None:
+        events.append(("rename", where(source), where(target)))
+        real_rename(source, target)
+
+    def recording_replace(source: Any, target: Any) -> None:
+        events.append(("replace", where(source), where(target)))
+        real_replace(source, target)
+
+    monkeypatch.setattr(os, "open", recording_open)
+    monkeypatch.setattr(os, "fsync", recording_fsync)
+    monkeypatch.setattr(os, "rename", recording_rename)
+    monkeypatch.setattr(os, "replace", recording_replace)
+
+    promote(folder, run_id)
+
+    assert events == [
+        ("fsync", f".staging/{run_id}/mart.evidence.json"),
+        ("fsync", f".staging/{run_id}/mart.parquet"),
+        ("fsync", f".staging/{run_id}"),
+        ("rename", f".staging/{run_id}", f"runs/{run_id}"),
+        ("fsync", "runs"),
+        ("fsync", "."),
+        ("fsync", f"CURRENT.{run_id}.tmp"),
+        ("replace", f"CURRENT.{run_id}.tmp", "CURRENT"),
+        ("fsync", "."),
+    ]

@@ -3,6 +3,7 @@ from typing import Annotated, Literal, Self
 from pydantic import AfterValidator, Field, StringConstraints, model_validator
 
 from verielt.results import Scalar, Sha256Hex, StrictModel
+from verielt.runtime.layout import PRODUCT_NAME_RULE, is_product_name
 
 BUILT_IN_CHECK_IDS = frozenset({"output_grain", "output_not_null", "output_types", "provenance"})
 
@@ -13,13 +14,19 @@ def _not_built_in(value: str) -> str:
     return value
 
 
+def _product_name(value: str) -> str:
+    if not is_product_name(value):
+        raise ValueError(f"must be {PRODUCT_NAME_RULE}, got {value!r}")
+    return value
+
+
 Identifier = Annotated[str, StringConstraints(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")]
 CheckId = Annotated[Identifier, AfterValidator(_not_built_in)]
 Tolerance = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 
 
 class MetadataSpec(StrictModel):
-    name: str
+    name: Annotated[str, AfterValidator(_product_name)]
     version: str
     owner: str
     description: str | None = None

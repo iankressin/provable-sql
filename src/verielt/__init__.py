@@ -1,5 +1,6 @@
 from verielt.contracts import load_contract, load_policy, write_policy
 from verielt.runtime import generate_keypair
+from verielt.runtime.wap_runner import run_pipeline
 from verielt.static_analysis import check_sql
 from verielt.verification import fuzz
 
@@ -12,5 +13,6 @@ __all__ = [
     "generate_keypair",
     "load_contract",
     "load_policy",
+    "run_pipeline",
     "write_policy",
 ]

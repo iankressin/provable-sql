@@ -1,4 +1,5 @@
 import os
+import re
 import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -8,6 +9,13 @@ from verielt.errors import VerieltError
 CURRENT = "CURRENT"
 RUNS = "runs"
 STAGING = ".staging"
+# A product name becomes a folder and file names, so only plain characters are allowed.
+_PRODUCT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+PRODUCT_NAME_RULE = "1 to 128 letters, digits, '.', '_' or '-', starting with a letter or digit"
+
+
+def is_product_name(name: str) -> bool:
+    return _PRODUCT_NAME.fullmatch(name) is not None
 
 
 @dataclass(frozen=True)
@@ -18,7 +26,14 @@ class ArtifactPaths:
 
 
 def product_dir(publish_dir: Path, product: str) -> Path:
-    return Path(publish_dir) / product
+    """The product's folder, which must sit directly under the publish folder."""
+    if not is_product_name(product):
+        raise VerieltError(f"product name {product!r} must be {PRODUCT_NAME_RULE}")
+    publish_dir = Path(publish_dir)
+    folder = publish_dir / product
+    if folder.resolve().parent != publish_dir.resolve():
+        raise VerieltError(f"{folder}: resolves to {folder.resolve()}, outside {publish_dir}")
+    return folder
 
 
 def new_staging_dir(product_dir: Path) -> tuple[str, Path]:
@@ -29,17 +44,43 @@ def new_staging_dir(product_dir: Path) -> tuple[str, Path]:
 
 
 def promote(product_dir: Path, run_id: str) -> Path:
+    """Moves a staged run into runs/ and points CURRENT at it.
+
+    Each step reaches the disk before the next starts, so after a crash CURRENT never names a
+    run whose files are not there.
+    """
     product_dir = Path(product_dir)
+    staging = product_dir / STAGING / run_id
     run_dir = product_dir / RUNS / run_id
+    for path in sorted(staging.rglob("*")):
+        _fsync(path)
+    _fsync(staging)
     run_dir.parent.mkdir(exist_ok=True)
-    (product_dir / STAGING / run_id).rename(run_dir)
-    pointer = product_dir / f"{CURRENT}.tmp"
-    with pointer.open("w", encoding="ascii") as handle:
-        handle.write(run_id + "\n")
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(pointer, product_dir / CURRENT)
+    staging.rename(run_dir)
+    _fsync(run_dir.parent)
+    _fsync(product_dir)
+    # One pointer file per run, so two runs promoting at once cannot write the same file.
+    pointer = product_dir / f"{CURRENT}.{run_id}.tmp"
+    try:
+        fd = os.open(pointer, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o666)
+        with os.fdopen(fd, "w", encoding="ascii") as handle:
+            handle.write(run_id + "\n")
+            handle.flush()
+            os.fsync(fd)
+        os.replace(pointer, product_dir / CURRENT)
+    except OSError:
+        pointer.unlink(missing_ok=True)
+        raise
+    _fsync(product_dir)
     return run_dir
+
+
+def _fsync(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def resolve_current(product_dir: Path) -> Path:
