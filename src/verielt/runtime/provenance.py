@@ -1,4 +1,4 @@
-import re
+import secrets
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache
@@ -12,15 +12,9 @@ from sqlglot.optimizer.scope import Scope
 from verielt.contracts import LoadedContract, TableSpec
 from verielt.errors import ContractError
 from verielt.results import CheckResult
-from verielt.runtime.engine import (
-    column_types,
-    connect,
-    fetch_arrow,
-    quote_identifier,
-    run_into,
-)
+from verielt.runtime.engine import connect, fetch_arrow, quote_identifier, run_into
 from verielt.static_analysis.lineage import DIALECT, ScopeView, parse, scope_views
-from verielt.verification.input_checks import Check, Outcome, count_check
+from verielt.verification.input_checks import Check, CheckError, Outcome, count_check
 from verielt.verification.invariants import OUTPUT_TABLE
 
 ProvenanceMode = Literal["tuple_level", "table_level_fallback"]
@@ -28,12 +22,10 @@ ProvenanceMode = Literal["tuple_level", "table_level_fallback"]
 CHECK_ID: Final = "provenance"
 PROV_TABLE = "__prov__"
 SOURCE_ALIAS = "__src"
-EMPTY_LIST = "CAST([] AS VARCHAR[])"
+LIST_TYPE = "VARCHAR[]"
+EMPTY_LIST = f"CAST([] AS {LIST_TYPE})"
 # Registered Arrow inputs live in DuckDB's temp catalog and resolve with these qualifiers.
 INPUT_QUALIFIERS = frozenset({("", ""), ("", "main"), ("", "temp"), ("temp", "main")})
-# The lists are read back by name, and DuckDB binds a repeated name to its first column,
-# so a user column of the same name would replace them.
-RESERVED_NAME = re.compile(r"(?<![A-Za-z0-9_])_prov_", re.IGNORECASE)
 
 
 class Unsupported(Exception):
@@ -54,14 +46,6 @@ def _is_scalar_subquery(node: exp.Expr) -> bool:
     )
 
 
-def _uses_reserved_name(node: exp.Expr) -> bool:
-    if isinstance(node, exp.Identifier):
-        return RESERVED_NAME.search(node.name) is not None
-    if isinstance(node, exp.Literal) and node.is_string:
-        return RESERVED_NAME.search(node.name) is not None
-    return False
-
-
 UNSUPPORTED: tuple[tuple[str, Callable[[exp.Expr], bool]], ...] = (
     ("recursive CTE", lambda node: isinstance(node, exp.With) and bool(node.args.get("recursive"))),
     ("UNION", lambda node: isinstance(node, exp.Union)),
@@ -74,14 +58,14 @@ UNSUPPORTED: tuple[tuple[str, Callable[[exp.Expr], bool]], ...] = (
     ("a scalar subquery", _is_scalar_subquery),
     ("LATERAL", lambda node: isinstance(node, exp.Lateral)),
     ("COLUMNS(...)", lambda node: isinstance(node, exp.Columns)),
-    ("a name starting with _prov_, which provenance reserves", _uses_reserved_name),
 )
 
 
 @dataclass(frozen=True)
 class Rewritten:
     sql: str
-    inputs: tuple[str, ...]
+    # Each input the query reads, mapped to the column of the query's result that holds its list.
+    columns: dict[str, str]
 
 
 @dataclass(frozen=True)
@@ -92,7 +76,7 @@ class Fallback:
 @dataclass(frozen=True)
 class ProvenanceResult:
     fallback_reason: str | None
-    # None only when the provenance query failed to run.
+    # None when the provenance query failed or gave list columns the rewrite did not make.
     table: pa.Table | None
     inputs: tuple[str, ...]
     check: CheckResult
@@ -119,8 +103,6 @@ def capture_provenance(
 ) -> ProvenanceResult:
     inputs = tuple(contract.spec.inputs)
     rewritten = rewrite_for_provenance(sql, contract)
-    if isinstance(rewritten, Rewritten):
-        rewritten = _reserved_input_column(conn, inputs) or rewritten
     if isinstance(rewritten, Fallback):
         table = pa.table({"input": pa.array(inputs, pa.string())})
         return ProvenanceResult(rewritten.reason, table, inputs, _fallback_check(conn))
@@ -133,8 +115,10 @@ def capture_provenance(
     )
     try:
         run_into(conn, rewritten.sql, PROV_TABLE)
-        run_into(conn, _sidecar_sql(grain, inputs, rewritten.inputs), PROV_TABLE)
-    except (duckdb.Error, ContractError) as exc:
+        _require_list_columns_last(conn, list(rewritten.columns.values()))
+        run_into(conn, _sidecar_sql(grain, inputs, rewritten.columns), PROV_TABLE)
+        _require_list_columns_last(conn, [prov_column(name) for name in inputs])
+    except (duckdb.Error, ContractError, CheckError) as exc:
         return ProvenanceResult(None, None, inputs, check.fail(str(exc)))
     return ProvenanceResult(None, fetch_arrow(conn, PROV_TABLE), inputs, check.run(conn))
 
@@ -146,19 +130,43 @@ def rewrite_for_provenance(sql: str, contract: LoadedContract) -> Rewritten | Fa
         for construct, found in UNSUPPORTED:
             if any(found(node) for node in nodes):
                 raise Unsupported(construct)
+        # The SQL cannot know this suffix, so no column it names or builds can take a list's
+        # place. DuckDB binds a repeated name to its first column without an error.
+        token = _run_token()
+        columns = {name: f"{prov_column(name)}_{token}" for name in contract.spec.inputs}
+        _name_unaliased_subqueries(tree, token)
         exposed: dict[Scope, tuple[str, ...]] = {}
         views = scope_views(tree)
         for view in views:
-            exposed[view.scope] = _instrument(view, exposed, contract.spec.inputs)
-        return Rewritten(tree.sql(dialect=DIALECT), exposed[views[-1].scope])
+            exposed[view.scope] = _instrument(view, exposed, contract.spec.inputs, columns)
+        traced = exposed[views[-1].scope]
+        return Rewritten(tree.sql(dialect=DIALECT), {name: columns[name] for name in traced})
     except Exception as exc:  # the plan turns any rewrite failure into table-level provenance
         if isinstance(exc, Unsupported):
             return Fallback(str(exc))
         return Fallback(f"{type(exc).__name__}: {exc}")
 
 
+def _run_token() -> str:
+    return secrets.token_hex(8)
+
+
+def _name_unaliased_subqueries(tree: exp.Expr, token: str) -> None:
+    # sqlglot names an unaliased FROM subquery "", which no column reference can use.
+    unnamed = [
+        node
+        for node in tree.find_all(exp.Subquery)
+        if isinstance(node.parent, exp.From | exp.Join) and not node.alias
+    ]
+    for index, node in enumerate(unnamed):
+        node.set("alias", exp.TableAlias(this=exp.to_identifier(f"__from_{index}_{token}")))
+
+
 def _instrument(
-    view: ScopeView, exposed: Mapping[Scope, tuple[str, ...]], inputs: Mapping[str, TableSpec]
+    view: ScopeView,
+    exposed: Mapping[Scope, tuple[str, ...]],
+    inputs: Mapping[str, TableSpec],
+    columns: Mapping[str, str],
 ) -> tuple[str, ...]:
     select = view.scope.expression
     if view.scope.is_subquery:
@@ -179,50 +187,38 @@ def _instrument(
             select.set("group", exp.Group(all=True))
             aggregated = True
     reads = {
-        alias: _source_inputs(source, exposed, inputs) for alias, source in view.sources.items()
+        alias: _source_inputs(source, exposed, inputs, columns)
+        for alias, source in view.sources.items()
     }
     for step in view.joins:
         earlier = {name for alias in step.before for name in reads[alias]}
         shared = earlier.intersection(reads[step.alias])
         if step.join.method == "NATURAL" and shared:
             raise Unsupported(f"a NATURAL JOIN of two sources that both read {min(shared)}")
-    _exclude_from_stars(select, reads)
+    _exclude_from_stars(select, reads, columns)
     lists: dict[str, list[exp.Expr]] = {}
     for alias, names in reads.items():
         for name in names:
-            lists.setdefault(name, []).append(exp.column(prov_column(name), alias, quoted=True))
+            lists.setdefault(name, []).append(exp.column(columns[name], alias, quoted=True))
     traced = tuple(name for name in inputs if name in lists)
     for name in traced:
         value = _merge(lists[name], aggregated)
-        select.select(exp.alias_(value, prov_column(name), quoted=True), append=True, copy=False)
+        select.select(exp.alias_(value, columns[name], quoted=True), append=True, copy=False)
     return traced
-
-
-def _reserved_input_column(
-    conn: duckdb.DuckDBPyConnection, inputs: Sequence[str]
-) -> Fallback | None:
-    # Undeclared input columns pass the schema check, and SELECT * in a scan carries them.
-    for name in inputs:
-        for column, type_name in column_types(conn, name).items():
-            if RESERVED_NAME.search(column) or RESERVED_NAME.search(type_name):
-                return Fallback(
-                    f"input {name} has column {column} of type {type_name}; "
-                    "provenance reserves names starting with _prov_"
-                )
-    return None
 
 
 def _source_inputs(
     source: exp.Table | Scope,
     exposed: Mapping[Scope, tuple[str, ...]],
     inputs: Mapping[str, TableSpec],
+    columns: Mapping[str, str],
 ) -> tuple[str, ...]:
     if isinstance(source, Scope):
         return exposed[source]
     name = _input_named(source, inputs)
     if name is None:
         raise Unsupported(f"reading {source.sql(dialect=DIALECT)}, which is not a contract input")
-    source.replace(_scan(source, name, inputs[name].grain or []))
+    source.replace(_scan(source, columns[name], inputs[name].grain or []))
     return (name,)
 
 
@@ -234,18 +230,19 @@ def _input_named(table: exp.Table, inputs: Mapping[str, TableSpec]) -> str | Non
     return next((name for name in inputs if name.lower() == table.name.lower()), None)
 
 
-def _scan(table: exp.Table, input_name: str, grain: Sequence[str]) -> exp.Subquery:
+def _scan(table: exp.Table, column: str, grain: Sequence[str]) -> exp.Subquery:
     alias = table.args.get("alias") or exp.TableAlias(this=exp.to_identifier(table.name))
     inner = table.copy()
     inner.set("alias", exp.TableAlias(this=exp.to_identifier(SOURCE_ALIAS)))
     ids = exp.Array(expressions=[source_row_id(SOURCE_ALIAS, grain)])
-    scan = exp.select(exp.Star(), exp.alias_(ids, prov_column(input_name), quoted=True))
+    scan = exp.select(exp.Star(), exp.alias_(ids, column, quoted=True))
     return exp.Subquery(this=scan.from_(inner), alias=alias.copy())
 
 
-def _exclude_from_stars(select: exp.Select, reads: Mapping[str, tuple[str, ...]]) -> None:
-    # DuckDB binds a repeated column name to its first column, so a star that copied a
-    # source's list would hide the merged list added after it.
+def _exclude_from_stars(
+    select: exp.Select, reads: Mapping[str, tuple[str, ...]], columns: Mapping[str, str]
+) -> None:
+    # A star that copied a source's list would hide the merged list added after it.
     by_alias = {alias.lower(): names for alias, names in reads.items()}
     for projection in select.expressions:
         if isinstance(projection, exp.Star):
@@ -254,10 +251,10 @@ def _exclude_from_stars(select: exp.Select, reads: Mapping[str, tuple[str, ...]]
             star, covered = projection.this, [by_alias.get(projection.table.lower(), ())]
         else:
             continue
-        columns = sorted({prov_column(name) for names in covered for name in names})
-        if columns:
+        names = sorted({columns[name] for names in covered for name in names})
+        if names:
             excluded = star.args.get("except_") or []
-            star.set("except_", [*excluded, *(exp.column(c, quoted=True) for c in columns)])
+            star.set("except_", [*excluded, *(exp.column(name, quoted=True) for name in names)])
 
 
 def _merge(lists: list[exp.Expr], aggregated: bool) -> exp.Expr:
@@ -306,14 +303,35 @@ def _fallback_check(conn: duckdb.DuckDBPyConnection) -> CheckResult:
     return check.run(conn)
 
 
-def _sidecar_sql(grain: Sequence[str], inputs: Sequence[str], traced: Sequence[str]) -> str:
-    columns = [quote_identifier(column) for column in grain]
+def _require_list_columns_last(conn: duckdb.DuckDBPyConnection, names: Sequence[str]) -> None:
+    # A view renames a repeated column (p, p_1) while SELECT p still reads the first copy,
+    # so a copy of a list column shows up as a renamed column in the last places.
+    described = [
+        (str(row[0]), str(row[1]))
+        for row in conn.execute(f"DESCRIBE {quote_identifier(PROV_TABLE)}").fetchall()
+    ]
+    found = described[len(described) - len(names) :]
+    seen = [name.lower() for name, _ in described]
+    if found != [(name, LIST_TYPE) for name in names] or any(
+        seen.count(name.lower()) != 1 for name in names
+    ):
+        raise CheckError(
+            f"provenance needs the {LIST_TYPE} columns {list(names)} last, once each; "
+            f"found {described}"
+        )
+
+
+def _sidecar_sql(grain: Sequence[str], inputs: Sequence[str], columns: Mapping[str, str]) -> str:
+    selected = [quote_identifier(column) for column in grain]
     for name in inputs:
-        column = quote_identifier(prov_column(name))
-        value = f"coalesce({column}, {EMPTY_LIST})" if name in traced else EMPTY_LIST
-        columns.append(f"{value} AS {column}")
+        value = (
+            f"coalesce({quote_identifier(columns[name])}, {EMPTY_LIST})"
+            if name in columns
+            else EMPTY_LIST
+        )
+        selected.append(f"{value} AS {quote_identifier(prov_column(name))}")
     keys = ", ".join(quote_identifier(column) for column in grain)
-    return f"SELECT {', '.join(columns)} FROM {quote_identifier(PROV_TABLE)} ORDER BY {keys}"
+    return f"SELECT {', '.join(selected)} FROM {quote_identifier(PROV_TABLE)} ORDER BY {keys}"
 
 
 def _unmatched_keys_sql(grain: Sequence[str]) -> str:
