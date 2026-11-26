@@ -873,6 +873,26 @@ def test_values_read_no_input_and_keep_duckdb_column_names(tmp_path: Path, sql: 
     }
 
 
+@pytest.mark.parametrize(
+    "key",
+    [
+        # Both have overloads DuckDB marks CONSISTENT_WITHIN_QUERY, for TIMESTAMPTZ.
+        "year(order_date)",
+        "date_trunc('month', order_date)",
+        # A macro that calls error() on bad input, which DuckDB marks VOLATILE.
+        "coalesce(assert_true(gross_amount >= 0), 'all')",
+    ],
+)
+def test_functions_with_a_consistent_form_stay_tuple_level(tmp_path: Path, key: str) -> None:
+    sql = f"SELECT {key} AS k, count(*) AS n FROM orders GROUP BY ALL"
+    _, result = capture(contract_for(tmp_path, sql, {"k": "VARCHAR"}))
+
+    assert result.mode == "tuple_level", result.fallback_reason
+    assert result.check.passed, result.check
+    assert result.table is not None
+    assert result.table.column("_prov_orders").to_pylist() == [["o1", "o2", "o3"]]
+
+
 def test_nextval_falls_back() -> None:
     # No sequence can exist on a locked connection, so only the rewriter can see this query.
     result = rewrite_for_provenance("SELECT nextval('s') AS id FROM orders", example_contract())
