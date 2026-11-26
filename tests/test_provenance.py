@@ -1,11 +1,135 @@
+import math
+from collections.abc import Mapping, Sequence
 from datetime import date
+from pathlib import Path
 from typing import Any
 
 import pyarrow as pa
+import pytest
+import yaml
 
-from verielt.runtime.engine import connect, load_tables, lock_down, query
-from verielt.runtime.provenance import source_row_id
+from verielt import load_contract
+from verielt.contracts import LoadedContract
+from verielt.runtime.engine import (
+    build_tables,
+    connect,
+    fetch_arrow,
+    load_tables,
+    lock_down,
+    query,
+    run_into,
+)
+from verielt.runtime.provenance import ProvenanceResult, capture_provenance, source_row_id
 from verielt.static_analysis.lineage import DIALECT
+from verielt.verification.invariants import OUTPUT_TABLE
+
+EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "ecommerce_revenue"
+OCT_1 = date(2026, 10, 1)
+OCT_2 = date(2026, 10, 2)
+# Stored out of order, so a list kept in scan order is not sorted by accident.
+ORDERS = [
+    {
+        "order_id": "o3",
+        "order_date": OCT_1,
+        "currency": "EUR",
+        "gross_amount": 100.0,
+        "fx_rate": 1.1,
+    },
+    {
+        "order_id": "o1",
+        "order_date": OCT_1,
+        "currency": "USD",
+        "gross_amount": 50.0,
+        "fx_rate": 1.0,
+    },
+    {
+        "order_id": "o2",
+        "order_date": OCT_2,
+        "currency": "USD",
+        "gross_amount": 80.0,
+        "fx_rate": 1.0,
+    },
+]
+REFUNDS = [
+    {"refund_id": "r3", "order_id": "o1", "refund_amount": 5.0},
+    {"refund_id": "r1", "order_id": "o3", "refund_amount": 20.0},
+    {"refund_id": "r2", "order_id": "o1", "refund_amount": 3.0},
+]
+ONE_REFUND_PER_ORDER = REFUNDS[:2]
+ROWS = {"orders": ORDERS, "refunds": REFUNDS}
+INPUTS = {
+    "orders": {
+        "path": "orders.parquet",
+        "grain": ["order_id"],
+        "columns": {
+            "order_id": {"type": "VARCHAR", "nullable": False},
+            "order_date": {"type": "DATE", "nullable": False},
+            "currency": {"type": "VARCHAR", "nullable": False},
+            "gross_amount": {"type": "DOUBLE", "nullable": False},
+            "fx_rate": {"type": "DOUBLE", "nullable": False},
+        },
+    },
+    "refunds": {
+        "path": "refunds.parquet",
+        "grain": ["refund_id"],
+        "columns": {
+            "refund_id": {"type": "VARCHAR", "nullable": False},
+            "order_id": {"type": "VARCHAR", "nullable": False},
+            "refund_amount": {"type": "DOUBLE", "nullable": False},
+        },
+    },
+}
+REFUND_TOTALS = """
+WITH refund_totals AS (
+  SELECT order_id, SUM(refund_amount) AS refund_total FROM refunds GROUP BY order_id
+)
+"""
+
+
+def example_contract(sql_name: str = "mart_daily_revenue.sql") -> LoadedContract:
+    return load_contract(EXAMPLE / "contract.yaml", sql_override=EXAMPLE / "models" / sql_name)
+
+
+def contract_for(
+    tmp_path: Path, sql: str, grain: Mapping[str, str], inputs: Mapping[str, Any] = INPUTS
+) -> LoadedContract:
+    (tmp_path / "model.sql").write_text(sql, encoding="utf-8")
+    contract = {
+        "apiVersion": "verielt/v1",
+        "kind": "DataProductContract",
+        "metadata": {"name": "test", "version": "1", "owner": "tests"},
+        "inputs": dict(inputs),
+        "transformation": {"dialect": "duckdb", "sql_path": "model.sql"},
+        "output": {
+            "grain": list(grain),
+            "columns": {c: {"type": t, "nullable": True} for c, t in grain.items()},
+        },
+        "invariants": [],
+    }
+    path = tmp_path / "contract.yaml"
+    path.write_text(yaml.safe_dump(contract, sort_keys=False), encoding="utf-8")
+    return load_contract(path)
+
+
+def capture(
+    contract: LoadedContract, rows: Mapping[str, Sequence[Mapping[str, Any]]] = ROWS
+) -> tuple[list[dict[str, Any]], ProvenanceResult]:
+    with connect() as conn:
+        load_tables(conn, build_tables(contract.spec, rows))
+        lock_down(conn)
+        run_into(conn, contract.sql_text, OUTPUT_TABLE)
+        output = fetch_arrow(conn, OUTPUT_TABLE).to_pylist()
+        return output, capture_provenance(conn, contract.sql_text, contract)
+
+
+def sidecar(result: ProvenanceResult, key: str) -> dict[Any, dict[str, Any]]:
+    assert result.table is not None
+    return {row[key]: row for row in result.table.to_pylist()}
+
+
+def traced_sum(ids: list[str], rows: list[dict[str, Any]], key: str, value: Any) -> float:
+    by_id = {row[key]: row for row in rows}
+    return math.fsum(value(by_id[source_id]) for source_id in ids)
 
 
 def row_ids(table: pa.Table, grain: list[str]) -> list[Any]:
@@ -39,3 +163,170 @@ def test_multi_column_grain_ids_bind_over_mixed_types_and_do_not_collide() -> No
         '["a","1"]',
     ]
     assert row_ids(table, ["order_id", "tag"])[2:] == ['["a|b","c"]', '["a","b|c"]']
+
+
+def test_showcase_lists_every_order_and_refund_behind_each_date() -> None:
+    _, result = capture(example_contract())
+
+    assert result.mode == "tuple_level"
+    assert result.fallback_reason is None
+    assert result.inputs == ("orders", "refunds")
+    assert result.check.passed, result.check
+    assert result.table is not None
+    assert result.table.column_names == ["order_date", "_prov_orders", "_prov_refunds"]
+    assert sidecar(result, "order_date") == {
+        OCT_1: {
+            "order_date": OCT_1,
+            "_prov_orders": ["o1", "o3"],
+            "_prov_refunds": ["r1", "r2", "r3"],
+        },
+        OCT_2: {"order_date": OCT_2, "_prov_orders": ["o2"], "_prov_refunds": []},
+    }
+
+
+def test_traced_rows_reproduce_showcase_revenue_and_refunds() -> None:
+    output, result = capture(example_contract())
+    traced = sidecar(result, "order_date")
+
+    for row in output:
+        ids = traced[row["order_date"]]
+        gross = traced_sum(
+            ids["_prov_orders"], ORDERS, "order_id", lambda o: o["gross_amount"] * o["fx_rate"]
+        )
+        refunds = traced_sum(
+            ids["_prov_refunds"], REFUNDS, "refund_id", lambda r: r["refund_amount"]
+        )
+        assert gross == pytest.approx(row["gross_revenue"], abs=1e-9)
+        assert refunds == pytest.approx(row["total_refunds"], abs=1e-9)
+
+
+def test_flat_join_group_by_traces_rows_that_reproduce_gross_revenue() -> None:
+    rows = {"orders": ORDERS, "refunds": ONE_REFUND_PER_ORDER}
+    output, result = capture(example_contract("buggy_fanout.sql"), rows)
+    traced = sidecar(result, "order_date")
+
+    assert result.mode == "tuple_level"
+    assert result.check.passed, result.check
+    for row in output:
+        ids = traced[row["order_date"]]
+        gross = traced_sum(
+            ids["_prov_orders"], ORDERS, "order_id", lambda o: o["gross_amount"] * o["fx_rate"]
+        )
+        assert gross == pytest.approx(row["gross_revenue"], abs=1e-9)
+
+
+def test_fan_out_join_lists_each_source_row_once() -> None:
+    _, result = capture(example_contract("buggy_fanout.sql"))
+
+    assert sidecar(result, "order_date")[OCT_1]["_prov_orders"] == ["o1", "o3"]
+    assert sidecar(result, "order_date")[OCT_1]["_prov_refunds"] == ["r1", "r2", "r3"]
+
+
+def test_unmatched_left_join_rows_hold_empty_lists(tmp_path: Path) -> None:
+    sql = (
+        REFUND_TOTALS
+        + """
+SELECT o.order_id, rt.refund_total
+FROM orders o LEFT JOIN refund_totals rt ON rt.order_id = o.order_id
+"""
+    )
+    _, result = capture(contract_for(tmp_path, sql, {"order_id": "VARCHAR"}))
+
+    assert result.check.passed, result.check
+    assert {key: row["_prov_refunds"] for key, row in sidecar(result, "order_id").items()} == {
+        "o1": ["r2", "r3"],
+        "o2": [],
+        "o3": ["r1"],
+    }
+
+
+def test_aggregate_without_group_by_is_one_group(tmp_path: Path) -> None:
+    sql = "SELECT 'all' AS scope, SUM(gross_amount) AS total FROM orders"
+    _, result = capture(contract_for(tmp_path, sql, {"scope": "VARCHAR"}))
+
+    assert result.check.passed, result.check
+    assert sidecar(result, "scope") == {
+        "all": {"scope": "all", "_prov_orders": ["o1", "o2", "o3"], "_prov_refunds": []}
+    }
+
+
+def test_lists_are_sorted_and_identical_across_runs() -> None:
+    contract = example_contract()
+    _, first = capture(contract)
+    _, second = capture(contract)
+    with connect() as conn:
+        load_tables(conn, build_tables(contract.spec, ROWS))
+        lock_down(conn)
+        run_into(conn, contract.sql_text, OUTPUT_TABLE)
+        third = capture_provenance(conn, contract.sql_text, contract)
+        fourth = capture_provenance(conn, contract.sql_text, contract)
+
+    assert first.table is not None
+    for other in (second, third, fourth):
+        assert other.table is not None
+        assert other.table.equals(first.table)
+    for row in first.table.to_pylist():
+        for column in ("_prov_orders", "_prov_refunds"):
+            assert row[column] == sorted(row[column])
+
+
+def test_multi_column_grain_contract_traces_each_line(tmp_path: Path) -> None:
+    lines = {
+        "path": "lines.parquet",
+        "grain": ["order_id", "line_no"],
+        "columns": {
+            "order_id": {"type": "VARCHAR", "nullable": False},
+            "line_no": {"type": "INTEGER", "nullable": False},
+            "amount": {"type": "DOUBLE", "nullable": False},
+        },
+    }
+    sql = "SELECT order_id, line_no, amount FROM lines"
+    contract = contract_for(
+        tmp_path, sql, {"order_id": "VARCHAR", "line_no": "INTEGER"}, {"lines": lines}
+    )
+    rows = [
+        {"order_id": "1", "line_no": 23, "amount": 1.0},
+        {"order_id": "12", "line_no": 3, "amount": 2.0},
+    ]
+    _, result = capture(contract, {"lines": rows})
+
+    assert result.check.passed, result.check
+    assert result.table is not None
+    assert sorted(result.table.to_pylist(), key=lambda row: row["order_id"]) == [
+        {"order_id": "1", "line_no": 23, "_prov_lines": ['["1","23"]']},
+        {"order_id": "12", "line_no": 3, "_prov_lines": ['["12","3"]']},
+    ]
+
+
+def test_grain_key_mismatch_fails_the_check() -> None:
+    contract = example_contract()
+    with connect() as conn:
+        load_tables(conn, build_tables(contract.spec, ROWS))
+        lock_down(conn)
+        run_into(conn, contract.sql_text, OUTPUT_TABLE)
+        run_into(
+            conn, f"SELECT * FROM {OUTPUT_TABLE} WHERE order_date = DATE '2026-10-01'", OUTPUT_TABLE
+        )
+        result = capture_provenance(conn, contract.sql_text, contract)
+
+    assert result.mode == "tuple_level"
+    assert result.check.id == "provenance"
+    assert result.check.kind == "provenance"
+    assert not result.check.passed
+    assert result.check.observed == 1
+    assert result.check.expected == 0
+
+
+def test_rewritten_query_that_errors_fails_the_check() -> None:
+    contract = example_contract()
+    sql = "SELECT order_date FROM orders WHERE no_such_column = 1"
+    with connect() as conn:
+        load_tables(conn, build_tables(contract.spec, ROWS))
+        lock_down(conn)
+        result = capture_provenance(conn, sql, contract)
+
+    assert result.mode == "tuple_level"
+    assert result.table is None
+    assert not result.check.passed
+    assert result.check.error is not None
+    assert "no_such_column" in result.check.error

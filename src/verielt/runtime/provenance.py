@@ -1,6 +1,59 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from functools import cache
+from typing import Final, Literal
 
+import duckdb
+import pyarrow as pa
 from sqlglot import exp
+from sqlglot.optimizer.scope import Scope
+
+from verielt.contracts import LoadedContract, TableSpec
+from verielt.errors import ContractError
+from verielt.results import CheckResult
+from verielt.runtime.engine import connect, fetch_arrow, quote_identifier, run_into
+from verielt.static_analysis.lineage import DIALECT, ScopeView, parse, scope_views
+from verielt.verification.input_checks import Check, Outcome, count_check
+from verielt.verification.invariants import OUTPUT_TABLE
+
+ProvenanceMode = Literal["tuple_level", "table_level_fallback"]
+
+CHECK_ID: Final = "provenance"
+PROV_TABLE = "__prov__"
+SOURCE_ALIAS = "__src"
+EMPTY_LIST = "CAST([] AS VARCHAR[])"
+
+
+class Unsupported(Exception):
+    """A construct whose output rows the rewriter cannot trace to source rows."""
+
+
+@dataclass(frozen=True)
+class Rewritten:
+    sql: str
+    inputs: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Fallback:
+    reason: str
+
+
+@dataclass(frozen=True)
+class ProvenanceResult:
+    fallback_reason: str | None
+    # None only when the provenance query failed to run.
+    table: pa.Table | None
+    inputs: tuple[str, ...]
+    check: CheckResult
+
+    @property
+    def mode(self) -> ProvenanceMode:
+        return "tuple_level" if self.fallback_reason is None else "table_level_fallback"
+
+
+def prov_column(input_name: str) -> str:
+    return f"_prov_{input_name}"
 
 
 def source_row_id(alias: str, grain: Sequence[str]) -> exp.Expr:
@@ -9,6 +62,159 @@ def source_row_id(alias: str, grain: Sequence[str]) -> exp.Expr:
         return values[0]
     # A DuckDB list needs one element type, and JSON keeps ("a|b", "c") apart from ("a", "b|c").
     return _as_text(exp.Anonymous(this="to_json", expressions=[exp.Array(expressions=values)]))
+
+
+def capture_provenance(
+    conn: duckdb.DuckDBPyConnection, sql: str, contract: LoadedContract
+) -> ProvenanceResult:
+    inputs = tuple(contract.spec.inputs)
+    rewritten = rewrite_for_provenance(sql, contract)
+    if isinstance(rewritten, Fallback):
+        table = pa.table({"input": pa.array(inputs, pa.string())})
+        return ProvenanceResult(rewritten.reason, table, inputs, _fallback_check(conn))
+    grain = contract.spec.output.grain or []
+    check = count_check(
+        CHECK_ID,
+        CHECK_ID,
+        "the provenance sidecar has the same grain keys as the output",
+        _unmatched_keys_sql(grain),
+    )
+    try:
+        run_into(conn, rewritten.sql, PROV_TABLE)
+        run_into(conn, _sidecar_sql(grain, inputs, rewritten.inputs), PROV_TABLE)
+    except (duckdb.Error, ContractError) as exc:
+        return ProvenanceResult(None, None, inputs, check.fail(str(exc)))
+    return ProvenanceResult(None, fetch_arrow(conn, PROV_TABLE), inputs, check.run(conn))
+
+
+def rewrite_for_provenance(sql: str, contract: LoadedContract) -> Rewritten | Fallback:
+    try:
+        tree = parse(sql)
+        exposed: dict[Scope, tuple[str, ...]] = {}
+        views = scope_views(tree)
+        for view in views:
+            exposed[view.scope] = _instrument(view, exposed, contract.spec.inputs)
+        return Rewritten(tree.sql(dialect=DIALECT), exposed[views[-1].scope])
+    except Exception as exc:  # the plan turns any rewrite failure into table-level provenance
+        if isinstance(exc, Unsupported):
+            return Fallback(str(exc))
+        return Fallback(f"{type(exc).__name__}: {exc}")
+
+
+def _instrument(
+    view: ScopeView, exposed: Mapping[Scope, tuple[str, ...]], inputs: Mapping[str, TableSpec]
+) -> tuple[str, ...]:
+    select = view.scope.expression
+    if not isinstance(select, exp.Select):
+        return ()
+    aggregated = _aggregates(view)
+    lists: dict[str, list[exp.Expr]] = {}
+    for alias, source in view.sources.items():
+        for name in _source_inputs(source, exposed, inputs):
+            lists.setdefault(name, []).append(exp.column(prov_column(name), alias, quoted=True))
+    traced = tuple(name for name in inputs if name in lists)
+    for name in traced:
+        value = _merge(lists[name], aggregated)
+        select.select(exp.alias_(value, prov_column(name), quoted=True), append=True, copy=False)
+    return traced
+
+
+def _source_inputs(
+    source: exp.Table | Scope,
+    exposed: Mapping[Scope, tuple[str, ...]],
+    inputs: Mapping[str, TableSpec],
+) -> tuple[str, ...]:
+    if isinstance(source, Scope):
+        return exposed[source]
+    name = _input_named(source, inputs)
+    if name is None:
+        raise Unsupported(f"{source.sql(dialect=DIALECT)} is not a contract input")
+    source.replace(_scan(source, name, inputs[name].grain or []))
+    return (name,)
+
+
+def _input_named(table: exp.Table, inputs: Mapping[str, TableSpec]) -> str | None:
+    if not isinstance(table.this, exp.Identifier):
+        return None
+    if table.catalog.lower() not in ("", "memory") or table.db.lower() not in ("", "main"):
+        return None
+    return next((name for name in inputs if name.lower() == table.name.lower()), None)
+
+
+def _scan(table: exp.Table, input_name: str, grain: Sequence[str]) -> exp.Subquery:
+    alias = table.args.get("alias") or exp.TableAlias(this=exp.to_identifier(table.name))
+    inner = table.copy()
+    inner.set("alias", exp.TableAlias(this=exp.to_identifier(SOURCE_ALIAS)))
+    ids = exp.Array(expressions=[source_row_id(SOURCE_ALIAS, grain)])
+    scan = exp.select(exp.Star(), exp.alias_(ids, prov_column(input_name), quoted=True))
+    return exp.Subquery(this=scan.from_(inner), alias=alias.copy())
+
+
+def _merge(lists: list[exp.Expr], aggregated: bool) -> exp.Expr:
+    row = lists[0]
+    if aggregated:
+        return _call("list_sort", _call("list_distinct", _call("flatten", _call("list", row))))
+    return row
+
+
+def _aggregates(view: ScopeView) -> bool:
+    select = view.scope.expression
+    return (
+        select.args.get("group") is not None
+        or select.args.get("having") is not None
+        or any(_is_aggregate(node) for node in view.scope.find_all(exp.Func))
+    )
+
+
+def _is_aggregate(node: exp.Expr) -> bool:
+    if isinstance(node, exp.AggFunc):
+        return True
+    # sqlglot leaves some DuckDB aggregates, such as fsum and product, as anonymous calls.
+    return isinstance(node, exp.Anonymous) and node.name.lower() in _duckdb_aggregates()
+
+
+@cache
+def _duckdb_aggregates() -> frozenset[str]:
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT function_name FROM duckdb_functions() WHERE function_type = 'aggregate'"
+        ).fetchall()
+    return frozenset(str(row[0]).lower() for row in rows)
+
+
+def _fallback_check(conn: duckdb.DuckDBPyConnection) -> CheckResult:
+    check = Check(
+        CHECK_ID,
+        CHECK_ID,
+        "the query falls back to table-level provenance",
+        lambda _: Outcome(passed=True),
+    )
+    return check.run(conn)
+
+
+def _sidecar_sql(grain: Sequence[str], inputs: Sequence[str], traced: Sequence[str]) -> str:
+    columns = [quote_identifier(column) for column in grain]
+    for name in inputs:
+        column = quote_identifier(prov_column(name))
+        value = f"coalesce({column}, {EMPTY_LIST})" if name in traced else EMPTY_LIST
+        columns.append(f"{value} AS {column}")
+    keys = ", ".join(quote_identifier(column) for column in grain)
+    return f"SELECT {', '.join(columns)} FROM {quote_identifier(PROV_TABLE)} ORDER BY {keys}"
+
+
+def _unmatched_keys_sql(grain: Sequence[str]) -> str:
+    keys = ", ".join(quote_identifier(column) for column in grain)
+    prov = f"SELECT {keys} FROM {quote_identifier(PROV_TABLE)}"
+    output = f"SELECT {keys} FROM {quote_identifier(OUTPUT_TABLE)}"
+    # EXCEPT ALL also counts a grain key that the provenance query repeats.
+    return (
+        f"SELECT COUNT(*) FROM (({prov} EXCEPT ALL {output}) "
+        f"UNION ALL ({output} EXCEPT ALL {prov}))"
+    )
+
+
+def _call(name: str, *args: exp.Expr) -> exp.Expr:
+    return exp.Anonymous(this=name, expressions=list(args))
 
 
 def _as_text(node: exp.Expr) -> exp.Expr:
