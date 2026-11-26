@@ -182,6 +182,7 @@ def _merge_table[T: OutputSpec](table: T, field: str, base_dir: Path, source: Pa
     if not odcs_path.is_file():
         raise ContractError.at(source, f"{field}.odcs.path", f"file not found: {odcs_path}")
     imported = load_odcs_table(odcs_path, table.odcs.schema_name)
+    columns = dict(imported.columns)
     for name, column in table.columns.items():
         column_field = f"{field}.columns.{name}"
         base = imported.columns.get(name)
@@ -189,8 +190,7 @@ def _merge_table[T: OutputSpec](table: T, field: str, base_dir: Path, source: Pa
             raise ContractError.at(source, column_field, f"not a column in {odcs_path}")
         if column.type is not None:
             declared = _normalized_type(column, source, column_field)
-            imported_type = _normalized_type(base, odcs_path, f"properties[{name}]")
-            if declared != imported_type:
+            if declared != _normalized_type(base, odcs_path, f"properties[{name}]"):
                 raise ContractError.at(
                     source,
                     f"{column_field}.type",
@@ -198,25 +198,22 @@ def _merge_table[T: OutputSpec](table: T, field: str, base_dir: Path, source: Pa
                 )
         if column.nullable is not None and column.nullable != base.nullable:
             raise ContractError.at(
-                source, f"{column_field}.nullable", f"differs from required in {odcs_path}"
+                source,
+                f"{column_field}.nullable",
+                f"{column.nullable} contradicts required: {not base.nullable} in {odcs_path}",
             )
-    if table.grain is not None and imported.grain and table.grain != imported.grain:
-        raise ContractError.at(
-            source, f"{field}.grain", f"{table.grain} differs from {imported.grain} in ODCS"
-        )
-    columns = {
-        name: base
-        if name not in table.columns
-        else base.model_copy(
+        columns[name] = base.model_copy(
             update={
-                "unit": table.columns[name].unit,
-                "unit_column": table.columns[name].unit_column,
-                "additivity": table.columns[name].additivity,
-                "converts": table.columns[name].converts,
+                "unit": column.unit,
+                "unit_column": column.unit_column,
+                "additivity": column.additivity,
+                "converts": column.converts,
             }
         )
-        for name, base in imported.columns.items()
-    }
+    if table.grain is not None and imported.grain and table.grain != imported.grain:
+        raise ContractError.at(
+            source, f"{field}.grain", f"{table.grain} differs from {imported.grain} in {odcs_path}"
+        )
     return table.model_copy(
         update={"columns": columns, "grain": table.grain or imported.grain or None}
     )
