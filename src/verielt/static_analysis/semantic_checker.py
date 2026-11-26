@@ -1,5 +1,5 @@
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from functools import cached_property
 
@@ -45,10 +45,21 @@ MIXED_UNIT_AGG = "SEM007_MIXED_UNIT_AGG"
 
 
 @dataclass(frozen=True)
-class Fanout:
-    step: JoinStep
+class JoinSide:
+    aliases: frozenset[str]
     keys: frozenset[str]
     grain: frozenset[str] | None
+
+    @property
+    def covered(self) -> bool:
+        return self.grain is not None and self.grain <= self.keys
+
+
+@dataclass(frozen=True)
+class Fanout:
+    step: JoinStep
+    keyed: JoinSide
+    repeats: frozenset[str]
 
 
 @dataclass(frozen=True)
@@ -168,14 +179,15 @@ def unsafe_join_fanout(context: Context) -> list[SemanticViolation]:
         for fanout, columns in scope.repeated.items():
             inflated = _inflated_aggregate(scope, columns)
             if inflated is not None:
-                step, keys, grain = fanout.step, fanout.keys, fanout.grain
-                covers = ", ".join(sorted(grain)) if grain is not None else "unknown"
+                keyed = fanout.keyed
+                grain = _listed(keyed.grain) if keyed.grain is not None else "unknown"
                 message = (
-                    f"joining {step.alias} on [{', '.join(sorted(keys))}] does not cover its "
-                    f"grain [{covers}], so rows of {', '.join(sorted(step.before))} can repeat "
-                    f"and {inflated.sql(dialect=DIALECT)} counts them more than once"
+                    f"joining {fanout.step.alias} on [{_listed(keyed.keys)}] of "
+                    f"{_listed(keyed.aliases)} does not cover its grain [{grain}], so rows of "
+                    f"{_listed(fanout.repeats)} can repeat and {inflated.sql(dialect=DIALECT)} "
+                    "counts them more than once"
                 )
-                found.append(finding(UNSAFE_JOIN_FANOUT, message, step.join))
+                found.append(finding(UNSAFE_JOIN_FANOUT, message, fanout.step.join))
     return found
 
 
@@ -276,16 +288,36 @@ def _repeated(
     for alias, shape in sources.items():
         for fanout, names in shape.repeated.items():
             repeated[fanout].update((alias, name) for name in names)
-    for step in view.joins:
-        grain = sources.get(step.alias, UNSEEN).grain
-        keys = _join_keys(view, env, step)
-        if grain is None or not grain <= keys:
-            repeated[Fanout(step, keys, grain)].update(
-                (alias, name)
-                for alias in step.before
-                for name in sources.get(alias, UNSEEN).columns
-            )
+    for step, left, right in _sides(view, sources, env):
+        for keyed, other in ((right, left), (left, right)):
+            if not keyed.covered:
+                repeated[Fanout(step, keyed, other.aliases)].update(
+                    (alias, name)
+                    for alias in other.aliases
+                    for name in sources.get(alias, UNSEEN).columns
+                )
     return dict(repeated)
+
+
+def _sides(
+    view: ScopeView, sources: Mapping[str, TableShape], env: Env
+) -> Iterator[tuple[JoinStep, JoinSide, JoinSide]]:
+    if not view.joins:
+        return
+    # Until a join repeats the left side, each left row is one row of the first source.
+    [first] = view.joins[0].before
+    grain = sources.get(first, UNSEEN).grain
+    for step in view.joins:
+        joined = frozenset({step.alias})
+        left = JoinSide(step.before, _join_keys(view, env, step, first, step.before), grain)
+        right = JoinSide(
+            joined,
+            _join_keys(view, env, step, step.alias, joined),
+            sources.get(step.alias, UNSEEN).grain,
+        )
+        yield step, left, right
+        if not right.covered:
+            grain = None
 
 
 def _scope_shape(
@@ -356,7 +388,9 @@ def _grain(view: ScopeView, named: list[tuple[str, exp.Expr]]) -> frozenset[str]
     return frozenset(key for key in keys if key is not None)
 
 
-def _join_keys(view: ScopeView, env: Env, step: JoinStep) -> frozenset[str]:
+def _join_keys(
+    view: ScopeView, env: Env, step: JoinStep, alias: str, side: frozenset[str]
+) -> frozenset[str]:
     using = step.join.args.get("using")
     if using:
         return frozenset(identifier.name for identifier in using)
@@ -365,12 +399,12 @@ def _join_keys(view: ScopeView, env: Env, step: JoinStep) -> frozenset[str]:
     for term in terms:
         if not isinstance(term, exp.EQ):
             continue
-        for side, other in ((term.this, term.expression), (term.expression, term.this)):
-            column = side.unnest()
+        for this, other in ((term.this, term.expression), (term.expression, term.this)):
+            column = this.unnest()
             if (
                 isinstance(column, exp.Column)
-                and env.aliases(column) == {step.alias}
-                and step.alias not in env.aliases(other)
+                and env.aliases(column) == {alias}
+                and not env.aliases(other) & side
             ):
                 keys.add(column.name)
     return frozenset(keys)
@@ -413,6 +447,10 @@ def _is_comma_join(join: exp.Join) -> bool:
     return not (
         join.kind or join.side or join.method or join.args.get("on") or join.args.get("using")
     )
+
+
+def _listed(names: Iterable[str]) -> str:
+    return ", ".join(sorted(names))
 
 
 def _known(meta: ColumnMeta) -> bool:
