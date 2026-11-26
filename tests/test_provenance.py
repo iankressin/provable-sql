@@ -392,3 +392,122 @@ FROM orders o JOIN earlier e ON e.day = o.order_date AND e.earlier_id < o.order_
 
     assert result.check.passed, result.check
     assert sidecar(result, "order_id")["o3"]["_prov_orders"] == ["o1", "o3"]
+
+
+def test_natural_join_of_different_inputs_stays_tuple_level(tmp_path: Path) -> None:
+    sql = "SELECT r.refund_id, o.order_date FROM orders o NATURAL JOIN refunds r"
+    _, result = capture(contract_for(tmp_path, sql, {"refund_id": "VARCHAR"}))
+
+    assert result.mode == "tuple_level"
+    assert result.check.passed, result.check
+    assert sidecar(result, "refund_id")["r2"]["_prov_orders"] == ["o1"]
+
+
+SET_OPERANDS = "SELECT order_id FROM orders UNION ALL SELECT order_id FROM refunds"
+FALLBACKS = [
+    pytest.param(
+        "recursive CTE",
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3) "
+        "SELECT o.order_date, n.i FROM orders o, n",
+        id="recursive-cte",
+    ),
+    pytest.param("UNION", SET_OPERANDS, id="union"),
+    pytest.param(
+        "UNION",
+        f"WITH u AS ({SET_OPERANDS}) SELECT order_id, count(*) AS n FROM u GROUP BY order_id",
+        id="union-in-cte",
+    ),
+    pytest.param("UNION", f"SELECT t.order_id FROM ({SET_OPERANDS}) t", id="union-in-from"),
+    pytest.param(
+        "UNION",
+        "(SELECT order_id FROM orders) UNION (SELECT order_id FROM refunds)",
+        id="union-in-parentheses",
+    ),
+    pytest.param(
+        "INTERSECT",
+        "SELECT order_id FROM orders INTERSECT SELECT order_id FROM refunds",
+        id="intersect",
+    ),
+    pytest.param(
+        "EXCEPT", "SELECT order_id FROM orders EXCEPT SELECT order_id FROM refunds", id="except"
+    ),
+    pytest.param(
+        "PIVOT",
+        "SELECT * FROM orders PIVOT (sum(gross_amount) FOR currency IN ('USD', 'EUR'))",
+        id="pivot",
+    ),
+    pytest.param(
+        "UNPIVOT",
+        "SELECT * FROM orders UNPIVOT (amount FOR measure IN (gross_amount, fx_rate))",
+        id="unpivot",
+    ),
+    pytest.param(
+        "window function",
+        "SELECT order_id, row_number() OVER (ORDER BY order_id) AS n FROM orders",
+        id="window",
+    ),
+    pytest.param(
+        "IN (SELECT ...)",
+        "SELECT order_id FROM orders WHERE order_id IN (SELECT order_id FROM refunds)",
+        id="in-subquery",
+    ),
+    pytest.param(
+        "scalar subquery",
+        "SELECT order_id, (SELECT max(refund_amount) FROM refunds) AS top FROM orders",
+        id="scalar-subquery",
+    ),
+    pytest.param(
+        "LATERAL",
+        "SELECT o.order_id, l.doubled FROM orders o, "
+        "LATERAL (SELECT o.gross_amount * 2 AS doubled) l",
+        id="lateral",
+    ),
+    pytest.param(
+        "subquery outside FROM",
+        "SELECT order_id FROM orders o "
+        "WHERE EXISTS (SELECT 1 FROM refunds r WHERE r.order_id = o.order_id)",
+        id="exists-subquery",
+    ),
+    pytest.param("COLUMNS(...)", "SELECT COLUMNS('order_.*') FROM orders", id="columns"),
+    pytest.param(
+        "is not a contract input", "SELECT * FROM query_table('orders')", id="table-function"
+    ),
+    pytest.param(
+        "NATURAL JOIN",
+        "WITH a AS (SELECT order_id, order_date FROM orders), "
+        "b AS (SELECT order_id, currency FROM orders) SELECT * FROM a NATURAL JOIN b",
+        id="natural-join-same-input",
+    ),
+    pytest.param(
+        "DISTINCT with GROUP BY",
+        "SELECT DISTINCT order_date FROM orders GROUP BY order_date, currency",
+        id="distinct-group-by",
+    ),
+]
+
+
+@pytest.mark.parametrize(("construct", "sql"), FALLBACKS)
+def test_unsupported_construct_falls_back_to_table_level(construct: str, sql: str) -> None:
+    contract = example_contract()
+    with connect() as conn:
+        load_tables(conn, build_tables(contract.spec, ROWS))
+        lock_down(conn)
+        run_into(conn, sql, OUTPUT_TABLE)
+        result = capture_provenance(conn, sql, contract)
+
+    assert result.mode == "table_level_fallback"
+    assert result.fallback_reason is not None
+    assert construct in result.fallback_reason
+    assert result.table is not None
+    assert result.table.to_pydict() == {"input": ["orders", "refunds"]}
+    assert result.check.passed, result.check
+
+
+def test_exception_while_rewriting_falls_back_with_its_text() -> None:
+    contract = example_contract()
+    with connect() as conn:
+        result = capture_provenance(conn, "SELECT 1 AS a; SELECT 2 AS a", contract)
+
+    assert result.mode == "table_level_fallback"
+    assert result.fallback_reason == "ValueError: expected one SQL statement, found 2"
+    assert result.check.passed, result.check

@@ -1,4 +1,4 @@
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache
 from typing import Final, Literal
@@ -11,7 +11,12 @@ from sqlglot.optimizer.scope import Scope
 from verielt.contracts import LoadedContract, TableSpec
 from verielt.errors import ContractError
 from verielt.results import CheckResult
-from verielt.runtime.engine import connect, fetch_arrow, quote_identifier, run_into
+from verielt.runtime.engine import (
+    connect,
+    fetch_arrow,
+    quote_identifier,
+    run_into,
+)
 from verielt.static_analysis.lineage import DIALECT, ScopeView, parse, scope_views
 from verielt.verification.input_checks import Check, Outcome, count_check
 from verielt.verification.invariants import OUTPUT_TABLE
@@ -26,6 +31,35 @@ EMPTY_LIST = "CAST([] AS VARCHAR[])"
 
 class Unsupported(Exception):
     """A construct whose output rows the rewriter cannot trace to source rows."""
+
+    def __init__(self, construct: str) -> None:
+        super().__init__(f"row-level provenance does not support {construct}")
+
+
+def _is_scalar_subquery(node: exp.Expr) -> bool:
+    return (
+        isinstance(node, exp.Subquery)
+        and node.parent is not None
+        and not isinstance(
+            node.parent,
+            exp.From | exp.Join | exp.In | exp.Lateral | exp.Subquery | exp.SetOperation,
+        )
+    )
+
+
+UNSUPPORTED: tuple[tuple[str, Callable[[exp.Expr], bool]], ...] = (
+    ("recursive CTE", lambda node: isinstance(node, exp.With) and bool(node.args.get("recursive"))),
+    ("UNION", lambda node: isinstance(node, exp.Union)),
+    ("INTERSECT", lambda node: isinstance(node, exp.Intersect)),
+    ("EXCEPT", lambda node: isinstance(node, exp.Except)),
+    ("UNPIVOT", lambda node: isinstance(node, exp.Pivot) and bool(node.args.get("unpivot"))),
+    ("PIVOT", lambda node: isinstance(node, exp.Pivot) and not node.args.get("unpivot")),
+    ("a window function", lambda node: isinstance(node, exp.Window)),
+    ("IN (SELECT ...)", lambda node: isinstance(node, exp.In) and bool(node.args.get("query"))),
+    ("a scalar subquery", _is_scalar_subquery),
+    ("LATERAL", lambda node: isinstance(node, exp.Lateral)),
+    ("COLUMNS(...)", lambda node: isinstance(node, exp.Columns)),
+)
 
 
 @dataclass(frozen=True)
@@ -90,6 +124,10 @@ def capture_provenance(
 def rewrite_for_provenance(sql: str, contract: LoadedContract) -> Rewritten | Fallback:
     try:
         tree = parse(sql)
+        nodes = list(tree.walk())
+        for construct, found in UNSUPPORTED:
+            if any(found(node) for node in nodes):
+                raise Unsupported(construct)
         exposed: dict[Scope, tuple[str, ...]] = {}
         views = scope_views(tree)
         for view in views:
@@ -105,18 +143,31 @@ def _instrument(
     view: ScopeView, exposed: Mapping[Scope, tuple[str, ...]], inputs: Mapping[str, TableSpec]
 ) -> tuple[str, ...]:
     select = view.scope.expression
-    if not isinstance(select, exp.Select):
+    if view.scope.is_subquery:
+        raise Unsupported("a subquery outside FROM")
+    if isinstance(select, exp.Values | exp.Unnest):
+        # VALUES rows come from constants; UNNEST rows from a row the scope already traces.
         return ()
+    if not isinstance(select, exp.Select):
+        raise Unsupported(select.key.upper())
     aggregated = _aggregates(view)
     distinct = select.args.get("distinct")
-    if distinct is not None and distinct.args.get("on") is None and not aggregated:
-        # Grouping by every projection keeps the rows DISTINCT keeps and lets the lists merge.
-        select.set("distinct", None)
-        select.set("group", exp.Group(all=True))
-        aggregated = True
+    if distinct is not None and distinct.args.get("on") is None:
+        if select.args.get("group") is not None:
+            raise Unsupported("DISTINCT with GROUP BY")
+        if not aggregated:
+            # Grouping by every projection keeps the rows DISTINCT keeps and lets lists merge.
+            select.set("distinct", None)
+            select.set("group", exp.Group(all=True))
+            aggregated = True
     reads = {
         alias: _source_inputs(source, exposed, inputs) for alias, source in view.sources.items()
     }
+    for step in view.joins:
+        earlier = {name for alias in step.before for name in reads[alias]}
+        shared = earlier.intersection(reads[step.alias])
+        if step.join.method == "NATURAL" and shared:
+            raise Unsupported(f"a NATURAL JOIN of two sources that both read {min(shared)}")
     _exclude_from_stars(select, reads)
     lists: dict[str, list[exp.Expr]] = {}
     for alias, names in reads.items():
@@ -138,7 +189,7 @@ def _source_inputs(
         return exposed[source]
     name = _input_named(source, inputs)
     if name is None:
-        raise Unsupported(f"{source.sql(dialect=DIALECT)} is not a contract input")
+        raise Unsupported(f"reading {source.sql(dialect=DIALECT)}, which is not a contract input")
     source.replace(_scan(source, name, inputs[name].grain or []))
     return (name,)
 
