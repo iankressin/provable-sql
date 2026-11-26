@@ -1,12 +1,13 @@
 import json
 import random
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Literal
 
 import duckdb
 import hypothesis
+import pyarrow as pa
 from hypothesis import HealthCheck, Phase, find, settings
 from hypothesis.errors import NoSuchExample
 
@@ -78,9 +79,10 @@ def fuzz(
     max_shrink_runs: int = MAX_SHRINK_RUNS,
 ) -> FuzzResult:
     strategy = database_strategy(contract)
+    schemas = {name: table.schema for name, table in build_tables(contract.spec, {}).items()}
     with connect() as conn:
         lock_down(conn)
-        run_case = partial(_run_case, conn, contract, sql)
+        run_case = partial(_run_case, conn, contract, sql, schemas)
         search = _Search(run_case, max_shrink_runs)
         failing = (case for case in forced_cases(contract) if search.condition(case))
         example = next(failing, None)
@@ -145,10 +147,23 @@ def _find(
         return None
 
 
+def typed_tables(schemas: Mapping[str, pa.Schema], database: Database) -> dict[str, pa.Table]:
+    # build_tables opens a DuckDB connection on every call, about 10 ms and half the cost of a
+    # case. Its schemas, read once, type every case the same way.
+    return {
+        name: pa.Table.from_pylist(database[name], schema=schema)
+        for name, schema in schemas.items()
+    }
+
+
 def _run_case(
-    conn: duckdb.DuckDBPyConnection, contract: LoadedContract, sql: str, database: Database
+    conn: duckdb.DuckDBPyConnection,
+    contract: LoadedContract,
+    sql: str,
+    schemas: Mapping[str, pa.Schema],
+    database: Database,
 ) -> _Case:
-    load_tables(conn, build_tables(contract.spec, database))
+    load_tables(conn, typed_tables(schemas, database))
     drop_rows_failing_row_checks(conn, contract)
     if not assumptions_hold(conn, contract):
         return _Case("assumptions", [])

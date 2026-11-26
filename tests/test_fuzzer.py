@@ -12,7 +12,9 @@ from verielt import load_contract
 from verielt.contracts import LoadedContract
 from verielt.errors import ContractError
 from verielt.results import CounterexampleWitness, FuzzResult
+from verielt.runtime.engine import build_tables
 from verielt.verification import fuzz
+from verielt.verification.fuzzer import forced_cases, typed_tables
 from verielt.verification.strategies import Database, database_strategy
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "ecommerce_revenue"
@@ -40,6 +42,44 @@ def contract_with(tmp_path: Path, inputs: dict[str, Any]) -> LoadedContract:
 
 def column(type_name: str, nullable: bool = False) -> dict[str, Any]:
     return {"type": type_name, "nullable": nullable}
+
+
+EVERY_TYPE = {
+    "accounts": {
+        "path": "accounts.parquet",
+        "grain": ["account_id"],
+        "columns": {
+            "account_id": column("BIGINT"),
+            "name": column("VARCHAR"),
+            "opened": column("DATE"),
+            "seen_at": column("TIMESTAMP", nullable=True),
+            "active": column("BOOLEAN"),
+            "visits": column("INTEGER"),
+            "score": column("DOUBLE", nullable=True),
+            "balance": column("DECIMAL(6, 2)"),
+            "fee": column("DECIMAL"),
+            "currency": column("VARCHAR"),
+            "credit": column("DOUBLE") | {"unit_column": "currency"},
+            "usd_rate": column("DOUBLE") | {"converts": {"unit_column": "currency", "to": "USD"}},
+        },
+    },
+    "transfers": {
+        "path": "transfers.parquet",
+        "grain": ["transfer_id"],
+        "columns": {
+            "transfer_id": column("VARCHAR"),
+            "account_id": column("BIGINT"),
+            "amount": column("DOUBLE"),
+        },
+        "relationships": [
+            {
+                "columns": ["account_id"],
+                "references": {"input": "accounts", "columns": ["account_id"]},
+                "cardinality": "many_to_one",
+            }
+        ],
+    },
+}
 
 
 def generated(contract: LoadedContract, examples: int = 60) -> list[Database]:
@@ -172,3 +212,11 @@ def test_checks_that_leave_no_value_stop_the_fuzzer_before_it_starts(tmp_path: P
 
     with pytest.raises(ContractError, match=r"inputs\.items\.columns\.quantity: .*no value"):
         fuzz(contract, contract.sql_text)
+
+
+def test_cases_are_typed_exactly_as_the_engine_types_them(tmp_path: Path) -> None:
+    contract = contract_with(tmp_path, EVERY_TYPE)
+    schemas = {name: table.schema for name, table in build_tables(contract.spec, {}).items()}
+
+    for database in [*forced_cases(contract), *generated(contract, examples=15)]:
+        assert typed_tables(schemas, database) == build_tables(contract.spec, database)
