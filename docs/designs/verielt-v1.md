@@ -965,9 +965,9 @@ run_fuzzer=True, fuzz_cases=50, seed=42, now=None) -> RunResult`.**
     Arrow table in DuckDB, so the data hashed is the data queried.
 4.  Run the input checks, and stop after a failed one without running the
     SQL. Run the SQL into `__output__`. If the SQL errors, every invariant
-    and output check fails with the SQL's error (stage `transformation`). Write
-    `<product>.parquet` to staging, read it back, and register the table
-    read back as `__output__`, so the output checks, the provenance
+    and output check fails with the SQL's error (stage `transformation`).
+    Write `<product>.parquet` to staging, read it back, and register the
+    table read back as `__output__`, so the output checks, the provenance
     comparison and the fingerprint all see the file.
 5.  Run every invariant on the real data. Run the provenance query, write the
     sidecar, and fingerprint it.
@@ -1730,7 +1730,7 @@ the "Fail closed" rule requires.
     *   `DataProductContract(apiVersion: Literal["verielt/v1"], kind: Literal["DataProductContract"], metadata: MetadataSpec, inputs: dict[str, TableSpec], assumptions: list[AssumptionSpec] = [], transformation: TransformationSpec, output: OutputSpec, invariants: list[InvariantSpec])`.
     *   `MetadataSpec(name, version, owner, description: str | None = None)`.
         `name` must pass `is_product_name` from `runtime/layout.py` (#29),
-        so the product-name rule is defined once.
+        so `layout.py` holds the only copy of the product-name rule.
     *   `TableSpec(path, grain: list[str] | None = None, columns: dict[str, ColumnSpec], odcs: OdcsRef | None = None, relationships: list[RelationshipSpec] = [], checks: list[RowCheckSpec] = [])`;
         `OutputSpec` is the same without `path`, `relationships` and `checks`.
     *   `ColumnSpec(type: str | None, nullable: bool | None, unit: str | None, unit_column: str | None, additivity: Literal["additive", "semi_additive", "non_additive"] | None, converts: ConvertsSpec | None)`;
@@ -2166,7 +2166,7 @@ the "Fail closed" rule requires.
     where `status` is `published`, `blocked_static`, `blocked_fuzz` or
     `audit_failed`. For a failed audit, `stage` and `error` repeat
     `failed_evidence.json`, so a caller can say why without reading the
-    file. `run_dir` is set only for a published run and `staging_dir` only
+    file. It sets `run_dir` only for a published run and `staging_dir` only
     for a failed audit, since a published run's staging folder has moved.
     `evidence_path` names the signed evidence or `failed_evidence.json`.
     Before step 1 it loads the contract, the SQL and the private key and
@@ -2778,9 +2778,9 @@ the "Fail closed" rule requires.
     accepts it. A second success moves `CURRENT` and leaves the first run
     intact. Two runs on the same inputs give identical output and provenance
     fingerprints. Inside a temporary git repository the evidence records the
-    commit, and `git_dirty` turns true after the SQL, the contract, the
-    reference SQL or the ODCS file is edited without committing, stays true
-    once staged, and turns false once committed. Untracked and ignored SQL
+    commit, and `git_dirty` turns true after an uncommitted edit to the SQL,
+    the contract, the reference SQL or the ODCS file, stays true once the
+    edit is staged, and turns false once it is committed. Untracked and ignored SQL
     is dirty. Outside a repository, in one without commits, and when git is
     missing, fails or hangs, both fields are `null` and the run still
     publishes. A planted fsmonitor command, filter driver or partial-clone
@@ -2788,8 +2788,8 @@ the "Fail closed" rule requires.
     output equals the output of the unmodified SQL. A missing private key
     (`KeyFileError`), the product name `../escape` (`ContractError`) and a
     `now` without a time zone (`VerieltError`) each raise before anything is
-    written. A `now` in another zone is recorded in UTC. A `TIMESTAMP_S`
-    output column fails `output_types` on the file read back.
+    written. The evidence records a `now` in another zone in UTC. A
+    `TIMESTAMP_S` output column fails `output_types` on the file read back.
 
 #### 56. `./tests/test_consumer_verifier.py` (Create)
 
