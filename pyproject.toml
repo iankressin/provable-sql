@@ -5,7 +5,7 @@ description = "Checked, signed and traceable SQL data products."
 requires-python = ">=3.12"
 dependencies = [
     "duckdb>=1.1",
-    "sqlglot>=25.0",
+    "sqlglot>=30",
     "pydantic>=2.8",
     "pyyaml>=6.0",
     "pyarrow>=17.0",
