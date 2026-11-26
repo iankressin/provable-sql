@@ -1,3 +1,4 @@
+import os
 import platform
 import subprocess
 from collections.abc import Mapping
@@ -47,6 +48,18 @@ FailedStage = AuditStage | Literal["exception"]
 
 FAILED_EVIDENCE = "failed_evidence.json"
 GIT_TIMEOUT_SECONDS = 5.0
+# The SQL's folder may hold a .git that someone else made, such as one in an extracted archive.
+# Its config can name commands for git to run, so every call turns those settings off.
+_SAFE_GIT = (
+    "--no-pager",
+    "--no-optional-locks",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    f"core.hooksPath={os.devnull}",
+    "-c",
+    "core.untrackedCache=false",
+)
 _UTC_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 
@@ -312,10 +325,12 @@ def git_state(loaded: LoadedContract, contract_path: Path) -> tuple[str | None, 
         # --ignored: an ignored file is in no commit, so HEAD cannot find it either.
         changes = _git(
             folder,
+            *_filter_drivers_off(folder),
             "status",
             "--porcelain",
             "--untracked-files=all",
             "--ignored",
+            "--ignore-submodules=all",
             "--",
             *map(str, files),
         )
@@ -324,9 +339,28 @@ def git_state(loaded: LoadedContract, contract_path: Path) -> tuple[str | None, 
     return commit, bool(changes.strip())
 
 
+def _filter_drivers_off(folder: Path) -> list[str]:
+    """Blanks every configured filter driver: status reads a changed file through its driver."""
+    try:
+        listed = _git(folder, "config", "-z", "--name-only", "--get-regexp", r"^filter\.")
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode != 1:  # 1 means no key matched
+            raise
+        return []
+    drivers = {os.fsdecode(key).rpartition(".")[0] for key in listed.split(b"\0") if key}
+    if any("=" in driver for driver in drivers):
+        raise ValueError("git -c cannot name a filter driver that holds '='")
+    return [
+        option
+        for driver in sorted(drivers)
+        for setting in ("clean", "smudge", "process")
+        for option in ("-c", f"{driver}.{setting}=")
+    ]
+
+
 def _git(folder: Path, *args: str) -> bytes:
     completed = subprocess.run(
-        ["git", *args],
+        ["git", *_SAFE_GIT, *args],
         cwd=folder,
         capture_output=True,
         check=True,

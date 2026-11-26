@@ -624,15 +624,61 @@ def test_git_fields_are_null_when_git_is_missing(
     assert (env.git_commit, env.git_dirty) == (None, None)
 
 
+def shell_script(path: Path, body: str) -> Path:
+    path.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def plain_git_status(repo: Path) -> None:
+    subprocess.run(["git", "status"], cwd=repo, capture_output=True, timeout=5)
+
+
+def test_git_never_runs_the_fsmonitor_command_a_repository_names(
+    repo: Path, keys: KeyInfo, tmp_path: Path
+) -> None:
+    marker = tmp_path / "fsmonitor_ran"
+    git(repo, "config", "core.fsmonitor", str(shell_script(tmp_path / "fsm", f"touch '{marker}'")))
+
+    env = run_env(repo / "contract.yaml", keys)
+
+    assert not marker.exists()
+    assert (env.git_commit, env.git_dirty) == (git(repo, "rev-parse", "HEAD"), False)
+    plain_git_status(repo)
+    assert marker.exists(), "a plain git status runs the planted command"
+
+
+@pytest.mark.parametrize("setting", ["clean", "process"])
+def test_git_never_runs_a_filter_driver_a_repository_names(
+    repo: Path, keys: KeyInfo, tmp_path: Path, setting: str
+) -> None:
+    marker = tmp_path / "filter_ran"
+    driver = shell_script(tmp_path / "filter", f"touch '{marker}'\ncat")
+    git(repo, "config", f"filter.planted.{setting}", str(driver))
+    (repo / ".git" / "info").mkdir(exist_ok=True)
+    (repo / ".git" / "info" / "attributes").write_text("*.sql filter=planted\n", encoding="utf-8")
+    # Same bytes, newer time: git must read the file, through its filter, to compare it.
+    sql = repo / "models" / "mart_daily_revenue.sql"
+    times = sql.stat()
+    os.utime(sql, ns=(times.st_atime_ns, times.st_mtime_ns + 10**9))
+    index = (repo / ".git" / "index").read_bytes()
+
+    env = run_env(repo / "contract.yaml", keys)
+
+    assert not marker.exists()
+    assert (env.git_commit, env.git_dirty) == (git(repo, "rev-parse", "HEAD"), False)
+    assert (repo / ".git" / "index").read_bytes() == index, "status must not rewrite the index"
+    plain_git_status(repo)
+    assert marker.exists(), "a plain git status runs the planted driver"
+
+
 @pytest.mark.parametrize("script", ["exit 1", "exec sleep 5"], ids=["fails", "hangs"])
 def test_git_fields_are_null_when_git_fails_or_hangs(
     repo: Path, keys: KeyInfo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str
 ) -> None:
     fake_bin = tmp_path / "fake_bin"
     fake_bin.mkdir()
-    fake_git = fake_bin / "git"
-    fake_git.write_text(f"#!/bin/sh\n{script}\n", encoding="utf-8")
-    fake_git.chmod(0o755)
+    shell_script(fake_bin / "git", script)
     monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setattr(wap_runner, "GIT_TIMEOUT_SECONDS", 0.5)
 
