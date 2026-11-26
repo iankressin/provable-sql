@@ -1,0 +1,2436 @@
+# verielt v1: Checked, Signed and Traceable SQL Data Products
+
+*   **Author:** iankressin
+*   **Status:** Proposed
+*   **Date:** 2026-11-26
+
+--------------------------------------------------------------------------------
+
+## Overview
+
+`verielt` is a command-line tool and Python library for teams that build
+important tables (revenue, billing, payouts) with SQL. It does four things for
+one SQL transformation described by a YAML contract:
+
+1.  **Check before running.** It parses the SQL and rejects known bug classes:
+    summing a rate, adding USD to EUR, summing amounts in mixed currencies,
+    joins that repeat rows, output columns that don't match the contract. It
+    then runs the SQL on many small generated databases, looking for inputs
+    that break the contract's rules, and reports the smallest such input it
+    finds.
+2.  **Run, audit, then publish.** It runs the SQL in DuckDB over local Parquet
+    files, checks the contract's assumptions about the inputs and its rules
+    about the output on the real data, records which source rows fed each
+    output row, and publishes the output only if every check passed.
+3.  **Sign what happened.** It writes an evidence file holding the input and
+    output fingerprints, the SQL and contract fingerprints and every check
+    result, signed with the producer's Ed25519 key.
+4.  **Let consumers check.** A downstream job verifies the evidence against its
+    own trusted keys, approved contracts and required checks before it reads
+    the data. A consumer who has the inputs can re-run the pipeline and confirm
+    the result. An engineer can trace an output row to its source rows. A
+    non-technical reader gets a one-page HTML summary.
+
+v1 runs on one machine with no services: DuckDB, Parquet files and the CLI. It
+accepts DuckDB SQL only.
+
+### What the evidence proves, and what it does not
+
+| Claim | Does v1 prove it? | Basis |
+| --- | --- | --- |
+| The output file is the file the producer published. | Yes | The output's fingerprint is in the signed evidence. Any edit changes it. |
+| The holder of a key the consumer trusts signed the evidence. | Yes | The Ed25519 signature is checked against a key from the consumer's own policy. |
+| The output was built under a contract the consumer accepted. | Yes | The consumer's policy lists the contract fingerprints it accepts. |
+| The listed checks ran and passed. | Only for a consumer who has the inputs and runs `verielt replay`. For everyone else, no: the producer says so and signs it. | Replay re-runs the SQL and checks on the same inputs and compares fingerprints. Without the inputs, the consumer trusts the producer's machine. |
+| The SQL is correct for every possible input. | No | The fuzzer searched a fixed number of small generated databases. A pass means it found no counterexample. |
+| The numbers match business intent. | Only the intent written as invariants in the contract. | A rule nobody wrote is a rule nobody checks. |
+| A business owner approved the invariants. | No | The policy records which contract the consumer accepted, not who reviewed it. |
+| The inputs were complete and correct. | No | Input fingerprints show which inputs were used. Input checks show they met the contract's declared assumptions, not that they were right. |
+
+"Proof-carrying" fits the first three rows, and the fourth for consumers who
+replay. For the rest, the evidence is a signed claim: the producer cannot deny
+making it and nobody can alter it after signing, but nobody else checked it.
+
+## The Problem
+
+Engineers write SQL that is wrong in ways that look right. The common case: a
+query joins orders to refunds, and an order with two refunds now appears twice,
+so its amount is counted twice. Revenue goes up. Column types are right, no
+value is null and the final row count looks normal, so schema tests pass. The
+table ships, and someone makes a decision on a wrong number.
+
+Current tools catch structural problems well and these logic problems poorly
+(`docs/sota.md`, Part 1):
+
+1.  **Tests share the author's blind spots.** The engineer who misread the join
+    usually writes the test too, so the test encodes the same mistake.
+2.  **Tests check examples, not all inputs.** A unit test checks the few rows
+    someone thought of. SQL's NULL handling and duplicate rows hide bugs in
+    cases nobody listed.
+3.  **Pipelines report on themselves, unsigned.** Lineage records such as
+    OpenLineage are written by the pipeline about itself and carry no
+    signature. An outside reader cannot tell whether someone changed them.
+4.  **Trust doesn't travel with the data.** A downstream team gets a table and,
+    at best, a green badge in a catalog. To learn how a number was made they
+    must reverse-engineer the SQL.
+
+The people who pay for this (`docs/users.md`):
+
+*   **Data engineers** debug wrong numbers by hand, writing one-off queries to
+    find which source rows rolled up into a bad cell.
+*   **Downstream teams, ML jobs and AI agents** read tables with no way to
+    refuse bad or edited data before it reaches a model or a report.
+*   **Finance and other business owners** are asked to approve SQL they cannot
+    read.
+*   **Outside recipients** (clients, auditors) receive a file and an assurance.
+
+v1 deals with weak spots 1 and 2 through rules the engineer did not write
+(semantic checks) and inputs the engineer did not pick (fuzzing). It deals
+with weak spot 4 through signed evidence and row-level tracing. It deals with
+weak spot 3 in part: the evidence is signed, and consumers who have the inputs
+can replay the run, but for everyone else the pipeline still writes the
+evidence about itself.
+
+## Goals
+
+1.  **Catch the target bug classes before any real data is read.**
+    `verielt check` reports each of these as a rule violation and exits 1:
+    *   SEM001: SUM over a column marked non-additive or semi-additive, or AVG
+        over a non-additive column.
+    *   SEM002: `+`, `-`, `COALESCE` or `CASE` branches mixing two different
+        units, or an output column whose unit differs from the contract.
+    *   SEM003: a join that repeats rows whose values are then summed, averaged
+        or counted.
+    *   SEM004: a cross join.
+    *   SEM005: output columns that differ from the contract.
+    *   SEM007: SUM or AVG over an amount whose currency varies by row, without
+        grouping by, filtering on or converting the currency.
+
+    On the corrected SQL for each rule it exits 0.
+2.  **Find a small counterexample for SQL that breaks an invariant.** For the
+    reference fan-out bug (orders joined to refunds before summing), the fuzzer
+    fails in under 2 seconds and returns a counterexample of at most 4 rows.
+    For the fixed SQL it passes all 50 generated cases with seed 42. Shrinking
+    stops after a fixed number of SQL runs (500 to start), so every machine
+    returns the same witness, even if a slow one takes longer than 2 seconds.
+3.  **Never publish data that failed a check.** If the static check, the
+    fuzzer, any input check (declared grain, non-null columns, relationships,
+    per-row checks, multi-input assumptions) or any runtime invariant fails, or
+    any check crashes, the live version of the product stays as it was.
+4.  **Let a consumer reject bad data using only the data file, the evidence
+    file and their own policy.** `verielt verify` exits 1 when the output
+    changed after signing, the signing key is not in the consumer's policy, the
+    product or contract is not the one the policy accepts, a required invariant
+    is missing or failed, required provenance is missing, or the evidence is
+    older than the policy allows. It never trusts the public key embedded in
+    the evidence.
+5.  **Let a consumer with the inputs reproduce a run.** `verielt replay`
+    reports the run as reproduced when the input, SQL and contract fingerprints
+    match the evidence and re-running gives the signed output fingerprint, on
+    the same DuckDB version. A match only within a float tolerance passes when
+    the consumer asks for it with `--accept-tolerance`.
+6.  **Trace any output row of a supported query to its exact source rows.** For
+    queries built from select, filter, join, group-by and CTEs, `verielt trace`
+    returns the source row IDs per input table, and summing the source rows
+    reproduces the published value.
+7.  **Give non-technical readers a one-page summary.** `verielt report` writes
+    one HTML file, with no external links or scripts, that lists each invariant
+    in plain words with its left side, right side, difference and tolerance,
+    and says plainly that the page is a summary, not proof.
+8.  **Same result on every machine.** With the same inputs, SQL, contract,
+    seed and DuckDB version, two runs produce the same input and output
+    fingerprints and the same check results. The full test suite runs in under
+    15 seconds with no network access.
+9.  **Leave room for formal methods without breaking the API.** Two interfaces
+    defined in v1 let a later version plug in an equivalence checker
+    (VeriEQL-style) or a proof system (ZK-SQL).
+
+## Non-Goals
+
+*   **SQL other than DuckDB SQL.** v1 does not translate Snowflake, BigQuery or
+    Postgres SQL and does not read dbt projects. *Cost of this choice:*
+    `docs/users.md` expects most teams to start with `verielt check` in CI on
+    warehouse or dbt SQL. v1 does not serve that path. It serves teams whose
+    pipelines already run on DuckDB and Parquet.
+*   **Running in a warehouse or lakehouse.** No Snowflake, BigQuery, Databricks,
+    Iceberg, lakeFS or Nessie. Write-audit-publish uses local directories.
+*   **Proving a run to consumers who lack the inputs.** No zero-knowledge proofs
+    and no trusted hardware. Replay needs the inputs; without them the evidence
+    is a signed claim.
+*   **Proving SQL correct for all inputs.** No SMT solvers or equivalence
+    provers. The fuzzer searches; it does not prove.
+*   **Checking intent nobody wrote down.** If the contract does not state a
+    rule, v1 does not check it.
+*   **Recording who reviewed a contract.** The policy pins the contract
+    fingerprints a consumer accepts. It does not record a reviewer or carry a
+    second signature.
+*   **Checking inputs against outside systems of record.** v1 does not reconcile
+    raw inputs with a payment gateway or ledger. Bad inputs that meet the
+    declared assumptions produce bad, signed outputs.
+*   **Pipelines of many models.** One contract covers one SQL transformation.
+    v1 does not link evidence across models, so a consumer of model C cannot
+    check models A and B through C's evidence.
+*   **Non-SQL steps.** No Python UDFs, external API calls or LLM steps inside a
+    transformation.
+*   **Verifiers in other languages.** The evidence is signed over Python's JSON
+    encoding. v1's verifier is Python.
+*   **Managed keys.** Keys are local PEM files. No KMS, Sigstore, key rotation or
+    revocation.
+*   **Currency conversion through a join.** v1 recognises a conversion only when
+    the amount and the rate come from the same input row. Converting through a
+    joined FX table needs `allow_mixed_units: true`.
+*   **Clickable tracing in the HTML card.** The card is static. An engineer runs
+    `verielt trace` for the stakeholder.
+*   **Generating contracts from data.** No `init --from-parquet` or
+    `--from-dbt`. An input or output can import its columns from an existing
+    ODCS file; everything else is written by hand.
+*   **Row-level tracing for every query shape.** Recursive CTEs, set
+    operations, `PIVOT`, window functions and subqueries outside `FROM` fall
+    back to table-level provenance, and the evidence says so.
+*   **Managing published history.** v1 keeps every published run and never
+    deletes old ones. Two runs of the same product at once are not guarded:
+    the last to publish becomes live.
+*   **Data larger than one machine can handle.** v1 sets no performance target
+    beyond the example dataset and the test suite.
+
+## Open Questions
+
+None open. Q1–Q15 were settled while drafting; see "Decisions" at the end of
+the Technical Plan. One fact must be measured early, not decided: the shrink
+cap that gets the fan-out witness to 4 rows (Q14). The first fuzzer test sets
+it.
+
+## Critical User Journeys (CUJs)
+
+### CUJ 1: An engineer catches a join bug before merging
+
+*   **Given**: A contract for `mart_daily_revenue` that declares refunds belong
+    to orders (many to one), and SQL that joins `orders` to `refunds` on
+    `order_id` before summing `gross_amount`.
+*   **When**: The engineer runs `verielt check contract.yaml` locally or in CI.
+*   **Then**: The command exits 1, reports SEM003 naming the join, and prints a
+    counterexample of at most 4 rows (for example, one order and two refunds)
+    with both sides of the broken invariant, showing the order counted twice.
+    No real input data is read.
+
+### CUJ 2: An engineer catches a unit or rate bug
+
+*   **Given**: SQL that computes `SUM(fx_rate)`, adds a USD column to an EUR
+    column, or sums `gross_amount` (whose currency is set per row by
+    `currency`) without converting it.
+*   **When**: The engineer runs `verielt check contract.yaml`.
+*   **Then**: The command exits 1 with SEM001, SEM002 or SEM007, a message, and
+    the SQL fragment at fault.
+
+### CUJ 3: An engineer publishes a checked dataset
+
+*   **Given**: The fixed SQL (refunds summed per order before the join, amounts
+    converted to USD) and a key pair from `verielt init-keys`.
+*   **When**: The engineer runs
+    `verielt run contract.yaml --publish-dir ./published --key ./keys/producer.key`.
+*   **Then**: A new folder `./published/mart_daily_revenue/runs/<run_id>/`
+    holds the data, provenance and evidence files; `CURRENT` now names that
+    run; the command exits 0. If any check fails, the command exits 1,
+    `CURRENT` and earlier runs are unchanged, and the failed run's files stay
+    under `./published/mart_daily_revenue/.staging/<run_id>/` for debugging.
+
+### CUJ 4: A downstream job refuses bad data
+
+*   **Given**: A consumer (an ML pipeline, an AI agent or an outside client)
+    with a `policy.yaml` naming the product, the contract fingerprints it
+    accepts, the producer's public key and the required invariants.
+*   **When**: The job runs
+    `verielt verify ./published/mart_daily_revenue --policy policy.yaml` before
+    reading the data.
+*   **Then**: Exit 0 on the untouched publish. Exit 1 with a named reason when
+    one row was edited (`OUTPUT_DIGEST_MISMATCH`), an unknown key signed the
+    evidence (`UNTRUSTED_KEY`), a different product was delivered
+    (`WRONG_PRODUCT`), the contract changed (`CONTRACT_NOT_APPROVED`), a
+    required invariant is absent (`MISSING_REQUIRED_INVARIANT`), or the
+    evidence is older than `max_age_hours` (`EVIDENCE_TOO_OLD`).
+
+### CUJ 5: An engineer explains a number
+
+*   **Given**: A published dataset with tuple-level provenance, and the raw
+    input files.
+*   **When**: Someone asks why revenue for 2026-10-01 differs from the payment
+    processor's figure, and the engineer runs
+    `verielt trace ./published mart_daily_revenue --where "order_date=2026-10-01"`.
+*   **Then**: The output lists the exact `order_id`s and `refund_id`s behind
+    that row, with the raw rows, and their sums equal the published
+    `gross_revenue` and `total_refunds`.
+
+### CUJ 6: A finance lead reads the summary
+
+*   **Given**: An engineer ran `verielt report` and posted `card.html` with a
+    monthly release.
+*   **When**: The finance lead opens it in a browser with no network.
+*   **Then**: They see each invariant in plain words with both sides, the
+    difference and the tolerance; the input row counts; the static and fuzz
+    results; the signing key ID; the time the engineer verified the data; and
+    a line saying the page is a summary of signed evidence, with the
+    `verielt verify` command that checks it.
+
+### CUJ 7: A consumer with the inputs re-checks the producer
+
+*   **Given**: An internal consumer with read access to the same input Parquet
+    files, a copy of the contract and SQL, and a policy that trusts the
+    producer.
+*   **When**: They run
+    `verielt replay contract.yaml --evidence ./published/mart_daily_revenue/runs/<run_id>/mart_daily_revenue.evidence.json --policy policy.yaml`.
+*   **Then**: Exit 0 with "reproduced" when the input, SQL and contract
+    fingerprints match and the re-run output fingerprint equals the signed one.
+    Exit 1 with "not reproduced" and the first difference otherwise, including
+    the largest relative float difference. If that difference is all that
+    separates the runs (say, a replay on Linux of a macOS run), the consumer
+    can rerun with `--accept-tolerance 1e-9` and get exit 0 with "reproduced
+    within tolerance". A different DuckDB version is reported as
+    "inconclusive" and exits 1.
+
+## Technical Plan (Architecture)
+
+### Shape of the system
+
+verielt is one Python package with four layers that match the four steps in
+the Overview. Each layer is a module with plain function entry points; the CLI
+is a thin wrapper over them. All state lives in files: the contract, the SQL,
+the input Parquet files, a key pair, the publish folder and the consumer's
+policy. DuckDB runs inside the Python process, and each command opens its own
+in-memory database.
+
+```text
+ PRODUCER
+ contract.yaml (+ optional ODCS files) + model.sql
+        │
+        ▼
+ ┌─ Layer 1  contracts/ ───────────────────────────────────────────┐
+ │ load YAML, import ODCS columns, validate, resolve paths,        │
+ │ compute the contract fingerprint                                │
+ └───────────────────────────────┬─────────────────────────────────┘
+                                 ▼
+ ┌─ Layer 2  verielt check ────────────────────────────────────────┐
+ │ static_analysis/  SEM000–SEM007 on the SQL syntax tree          │
+ │ verification/     Hypothesis builds small databases that obey   │
+ │                   the contract; run SQL; evaluate invariants;   │
+ │                   shrink the first failure to a witness         │
+ └───────────────────────────────┬─────────────────────────────────┘
+                                 │ both pass
+                                 ▼
+ ┌─ Layer 3  verielt run  (write, audit, publish) ─────────────────┐
+ │ .staging/<run_id>/                                              │
+ │  read each input once → fingerprint → register in DuckDB        │
+ │  input checks: grain, non-null, relationships, per-row checks   │
+ │  run SQL → output.parquet → fingerprint by reading it back      │
+ │  invariants on the real output                                  │
+ │  instrumented SQL → provenance.parquet → fingerprint            │
+ │  build and sign evidence.json                                   │
+ │ rename .staging/<run_id> → runs/<run_id>; swap CURRENT          │
+ └───────────────────────────────┬─────────────────────────────────┘
+                                 │ data + provenance + evidence
+ CONSUMER                        ▼
+ ┌─ Layer 4  consumer/ ────────────────────────────────────────────┐
+ │ verify   data + evidence + policy               → exit 0 / 1    │
+ │ replay   contract + SQL + inputs + evidence     → reproduced?   │
+ │ trace    output row → source row IDs → raw rows                 │
+ │ report   data + evidence + policy               → card.html     │
+ └─────────────────────────────────────────────────────────────────┘
+```
+
+### Rules every layer follows
+
+*   **Fail closed.** A rule that crashes, a query that errors, a file that
+    can't be read, a non-finite number or a fingerprint that can't be computed
+    is a failed check, reported with the error text. No layer turns an error
+    into a pass or a skip.
+*   **One fingerprint path.** Producer and consumer fingerprint a table the same
+    way: read the Parquet file with pyarrow, then hash. The producer never
+    hashes an in-memory DuckDB result.
+*   **Determinism.** Every DuckDB connection that runs the transformation, an
+    invariant, an input check or the provenance query sets `threads = 1`,
+    because DOUBLE sums added in a different order across threads can differ
+    in the last bits and change the output fingerprint. The fuzzer gets
+    `random.Random(seed)` (default 42). Provenance ID lists are sorted.
+    Anything that reads the clock takes an optional `now` argument.
+*   **Consumer keys only.** The verifier checks signatures with keys loaded from
+    the consumer's policy. The key embedded in the evidence is for display.
+*   **Contract SQL runs locked down.** Transformation, invariant, check and
+    assumption SQL comes from the contract author, and `replay` runs it on the
+    consumer's machine. DuckDB SQL can read and write local files and load
+    extensions over the network. Every connection therefore loads its inputs
+    first, then sets `enable_external_access = false`, turns off extension
+    auto-install and auto-load, and sets `lock_configuration = true` before
+    any contract SQL runs. Results leave DuckDB as Arrow tables, and pyarrow
+    writes the Parquet files.
+
+### Layer 1: Contract (`contracts/`)
+
+**Format.** verielt keeps its own contract format (`apiVersion: verielt/v1`,
+`kind: DataProductContract`) and drops the "Extended ODCS" name. An input or
+the output may import its columns from an ODCS v3 file. The example below
+shows every field v1 adds to `first-draft.md`'s contract; unchanged parts are
+elided.
+
+```yaml
+apiVersion: "verielt/v1"
+kind: "DataProductContract"
+metadata: { name: mart_daily_revenue, version: "1.1.0", owner: finance-data-team }
+
+inputs:
+  orders:
+    path: ./data/raw/orders.parquet
+    grain: [order_id]
+    columns:
+      order_id:     { type: VARCHAR, nullable: false }
+      order_date:   { type: DATE,    nullable: false }
+      currency:     { type: VARCHAR, nullable: false }
+      gross_amount: { type: DOUBLE,  nullable: false, additivity: additive,
+                      unit_column: currency }                 # unit varies by row
+      fx_rate:      { type: DOUBLE,  nullable: false, additivity: non_additive,
+                      converts: { unit_column: currency, to: USD } }
+    checks:                                                   # per-row assumptions
+      - { id: gross_non_negative, sql: "gross_amount >= 0" }
+      - { id: fx_positive,        sql: "fx_rate > 0" }
+
+  refunds:
+    path: ./data/raw/refunds.parquet
+    odcs: { path: ./odcs/refunds.yaml, schema: refunds }      # names and types from ODCS
+    columns:
+      refund_amount: { unit: USD, additivity: additive }      # semantics only
+    relationships:
+      - columns: [order_id]
+        references: { input: orders, columns: [order_id] }
+        cardinality: many_to_one                              # or one_to_one
+    checks:
+      - { id: refund_positive, sql: "refund_amount > 0" }
+
+assumptions:                                                  # span inputs
+  - id: refunds_within_order
+    description: "An order's refunds never exceed its amount in USD."
+    sql: "<query returning the number of orders whose refunds exceed them>"
+
+transformation:
+  dialect: duckdb
+  sql_path: ./models/mart_daily_revenue.sql
+  allow_fanout: false
+  allow_mixed_units: false
+
+output:      # as in first-draft.md; may also use odcs:
+invariants:  # as in first-draft.md; row_preservation gains input: and relation: eq|le|ge
+```
+
+**Models.** Pydantic v2: `DataProductContract`, `TableSpec` (`path`, `grain`,
+`columns`, `odcs`, `relationships`, `checks`), `ColumnSpec` (`type`,
+`nullable`, `unit`, `unit_column`, `additivity`, `converts`),
+`RelationshipSpec`, `RowCheckSpec`, `AssumptionSpec` (`id`, `description`,
+`sql` returning a count of violating rows), `InvariantSpec` (union on `type`:
+`conservation`, `assertion`, `row_preservation`, `reference_equivalence`) and
+`ConsumerTrustPolicy`. All relative paths resolve against the contract file's
+folder.
+
+**ODCS import.** `odcs.path` names an ODCS v3 file and `odcs.schema` names one
+entry of its `schema[]` list (optional when there is only one). From each
+ODCS property verielt takes `name`, the type (`physicalType`, or `logicalType`
+mapped as string→VARCHAR, integer→BIGINT, number→DOUBLE, boolean→BOOLEAN,
+date→DATE, timestamp→TIMESTAMP), `required` (as `nullable: false`) and
+`primaryKey` (as the grain, when the verielt file gives none). The verielt
+entry for an imported column may add only `unit`, `unit_column`, `additivity`
+and `converts`. Load fails if it sets a type, nullability or grain that
+differs from the ODCS file, names a column the ODCS file lacks, or the ODCS
+file uses a logical type outside that map. verielt does not read ODCS
+`customProperties` or `quality` rules in v1, so the semantics live in one
+place.
+
+**Load-time validation.** Load fails on: a grain column missing from
+`columns`; a missing `sql_path`, `reference_sql_path` or ODCS file; an unknown
+invariant type or additivity value; an ID used twice across invariants,
+checks and assumptions; an input
+name that is not a plain SQL identifier (inputs become DuckDB table names);
+`unit` and `unit_column` both set, or `unit_column` naming a column outside the
+same table; a relationship whose referenced columns are not exactly the
+referenced input's grain, or whose types differ; relationships that form a
+cycle.
+
+**Contract fingerprint.** SHA-256 over canonical JSON of the fully resolved
+contract (ODCS columns merged in). Each referenced file is replaced by its path
+as written plus the SHA-256 of its content, so editing a reference SQL file or
+an imported ODCS file changes the fingerprint. Two things are left out: input
+data paths (where the data lives is not part of the agreement) and the
+transformation SQL (it has its own fingerprint, so fixing the SQL does not
+force every consumer to re-approve the contract). This is the value consumers
+pin in their policy.
+
+### Layer 2a: Static checks (`static_analysis/`)
+
+**Parsing and the SQL fingerprints.** SQLGlot parses the SQL with
+`read="duckdb"`. The evidence records two fingerprints: SHA-256 of the raw
+file bytes, and SHA-256 of the SQL that SQLGlot regenerates on one line after
+dropping comments and normalising identifier case. The second ignores
+whitespace, comments and keyword case; it does not try to detect equal queries
+written differently. Aliases are not renamed, because the outer query's
+aliases are output column names.
+
+**Units and additivity.** The checker walks the query scope by scope (CTEs and
+subqueries first) and gives every expression a unit and an additivity. A unit
+is one of: fixed (`USD`), varying by row (`gross_amount` in the currency named
+by the same row's `currency`), or unknown (fits anything).
+
+| Expression | Unit | Additivity |
+| --- | --- | --- |
+| column reference | from the contract, or from the inner scope | same |
+| literal | unknown | unknown |
+| `a + b`, `a - b` | the shared unit; SEM002 if they differ | additive only if both are |
+| `a * k`, `a / k` with `k` a literal | unknown | that of `a` |
+| `a * r` where `r` is a `converts` column from the same row whose `unit_column` matches `a`'s | fixed: the `to` unit | that of `a` |
+| other `a * b` | unknown | unknown |
+| `a / b` with `b` a column | unknown | non-additive |
+| `SUM(x)` | that of `x` | additive |
+| `AVG(x)` | that of `x` | non-additive |
+| `MIN(x)`, `MAX(x)` | that of `x` | unknown |
+| `COUNT(...)` | unknown | additive |
+| `COALESCE`, `CASE` | the shared unit of the branches; SEM002 if they differ | additive only if every branch is |
+| `CAST(x AS ...)` | that of `x` | that of `x` |
+| anything else | unknown | unknown |
+
+A column whose unit varies by `currency` becomes fixed inside a scope whose
+`WHERE` has `currency = '<literal>'` as a top-level `AND` term. Two varying
+units are equal only when they vary by the same column of the same table
+alias.
+
+**Rules.** Each finding is a
+`SemanticViolation(rule_id, severity, message, sql_snippet)`.
+`StaticCheckResult.passed` is false if any ERROR exists.
+
+| Rule | Severity | Fires when |
+| --- | --- | --- |
+| `SEM000_CHECKER_ERROR` | ERROR | SQLGlot cannot parse the SQL, or a rule raises an exception. |
+| `SEM001_NON_ADDITIVE_AGG` | ERROR | `SUM` over a non-additive or semi-additive expression; `AVG` over a non-additive one. |
+| `SEM002_UNIT_MISMATCH` | ERROR | Per the table above, or an output column's known unit differs from the contract's. |
+| `SEM003_UNSAFE_JOIN_FANOUT` | ERROR | See below. Off when `allow_fanout: true`. |
+| `SEM004_CROSS_JOIN` | ERROR | `CROSS JOIN`, a join without `ON`/`USING`, or a comma join whose `WHERE` has no equality between the two sides. |
+| `SEM005_OUTPUT_SCHEMA_MISMATCH` | ERROR | The outer `SELECT`'s column names differ from `output.columns` (compared as sets). Types are checked at runtime, where DuckDB knows them. |
+| `SEM006_UNKNOWN_INPUT` | ERROR | The query reads a table that is neither a contract input nor one of its own CTEs. |
+| `SEM007_MIXED_UNIT_AGG` | ERROR | `SUM` or `AVG` over an expression whose unit varies by row, unless the same scope groups by that unit column. Off when `allow_mixed_units: true`. |
+
+**SEM003, narrowed.** For each join the checker works out the grain of each
+side: a contract input's declared grain; for a CTE or subquery with
+`GROUP BY k`, the columns `k`; for `SELECT DISTINCT`, all its columns;
+otherwise unknown. If side B's equality join keys do not cover B's grain, or
+B's grain is unknown, each row of side A can appear more than once. SEM003
+fires only if the query then applies something that repetition inflates:
+`SUM`, `AVG` or non-distinct `COUNT` over a column of A, or `COUNT(*)`. `MIN`,
+`MAX` and `COUNT(DISTINCT ...)` are safe. When no aggregation follows, the
+runtime output-grain check catches the repeated rows. Under `first-draft.md`'s
+wording, joining orders to refunds and summing only `refund_amount` would fire;
+under this rule it does not, because each refund still appears once.
+
+### Layer 2b: Invariants and fuzzer (`verification/`)
+
+**Invariant evaluation (`invariants.py`).** Inputs are DuckDB tables named
+after their contract keys; the output is `__output__`.
+
+*   `conservation`: run `lhs` and `rhs`; each must return one row with one
+    numeric column. Pass if |lhs − rhs| ≤ tolerance. NULL or a non-finite value
+    on either side fails.
+*   `assertion`: run `sql`; pass if the single value equals `expected`.
+*   `row_preservation`: compare `COUNT(*)` of `__output__` with `COUNT(*)` of
+    the named `input` using `relation` (`eq`, `le` or `ge`).
+*   `reference_equivalence`: run the reference SQL into `__ref_output__`, then
+    full-outer-join it with `__output__` on the output grain. Pass if every
+    grain key appears on both sides and every other cell matches: floats within
+    `tolerance`, everything else exactly. Joining on grain instead of sorting
+    rows stops float noise from misaligning rows.
+*   Always run, on any output: the output grain is unique; `nullable: false`
+    output columns hold no NULL; output column types match the contract.
+
+Each result records `id`, `description`, `passed`, the left side, right side,
+difference and tolerance where they apply, and the error text if a query
+failed.
+
+**Input checks (`input_checks.py`, used by `run` and `replay`).** On the real
+inputs, before the transformation runs:
+
+*   Each input has every declared column, with the declared type after
+    normalising both through DuckDB. Extra columns are allowed; nothing is
+    cast. If this fails, the other input checks do not run.
+*   Each input's grain is unique.
+*   `nullable: false` columns hold no NULL.
+*   Every relationship holds: each child key exists in the referenced input,
+    and for `one_to_one` each child key appears once.
+*   Every per-row check holds:
+    `SELECT COUNT(*) FROM <input> WHERE (<sql>) IS NOT TRUE` returns 0, so a
+    check that evaluates to NULL counts as broken.
+*   Every multi-input assumption holds: its query, which counts violating rows
+    across inputs, returns 0.
+
+SEM003 and row-level provenance both rely on the declared grain, so a run on
+inputs that break it must stop.
+
+**Fuzzer (`fuzzer.py`).** Built on Hypothesis's `find(strategy, condition,
+settings=..., random=random.Random(seed))`, which returns the smallest example
+for which `condition` is true, or raises `NoSuchExample`.
+
+1.  **Strategy.** A composite strategy builds one database per example,
+    inputs in relationship order (referenced inputs first). Each input is a
+    list of 0–15 rows, unique on its grain. Columns draw from their declared
+    type, with NULL allowed only where `nullable: true`. Child key columns draw
+    from the keys of the rows already built for the referenced input; if it is
+    empty, the child is empty too. `one_to_one` child keys are unique. To make
+    rows collide on purpose, DATE columns draw from three dates, `unit_column`
+    columns from three currency codes, and numeric columns often from 0.0,
+    −0.01, 1e-9 and 1e6 (rates from 1e-6, 1.0 and 100). Every value is
+    finite and bounded, so float rounding cannot break an absolute tolerance
+    (the plan's #21 gives the bounds).
+2.  **Condition.** Load the example into one DuckDB connection reused for the
+    whole fuzz run (tables replaced each time). Delete rows that break a
+    per-row check, then delete child rows whose parent was removed. If any
+    multi-input assumption fails, discard the case: the condition returns
+    false and the discard count goes up. A shrunk case that breaks an
+    assumption is discarded the same way, so a witness always satisfies the
+    contract's assumptions. Otherwise run the SQL and every invariant plus the
+    always-run output checks. The condition is true if anything fails,
+    including a SQL error on generated data.
+    **Shrink cap.** Once a failure has been found, each later call counts as a
+    shrink run. After `max_shrink_runs` (default 500, tuned in the first fuzzer
+    test) the condition returns false for any example it has not run before,
+    without running it. Results are cached by example, so an example that
+    already ran returns its stored result, and `find` keeps and returns the
+    smallest failing case found so far. The cap counts runs, not
+    seconds, so every machine returns the same witness.
+3.  **Forced cases.** Before calling `find`, evaluate the condition on two
+    fixed databases: every input empty, and each input empty in turn, with the
+    inputs that reference it also empty and the others holding one row (the
+    plan's #22 gives the values). These are tried first, since Hypothesis may not
+    produce them within 50 examples.
+4.  **Settings.** `max_examples = fuzz_cases` (default 50), `database = None`,
+    `deadline = None`, `phases = [generate, shrink]`, and the `too_slow`,
+    `data_too_large` and `large_base_example` health checks suppressed.
+5.  **Result.** `NoSuchExample` means the fuzz check passed. Otherwise the
+    `CounterexampleWitness` holds the rows per input after per-row deletions,
+    the output those rows produce, and every failing check with its values.
+    The evidence records the Hypothesis version, seed, examples run, cases
+    discarded, the shrink cap and the shrink runs used.
+
+Hypothesis shrinks by deleting rows and simplifying values, so a witness
+usually reads as one order of 0.0 or 1.0 with two refunds, not random
+amounts. If shrinking is slow, the step cap above decides what gives way
+(Q14).
+
+### Layer 3a: Row-level provenance (`runtime/provenance.py`)
+
+**Source row IDs.** Each input gets `_src_rid`: the grain value cast to
+VARCHAR for a one-column grain, or `to_json([...])` of the grain values, each
+cast to VARCHAR, for a multi-column grain (a DuckDB list needs one element
+type). Plain concatenation would let `("a|b","c")` and
+`("a","b|c")` collide. The input grain check makes the IDs unique.
+
+**A second, instrumented query.** The published output comes from the user's
+SQL unchanged. Provenance comes from a rewritten copy, run separately, so
+instrumentation cannot alter published numbers. The runner then checks that
+the set of grain keys in the provenance result equals the set in the output;
+if not, the run fails.
+
+**Rewrite rules.** The rewriter walks the query scope by scope and adds, for
+each input `t` the scope can see, a column `_prov_t` of type `VARCHAR[]`:
+
+*   Scan of input `t`: `_prov_t = [t._src_rid]`.
+*   Join: keep both sides' `_prov_*` columns. The missing side of an unmatched
+    outer-join row gives NULL, read as an empty list.
+*   `WHERE`, `HAVING`, projection, `ORDER BY`, `LIMIT`: carry `_prov_*`
+    through.
+*   `GROUP BY` or `SELECT DISTINCT`:
+    `_prov_t = list_sort(list_distinct(flatten(list(_prov_t))))`.
+*   The same input read twice (self-join): the two lists merge into one
+    `_prov_t`.
+
+In the fixed showcase SQL, the refunds CTE groups refunds by `order_id` and
+carries each order's refund IDs as a list. The outer query joins that to orders
+and groups by `order_date`, merging the lists. The sidecar row for a date then
+holds every order ID and refund ID behind it.
+
+**Fallback.** Recursive CTEs, set operations (`UNION`, `INTERSECT`, `EXCEPT`),
+`PIVOT` and `UNPIVOT`, window functions, subqueries outside `FROM`
+(`IN (SELECT ...)`, scalar subqueries) and `LATERAL` give
+`mode = "table_level_fallback"` with a `fallback_reason` naming the construct.
+The sidecar then has one `input` column with one row per contract input. The run continues; a policy with
+`require_tuple_provenance: true` will reject the output.
+
+**Sidecar.** A Parquet file with the output grain columns plus one
+`_prov_<input>` column per input, fingerprinted like any other table.
+
+### Layer 3b: Fingerprints and signing (`runtime/hashing.py`, `runtime/attestation.py`)
+
+**Table fingerprint.** `compute_table_digest(path) -> (row_count, sha256_hex)`
+reads the Parquet file with pyarrow and:
+
+1.  Sorts columns by name and builds a schema header from `name:type` pairs.
+    Types are folded where the reader, not the data, decides them: `string`,
+    `large_string` and `string_view` become `string`; binary variants become
+    `binary`; dictionary-encoded columns become their value type; lists become
+    `list<inner>`. Integer width, decimal precision and scale, and timestamp
+    unit and zone stay as they are.
+2.  Encodes each cell as a tag byte (`0x00` NULL, `0x01` value), then for
+    values an 8-byte big-endian length and the bytes: integers and decimals as
+    decimal text; floats as IEEE-754 big-endian bytes, with `-0.0` written as
+    `0.0` and every NaN as one fixed NaN; strings as UTF-8; dates and
+    timestamps as ISO-8601 text, with zoned timestamps converted to UTC;
+    booleans as `true` or `false`; lists as an element count followed by each
+    element encoded the same way. The length prefix stops `("ab","c")` and
+    `("a","bc")` from producing the same bytes. It replaces
+    `first-draft.md`'s `\x00NULL\x00` marker, which a string value could
+    contain.
+3.  Hashes each row's bytes with SHA-256, sorts the row hashes, and returns
+    SHA-256 of the schema header followed by the sorted row hashes. Duplicate
+    rows stay in the list, so the fingerprint counts them.
+
+**Keys.** `generate_keypair(out_dir)` writes `producer.key` (PKCS#8 PEM,
+unencrypted in v1) and `producer.pub` (SubjectPublicKeyInfo PEM). `key_id` is
+SHA-256 of the raw 32-byte public key, not of the PEM text, so a copied key
+file with different line endings keeps its ID.
+
+**Evidence envelope.** One JSON object, `{schema_version, payload, signature}`,
+as in `first-draft.md`. The signature covers
+`json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("utf-8")`.
+Every setting is fixed so the bytes depend only on the payload. A non-finite
+number never reaches the payload: the check that produced it fails and records
+NULL with an error message. `payload` keeps `first-draft.md`'s fields and adds:
+
+*   `artifacts.contract_sha256`: the contract fingerprint defined in Layer 1.
+*   `input_checks`: one result per grain, non-null, relationship, per-row
+    check and multi-input assumption.
+*   `fuzz_checks`: `engine: "hypothesis"`, `engine_version`, `seed`,
+    `examples_run`, `discarded`, `max_shrink_runs`, `shrink_runs`.
+*   `provenance.fallback_reason` when the mode is `table_level_fallback`.
+*   `execution_env`: `verielt_version`, `duckdb_version`, `sqlglot_version`,
+    `python_version`, `threads: 1`, `git_commit` and `git_dirty`; the git
+    fields are `null` when the SQL file is outside a git work tree. `git_dirty` is true if the SQL file,
+    the contract or any file the contract references has uncommitted changes.
+    Both are information only, since `sql_raw_sha256` already fixes the SQL:
+    they help a reader find the SQL in history, and `verify` does not check
+    them.
+*   `proofs: []`, reserved for a later `ProofBackend`.
+
+`verify_bundle_signature(bundle, public_key) -> bool` takes the key as an
+argument; it never reads `signature.public_key_pem` from the bundle.
+
+### Layer 3c: Write-audit-publish runner (`runtime/wap_runner.py`)
+
+**Layout.**
+
+```text
+<publish_dir>/<product>/
+  CURRENT                              # one line: the live run_id
+  runs/<run_id>/
+    <product>.parquet
+    <product>.provenance.parquet
+    <product>.evidence.json
+  .staging/<run_id>/                   # runs in progress, and failed runs
+```
+
+**`run_pipeline(contract_path, publish_dir, private_key_path, run_fuzzer=True,
+fuzz_cases=50, now=None) -> RunResult`.**
+
+1.  Load the contract and SQL; run the static checks. Stop on failure;
+    nothing is written.
+2.  If `run_fuzzer`, run the fuzzer. Stop on a counterexample; nothing is
+    written.
+3.  Create `.staging/<run_id>/`. Read each input once with pyarrow,
+    fingerprint it, and register the same Arrow table in DuckDB, so the data
+    hashed is the data queried.
+4.  Run the input checks. Run the SQL into `__output__`, write
+    `<product>.parquet` to staging, and fingerprint it by reading it back.
+5.  Run every invariant on the real data. Run the provenance query, write the
+    sidecar, and fingerprint it.
+6.  If anything failed, write an unsigned `failed_evidence.json` to staging
+    and return `AuditFailedResult`. `CURRENT` and `runs/` are not touched.
+7.  Otherwise sign `<product>.evidence.json` into staging, rename
+    `.staging/<run_id>/` to `runs/<run_id>/` (one atomic directory rename on
+    the same filesystem), write the run ID to `CURRENT.tmp`, flush it to
+    disk, and `os.replace` it onto `CURRENT`.
+
+A reader resolves `CURRENT` once and then reads only inside that run folder,
+and published run folders never change, so a reader never sees a mix of runs.
+Rolling back means pointing `CURRENT` at an earlier run ID.
+
+### Layer 4: Consumer tools (`consumer/`)
+
+**Policy.** `first-draft.md`'s policy plus two required fields:
+
+```yaml
+apiVersion: verielt/v1
+kind: ConsumerTrustPolicy
+product_name: mart_daily_revenue          # new: which product this policy is for
+approved_contract_sha256: ["<hex>", ...]  # new: contract fingerprints accepted
+trusted_keys:
+  - { key_id: "<hex>", public_key_path: ./keys/producer.pub }
+requirements: { ... }                     # as in first-draft.md, minus require_valid_signature
+```
+
+`require_valid_signature` is gone. The signature is always checked, and a
+policy that still sets the field fails to load, since `false` would let
+unsigned evidence through.
+
+Loading fails if a `key_id` does not match the key file it names, or if
+`approved_contract_sha256` is empty. The list allows several entries so a
+consumer can accept the old and new contract while a change rolls out.
+`product_name` closes a gap in `first-draft.md`. There, a policy accepted
+anything the producer's key signed, so a signed `mart_daily_cost` file with the
+same columns, delivered as `mart_daily_revenue`, would pass, because its
+fingerprint matches its own evidence.
+
+**`verify_dataset(target, policy_path, evidence_path=None, now=None) -> VerificationReport`.**
+`target` is a product folder (resolved through `CURRENT`) or a data file, in
+which case `evidence_path` is required. The verifier runs every check, reports
+every failure rather than stopping at the first, and sets `verified` only if
+none fail.
+
+| Check | Reason code on failure |
+| --- | --- |
+| `CURRENT` names an existing run (product-folder targets) | `NO_CURRENT_RUN` |
+| Evidence parses and has the expected structure | `MALFORMED_EVIDENCE` |
+| `signature.key_id` matches a key loaded from the policy | `UNTRUSTED_KEY` |
+| Signature is valid under that policy key | `SIGNATURE_INVALID` |
+| `payload.product.name` equals `product_name` | `WRONG_PRODUCT` |
+| `artifacts.contract_sha256` is in `approved_contract_sha256` | `CONTRACT_NOT_APPROVED` |
+| The data file, and the sidecar when required or named in the evidence, can be read | `DATA_UNREADABLE` |
+| Recomputed output fingerprint equals the signed one | `OUTPUT_DIGEST_MISMATCH` |
+| Provenance sidecar fingerprint matches, when the sidecar is present or required | `PROVENANCE_DIGEST_MISMATCH` |
+| Static checks passed (if required) | `STATIC_CHECKS_FAILED` |
+| Fuzz checks passed (if required) | `FUZZ_CHECKS_FAILED` |
+| All input checks passed | `INPUT_CHECK_FAILED` |
+| All invariants passed (if required) | `INVARIANT_FAILED` |
+| Each required invariant ID is present and passed | `MISSING_REQUIRED_INVARIANT` or `INVARIANT_FAILED` |
+| Provenance mode is `tuple_level` (if required) | `PROVENANCE_NOT_TUPLE_LEVEL` |
+| Evidence is at most `max_age_hours` old and no more than 5 minutes in the future | `EVIDENCE_TOO_OLD` or `EVIDENCE_FROM_FUTURE` |
+
+**`replay(contract_path, evidence_path, policy_path, input_overrides=None, sql_path=None, run_fuzzer=False, accept_tolerance=None) -> ReplayReport`.**
+
+1.  Verify the evidence signature, product and contract approval exactly as
+    `verify` does.
+2.  Load the contract; its fingerprint must equal the evidence's. The SQL's raw
+    fingerprint must equal the evidence's.
+3.  Read the inputs (paths from the contract, or `--input name=path`
+    overrides). Each input fingerprint must equal the evidence's.
+4.  Re-run the static checks, the input checks, the SQL, the invariants and the
+    provenance query exactly as `run` does, but write nothing to any publish
+    folder. With `--fuzz`, re-run the fuzzer with the recorded seed.
+5.  Compare the output and provenance fingerprints and each check result with
+    the evidence.
+
+When the output fingerprints differ, replay joins the re-run output with the
+published one on grain and computes the largest relative difference over
+float cells, checking that every other cell is equal. The outcome is one of:
+
+*   `rejected`: the signature, product or contract-approval check failed;
+    nothing ran.
+*   `reproduced`: fingerprints and check results match exactly.
+*   `reproduced_within_tolerance`: only when `accept_tolerance` is set, the
+    non-float cells are equal and the largest relative float difference is at
+    most `accept_tolerance`.
+*   `not_reproduced`: anything else, naming the first difference and, when
+    the outputs differ only in floats, the largest relative difference, so the
+    consumer can see whether opting in would help.
+*   `inconclusive`: the DuckDB version differs from the evidence, or the
+    Hypothesis version differs when replay re-runs the fuzzer. The comparison
+    still runs and is shown.
+
+Exit 0 for `reproduced` and `reproduced_within_tolerance`, 1 otherwise. Without
+`--accept-tolerance`, only an exact match passes. The report also shows the
+recorded git commit and dirty flag, if any, so the consumer can find the SQL in
+history.
+
+**`trace_output_row(published_dir, product_name, grain_filter, raw_input_paths=None, run_id=None) -> TraceResult`.**
+Resolves `CURRENT` unless `run_id` is given, finds the output row matching
+`grain_filter`, and reads its `_prov_*` lists from the sidecar. With raw input
+paths, it returns the matching raw rows (at most 100 per input by default,
+plus the total count). Before showing raw rows it fingerprints each raw file
+and compares the result with the evidence. On a mismatch it still shows the
+rows, marked as coming from a file that changed after the run.
+
+**`render_card(target, policy_path, out_path, evidence_path=None, now=None)`.**
+Runs `verify_dataset` on the same target and writes one HTML file with inline
+CSS and no scripts. It shows: the verification result and the time it ran;
+each invariant's description, left side, right side, difference and
+tolerance; input row counts and fingerprints; input check, static check and
+fuzz summaries; the signing key ID; the SHA-256 of the evidence file; the git
+commit and dirty flag, when recorded; and the `verielt verify` command that
+re-checks the data. A fixed line states that the
+page is a summary of signed evidence and is not proof on its own, since anyone
+can edit an HTML file. `report` therefore takes the data as well as the
+evidence; `first-draft.md`'s `report` took only the evidence and could not
+check the data's fingerprint.
+
+### CLI (`cli.py`)
+
+| Command | Does | Exit |
+| --- | --- | --- |
+| `verielt init-keys --out DIR` | Writes a key pair; prints the key ID. | 0, or 1 if the files exist |
+| `verielt init-policy --product NAME --contract CONTRACT --key PUB --out FILE` | Writes a policy that trusts the key and pins the contract's current fingerprint, with `first-draft.md`'s default requirements, except that every invariant in the contract is required. | 0 written, 1 error |
+| `verielt check CONTRACT [--sql FILE] [--fuzz-cases N] [--seed S]` | Static checks, then the fuzzer; prints violations and the witness tables with `rich`. | 0 pass, 1 fail |
+| `verielt run CONTRACT --publish-dir DIR --key KEY [--sql FILE] [--no-fuzz]` | Full write-audit-publish; prints the run folder or the failure. | 0 published, 1 blocked |
+| `verielt verify TARGET [--evidence FILE] --policy POLICY` | Consumer check; prints each check and reason code. | 0 verified, 1 rejected |
+| `verielt replay CONTRACT --evidence FILE --policy POLICY [--sql FILE] [--input NAME=PATH ...] [--fuzz] [--accept-tolerance REL]` | Re-runs the pipeline and compares with the evidence. | 0 reproduced, 1 otherwise |
+| `verielt trace DIR PRODUCT --where COL=VALUE [--where ...] [--raw NAME=PATH ...] [--run ID]` | Source row IDs and raw rows for one output row; the `--where` values must cover the output grain. | 0 found, 1 not found |
+| `verielt report TARGET [--evidence FILE] --policy POLICY --out FILE` | Writes the HTML card. | 0 written, 1 error |
+
+Typer's own exit code 2 marks command-line usage errors in every command.
+`--sql` checks or runs a different SQL file against the same contract, which
+is how CI checks a changed model and how the example's buggy queries share one
+contract. The evidence records the SQL actually used.
+
+### Interfaces for later versions (`verification/protocols.py`)
+
+*   `FormalVerifier` (Protocol): `name: str`;
+    `check(contract, sql) -> FormalResult`, where `FormalResult` has `status`
+    (`proved`, `refuted` or `unknown`), an optional counterexample shaped like
+    the fuzzer's witness, and backend details.
+*   `ProofBackend` (Protocol): `name: str`;
+    `prove(contract, sql, inputs, output) -> ProofArtifact`;
+    `verify(artifact, evidence) -> bool`. Artifacts go in the evidence's
+    `proofs` list.
+
+v1 ships no implementation of either.
+
+### Decisions
+
+Made by the author:
+
+*   **Q1 – Contract format:** own verielt format; inputs and output may import
+    columns from an ODCS v3 file.
+*   **Q2 – Consumer re-check:** add `verielt replay`.
+*   **Q4 – Invariant approval:** the policy pins accepted contract
+    fingerprints.
+*   **Q5 – Evidence envelope:** one JSON object, signed over Python's canonical
+    JSON encoding with every setting fixed.
+*   **Q7 – Fuzzer input knowledge:** the contract declares relationships and
+    per-row checks. The fuzzer obeys them and `run` checks them on real inputs.
+*   **Q9 – Publishing:** versioned run folders plus a `CURRENT` pointer swapped
+    by atomic rename.
+*   **Q10 – Units set by another column:** `unit_column`, `converts` and
+    SEM007.
+*   **Q12 – Fuzzer engine:** Hypothesis, through `find`.
+*   **Q13 – Cross-table value rules:** multi-input `assumptions`, checked on
+    real inputs and obeyed by the fuzzer by discarding cases.
+*   **Q14 – Slow shrinking:** cap the number of shrink runs, not the time.
+*   **Q15 – Replay tolerance:** exact match only, unless the consumer passes
+    `--accept-tolerance`.
+*   **Git commit (from reconciling with `docs/sota.md`):** recorded as optional
+    `git_commit` and `git_dirty` in `execution_env`, for information only.
+
+Taken in drafting because, given the Goals, each had only one defensible
+answer. Object at review if any is wrong:
+
+*   **Q3:** the card states that it is a summary, not proof, and `report`
+    verifies the data too.
+*   **Q6:** one fingerprint path through the Parquet file, folded type names,
+    tagged and length-prefixed cells.
+*   **Q8:** provenance lists are carried through every scope and merged at each
+    `GROUP BY`, in a separate instrumented query.
+*   **Q11:** SEM003 fires only when repeated rows feed `SUM`, `AVG` or
+    `COUNT`.
+*   `threads = 1` for every DuckDB query that feeds a fingerprint or a check.
+    Cost: slower on large data, which v1 does not target.
+*   Input grain, non-null, relationship and per-row checks run on the real
+    data before the transformation.
+*   The policy requires `product_name`.
+*   `key_id` is computed from the raw public key bytes.
+*   `reference_equivalence` compares by joining on grain.
+*   New rules `SEM000` (checker error) and `SEM006` (unknown input).
+*   Contract SQL runs with DuckDB's external access off and its configuration
+    locked.
+*   `require_valid_signature` removed from the policy.
+*   `--sql` on `check`, `run` and `replay`, and a new `init-policy` command,
+    which consumers need now that a policy pins a contract fingerprint.
+
+## Alternatives Considered
+
+Sources: `docs/sota.md` Parts 1–2 (approaches in industry and research),
+`docs/first-draft.md` §4 (guardrails), and the decisions made while drafting
+this document. No source gave reasons for rejecting data diffing, trusted
+execution environments or SmokedDuck. Those three reasons were inferred during
+drafting and confirmed by the author at review.
+
+### Approaches to the whole problem
+
+#### Build on existing data-quality tools
+
+Post-run assertions (dbt tests, SQLMesh audits, Great Expectations, Soda,
+Pandera) and SQL unit tests with mocked inputs (dbt, SQLMesh).
+
+*   **Pros**: Mature and widely used; run inside the warehouse; no new contract
+    format to learn.
+*   **Cons**: The engineer who wrote the SQL usually writes the tests too.
+    Tests check rows someone picked by hand. Results are unsigned. Nothing links
+    an output cell to its source rows (`docs/sota.md`, "Why Current Industry
+    SOTA Fails").
+*   **Reason for Rejection**: Not adopted as the base, for the four weak spots
+    in `docs/sota.md` Part 1. v1 does not replace these tools. Its runtime
+    invariants are post-run assertions, and teams can keep both. What v1 adds
+    is rules the engineer did not write, generated inputs, signed evidence and
+    row-level tracing.
+
+#### Data diffing between versions
+
+Datafold and SQLMesh's table diff compare a branch's output with production's.
+
+*   **Pros**: Shows row by row what a change affects; needs no written rules.
+*   **Cons**: Compares against the previous output, which may already be wrong.
+    It says what changed, not whether the result is right, and it needs a
+    previous version to exist.
+*   **Reason for Rejection**: Rejected by author: v1 targets wrong logic in new
+    and old SQL alike, and a diff against old
+    output cannot detect logic that was always wrong.
+
+#### Lakehouse write-audit-publish (Iceberg branches, lakeFS, Nessie)
+
+*   **Pros**: Zero-copy branches, atomic merge of many files, history and
+    rollback built in; standard in larger stacks.
+*   **Cons**: Needs a catalog or server, and ties v1 to one table format.
+*   **Reason for Rejection**: Rejected by author (`docs/first-draft.md` §4,
+    guardrail 1): no external services in v1. Versioned run folders with a
+    `CURRENT` pointer give readers the same guarantee on a local filesystem.
+
+#### Translating warehouse SQL, or reading dbt projects
+
+*   **Pros**: Serves the largest group in `docs/users.md`: teams that would
+    start with `verielt check` in CI on Snowflake, BigQuery or dbt SQL.
+*   **Cons**: SQL translated to DuckDB can behave differently from the
+    warehouse (integer division, NULL ordering, date functions), so a fuzz pass
+    or a counterexample may not hold there. Reading dbt projects ties v1 to
+    dbt's manifest format, which changes between releases.
+*   **Reason for Rejection**: Rejected by author: v1 accepts DuckDB SQL only.
+    The cost is recorded in Non-Goals.
+
+#### Formal equivalence checking (VeriEQL, QED, SQLSolver)
+
+*   **Pros**: Proves properties over all inputs up to a size bound, not just
+    sampled ones. VeriEQL returns concrete counterexamples, as the fuzzer does.
+*   **Cons**: Adds an SMT solver dependency. Each tool covers a limited subset
+    of SQL. It needs a reference query to compare against.
+*   **Reason for Rejection**: Rejected by author for v1
+    (`docs/first-draft.md` §4, guardrail 3). The `FormalVerifier` interface lets
+    a later version add one.
+
+#### Zero-knowledge SQL proofs (Proof of SQL, PoneglyphDB, Veritas Gateway)
+
+*   **Pros**: A consumer can check that the output came from the committed
+    inputs without seeing them. This is the gap `replay` cannot close for
+    outside recipients.
+*   **Cons**: Specialised proving systems, heavy compute and a narrow SQL
+    subset. Like any proof of execution, it proves only that the SQL ran as
+    written, even when the SQL is wrong (`docs/sota.md` §2.3).
+*   **Reason for Rejection**: Rejected by author for v1
+    (`docs/first-draft.md` §4, guardrail 2: no custom cryptography or ZK
+    circuits). The `ProofBackend` interface and the evidence's `proofs` list
+    reserve a place for it.
+
+#### Trusted execution environments (VeriDB-style enclaves)
+
+*   **Pros**: Near-native speed; a hardware attestation shows which code ran.
+*   **Cons**: Needs specific hardware and the vendor's attestation service, and
+    moves trust to the chip maker.
+*   **Reason for Rejection**: Rejected by author: it breaks guardrail 1 (no external infrastructure) and the goal of running
+    on one ordinary machine.
+
+#### Provenance from an instrumented DuckDB (SmokedDuck)
+
+*   **Pros**: Captures row-level provenance inside DuckDB's operators at close
+    to normal speed, for more query shapes than a SQL rewrite can follow.
+*   **Cons**: A research system, not part of release DuckDB, which the fixed
+    stack names (`duckdb >= 1.1`).
+*   **Reason for Rejection**: Rejected by author: the fixed tech stack. The SQL rewrite runs on stock DuckDB and falls back
+    to table level where it cannot follow the query.
+
+### Options rejected in the Technical Plan decisions
+
+#### Contract format (Q1; chosen: own format with ODCS import)
+
+*   **Own format, no ODCS import.**
+    *   **Pros**: One file per pipeline and one validator.
+    *   **Cons**: Teams that already keep ODCS files declare every column twice.
+    *   **Reason for Rejection**: Rejected by author in favour of allowing
+        ODCS import.
+*   **ODCS v3 per dataset plus a pipeline file.**
+    *   **Pros**: Reuses existing ODCS files and validators.
+    *   **Cons**: Several files per pipeline; verielt must validate untyped
+        `customProperties` itself; invariants that span tables don't fit
+        ODCS's per-dataset `quality` rules; verielt must follow ODCS spec
+        changes.
+    *   **Reason for Rejection**: Rejected by author.
+
+#### Fuzzer input knowledge (Q7; chosen: declared relationships and per-row checks)
+
+*   **Infer joins from the SQL.**
+    *   **Pros**: Nothing new to write.
+    *   **Cons**: Learns relationships from the code under test, so a join on
+        the wrong column looks normal. Cannot express value rules, so data no
+        real system produces trips invariants.
+    *   **Reason for Rejection**: Rejected by author.
+*   **Small shared value pools.**
+    *   **Pros**: Simplest; needs no declarations and no SQL reading.
+    *   **Cons**: Random key matches may not produce the one-to-many shape
+        within 50 cases; same impossible-data failures as inferring joins.
+    *   **Reason for Rejection**: Rejected by author.
+
+#### Units set by another column (Q10; chosen: `unit_column`, `converts`, SEM007)
+
+*   **Fixed units only.**
+    *   **Pros**: No new rule or contract field.
+    *   **Cons**: Mixed-currency sums pass unless someone writes an invariant
+        for them.
+    *   **Reason for Rejection**: Rejected by author.
+
+#### Approval of invariants (Q4; chosen: policy pins contract fingerprints)
+
+*   **Approver signatures (`verielt approve`).**
+    *   **Pros**: Records who approved the contract.
+    *   **Cons**: Approvers need keys and a CLI. `docs/users.md` says
+        stakeholders never run one, so an engineer would likely hold the
+        approver key.
+    *   **Reason for Rejection**: Rejected by author.
+*   **Nothing in v1.**
+    *   **Pros**: Smallest build.
+    *   **Cons**: Invariants stay exposed to the SQL author's blind spots.
+    *   **Reason for Rejection**: Rejected by author.
+
+#### Evidence envelope (Q5; chosen: one JSON object signed over Python's canonical encoding)
+
+*   **JSON with the payload stored as signed base64 bytes.**
+    *   **Pros**: No re-encoding before verifying; any language can verify.
+    *   **Cons**: The payload can't be read without decoding it.
+    *   **Reason for Rejection**: Rejected by author.
+*   **DSSE envelope holding an in-toto Statement.**
+    *   **Pros**: Readable by in-toto and Sigstore tools; a path to keyless
+        signing (`docs/users.md`, friction point 5).
+    *   **Cons**: Two specs to follow; verielt's fingerprints cover rows, not
+        file bytes, so generic tools cannot recompute the subject digest.
+    *   **Reason for Rejection**: Rejected by author. The resulting limit, a
+        Python-only verifier, is recorded in Non-Goals.
+
+#### Publishing (Q9; chosen: versioned run folders and a `CURRENT` pointer)
+
+*   **Fixed file names, evidence moved last.**
+    *   **Pros**: Simplest; keeps `docs/first-draft.md`'s paths.
+    *   **Cons**: A reader that skips `verify` can read files from two runs;
+        the previous version is lost.
+    *   **Reason for Rejection**: Rejected by author.
+*   **Evidence inside the Parquet footer.**
+    *   **Pros**: Data and evidence publish in one rename.
+    *   **Cons**: Tools that rewrite Parquet can drop footer metadata; reading
+        the evidence needs a Parquet reader.
+    *   **Reason for Rejection**: Rejected by author.
+
+#### Consumer re-check (Q2; chosen: `verielt replay`)
+
+*   **No replay in v1.**
+    *   **Pros**: Smaller build.
+    *   **Cons**: Every consumer must trust the producer's machine.
+    *   **Reason for Rejection**: Rejected by author.
+
+#### Fuzzer engine (Q12; chosen: Hypothesis)
+
+*   **Custom seeded generator.**
+    *   **Pros**: Full control, no test-framework assumptions, an explicit
+        order of cases.
+    *   **Cons**: Shrinks only by deleting rows, so the values left in a
+        witness look random.
+    *   **Reason for Rejection**: Rejected by author.
+
+#### Cross-table value rules (Q13; chosen: multi-input assumptions)
+
+*   **Per-invariant fuzz opt-out (`fuzz: false`).**
+    *   **Pros**: Cheap; the invariant still runs on real data.
+    *   **Cons**: The opted-out invariant loses all generated-input coverage,
+        and teams may opt out to silence a real bug.
+    *   **Reason for Rejection**: Rejected by author.
+*   **Accept the gap.**
+    *   **Pros**: No new field.
+    *   **Cons**: Teams that hit impossible counterexamples will likely turn
+        the fuzzer off and lose fan-out detection with it.
+    *   **Reason for Rejection**: Rejected by author.
+
+#### Slow shrinking (Q14; chosen: cap shrink runs)
+
+*   **Cap shrinking time.**
+    *   **Pros**: The 2-second goal always holds.
+    *   **Cons**: The witness depends on machine speed, which breaks Goal 8 and
+        makes the 4-row test flaky on slow runners.
+    *   **Reason for Rejection**: Rejected by author.
+*   **Relax the time goal to 10 seconds.**
+    *   **Pros**: Witnesses always fully shrunk.
+    *   **Cons**: Slower `check` on every failing PR; tighter 15-second test
+        budget.
+    *   **Reason for Rejection**: Rejected by author.
+
+#### Replay tolerance (Q15; chosen: exact only, with opt-in tolerance)
+
+*   **Within tolerance passes by default.**
+    *   **Pros**: Cross-platform replay works without flags.
+    *   **Cons**: A script reading only the exit code cannot tell an exact
+        match from a near one.
+    *   **Reason for Rejection**: Rejected by author.
+
+#### Git commit in the evidence (reconciliation; chosen: optional, information only)
+
+*   **Leave git out.**
+    *   **Pros**: No git calls; `sql_raw_sha256` already identifies the SQL
+        exactly.
+    *   **Cons**: To find the SQL, a reader has to search history for a file
+        with that hash.
+    *   **Reason for Rejection**: Rejected by author.
+
+### Parts of `docs/first-draft.md` replaced while drafting
+
+| `first-draft.md` said | This design does | Why |
+| --- | --- | --- |
+| The producer hashes the DuckDB result as an Arrow table. | Producer and consumer both hash the Parquet file through one function. | Arrow type names can differ between the two paths, so untouched data could fail verification. |
+| NULL is written as `\x00NULL\x00`; fields are joined without framing. | Each cell is tagged and length-prefixed. | A string can contain the marker, and unframed fields let different rows produce the same bytes. |
+| `key_id` is SHA-256 of the PEM text. | `key_id` is SHA-256 of the raw key bytes. | Changing line endings alters PEM text but not the key. |
+| SEM003 fires on any join whose keys miss the joined table's grain. | SEM003 fires only when repeated rows feed `SUM`, `AVG` or `COUNT`. | The broad rule flags valid SQL, and false alarms push users to set `allow_fanout: true`, which turns the rule off. |
+| Provenance columns are added to the query that produces the output. | Provenance comes from a separate instrumented query. | Instrumentation cannot change published numbers. |
+| `reference_equivalence` compares sorted rows. | It joins on the output grain. | Float noise can change sort order and misalign rows. |
+| The policy accepts anything the trusted key signed. | The policy also pins `product_name` and approved contract fingerprints. | A signed file from another product, or one built under a weakened contract, would otherwise pass. |
+| `report` reads only the evidence. | `report` also verifies the data file. | The card cannot say the data is verified without fingerprinting it. |
+| Three files are moved into `publish_dir` "atomically". | One run-folder rename, then an atomic `CURRENT` swap. | Three moves are three steps; a reader could see files from two runs. |
+| The policy has `require_valid_signature`. | The field is removed; the signature is always checked. | Setting it to `false` would accept unsigned evidence. |
+| Contract SQL runs with DuckDB's defaults. | External access off and configuration locked before contract SQL runs. | `replay` runs the producer's SQL on the consumer's machine, and DuckDB SQL can read files and load extensions. |
+| The card template sits at the repository root (`templates/`). | It sits inside the package (`src/verielt/templates/`). | A template outside the package is missing after `pip install`. |
+
+--------------------------------------------------------------------------------
+
+## Non-Functional Requirements
+
+*   **Security.**
+    *   `init-keys` writes the private key with file mode 0600 and never prints
+        it. v1 keys are not encrypted, so anyone who can read the key file can
+        sign as the producer. `.gitignore` excludes `keys/` and `*.key`.
+    *   Contract SQL runs with DuckDB's external access off and its
+        configuration locked (see "Rules every layer follows"). A contract can
+        still make a run slow or fail, so review contracts as code.
+    *   The verifier never uses the key inside the evidence, reports every
+        failed check, and has no setting that turns the signature check off.
+*   **Performance.** The fuzzer finds and shrinks the showcase fan-out bug in
+    under 2 seconds on a developer laptop. The full test suite runs in under 15
+    seconds. Every query runs on one thread. There is no target for data larger
+    than the example set.
+*   **Compatibility and rollout.** v1 is new, so nothing needs migrating.
+    Contracts and policies carry `apiVersion: verielt/v1`, and evidence carries
+    `schema_version: verielt-evidence/v1`. v1 rejects any other value, so a
+    later version can change a format without old tools misreading new files.
+    The evidence records the verielt, DuckDB, sqlglot, Hypothesis and Python
+    versions that produced it.
+
+--------------------------------------------------------------------------------
+
+### Additional Resources
+
+*   `docs/first-draft.md`: the original build plan this design revises.
+*   `docs/users.md`: personas, adoption order and expected friction.
+*   `docs/sota.md`: the industry tools and research the alternatives come
+    from.
+*   Open Data Contract Standard v3 (Bitol project): the format that `odcs:`
+    imports read.
+*   Hypothesis documentation for `find` and `settings`.
+*   DuckDB documentation for `enable_external_access`, `lock_configuration`
+    and the list functions `flatten`, `list_distinct` and `list_sort`.
+
+### Future Improvements
+
+*   **Warehouse SQL and dbt.** Translate Snowflake and BigQuery SQL for the
+    fuzzer and read dbt manifests. This is the CI path `docs/users.md` expects
+    most teams to start with.
+*   **Evidence other tools can read.** DSSE and in-toto envelopes, and keyless
+    signing through Sigstore, so tools in other languages can verify and teams
+    stop managing key files.
+*   **Evidence across models.** Link each model's evidence to its inputs'
+    evidence, so a consumer of the last model can check the whole chain.
+*   **Approver signatures.** Record who approved a contract, once business
+    owners have a way to sign that does not need a CLI.
+*   **Clickable tracing in the card**, and contract scaffolding from Parquet or
+    dbt.
+*   **Currency conversion through joined FX tables** in SEM007.
+*   **Formal and proof back ends** behind `FormalVerifier` and
+    `ProofBackend`.
+*   **Run history:** pruning old runs and locking concurrent publishes.
+
+--------------------------------------------------------------------------------
+
+## Detailed Implementation Plan
+
+All paths are relative to the repository root (currently `provable-sql/`).
+No package, test or example files exist yet; every file below is new. In the
+build order, `#N` means entry N under Target Files, which gives the full path;
+`#5a` and `#7a` are entries added between existing numbers.
+
+### Build order
+
+Each work package ends with its tests passing. A package that adds to a file
+an earlier package created says so in brackets.
+
+| Package | Files | Depends on | Done when |
+| --- | --- | --- | --- |
+| WP-0 Scaffold, contracts, keys, example | #1–#3; #5 (WP-0 exports); #5a; #7; #7a; #8; #9–#13; #18 (empty); #23; #24 (`generate_keypair` only); #25; #28; #39–#47 (example generator, contract, ODCS file, six SQL files); #48 (WP-0 fixtures); #49 | none | `test_contracts.py` passes |
+| WP-1 Static checks | #14–#17; #5 (adds `check_sql`); #50 | WP-0 | `test_semantic_checker.py` passes |
+| WP-2 Checks and fuzzer | #19–#22; #18 (adds its exports); #5 (adds `fuzz`); #51; #52 | WP-0 | `test_input_checks_invariants.py` and `test_fuzzer.py` pass; shrink cap set |
+| WP-3 Fingerprints and layout | #26; #29; #24 (adds `compute_table_digest`); #53 | WP-0 | `test_hashing_attestation.py` passes |
+| WP-4 Provenance | #27; #54 | WP-0, WP-1 | `test_provenance.py` passes |
+| WP-5 Runner | #30; #5 (adds `run_pipeline`); #48 (adds `published`); #55 | WP-1 to WP-4 | `test_wap_runner.py` passes |
+| WP-6 Consumer tools | #31–#36; #5 (adds the four consumer functions); #48 (adds `resign_evidence`); #56–#58 | WP-3, WP-5 | `test_consumer_verifier.py`, `test_replay.py`, `test_trace_report.py` pass |
+| WP-7 CLI, docs, end-to-end | #4; #6; #37; #38; #59 | all | the whole Verification Plan passes |
+
+WP-1, WP-2 and WP-3 can run in parallel after WP-0. In WP-2, write the fan-out
+fuzzer test first. It measures whether the default shrink cap of 500 gets the
+witness to 4 rows (Q14) and sets the default before anything depends on it.
+If 500 is not enough, raise the cap in steps of 500, up to 2,000, and keep the
+smallest cap that reaches 4 rows. If that cap makes the `perf` test take more
+than 2 seconds, keep the largest cap that stays under 2 seconds, change the
+witness-size test to the size that cap reaches, and record both numbers under
+Q14.
+
+**Import rules.** A module imports only from its own layer or a lower one:
+(1) `errors`, `results`, `evidence`; (2) `contracts`, `runtime.engine`,
+`runtime.attestation`, `runtime.hashing`, `runtime.layout`; (3)
+`static_analysis`, `verification`, `runtime.provenance`; (4)
+`runtime.wap_runner`; (5) `consumer`; (6) `cli` and the package root. A
+subpackage `__init__.py` re-exports only from layers 1–3, so importing
+`verielt.runtime.engine` never loads the runner. No module inside the package
+imports from the root `verielt` namespace.
+
+**Where this plan departs from the Technical Plan.** The plan wins in these
+places: `run_pipeline` also takes `sql_path` and `seed`, and returns
+`RunResult` with a `status` field instead of `AuditFailedResult`; every
+evidence field is always present, with `null` where a value does not apply,
+so `fallback_reason` is `null` for a tuple-level run instead of left out; an
+error while running the provenance query fails the audit, as the "Fail
+closed" rule requires.
+
+### Target Files to Create/Modify
+
+#### 1. `./pyproject.toml` (Create)
+
+*   **Type / Scope**: Build configuration.
+*   **Proposed Changes**: Package `verielt` 0.1.0, `requires-python >= 3.12`,
+    built with hatchling from `src/`, with `src/verielt/templates/*.j2`
+    included as package data. Runtime dependencies: `duckdb>=1.1`,
+    `sqlglot>=25.0`, `pydantic>=2.8`, `pyyaml>=6.0`, `pyarrow>=17.0`,
+    `cryptography>=43.0`, `hypothesis>=6.100`, `typer>=0.12`, `rich>=13.0`,
+    `jinja2>=3.1`. Hypothesis is a runtime dependency, not a dev one, because
+    `check` and `run` use it. Dev group: `pytest`, `ruff`, `mypy`,
+    `types-PyYAML`. Console script `verielt = verielt.cli:app`. Tool settings:
+    ruff (line length 100; rule sets E, F, I, B, UP); mypy `strict = true`
+    with `ignore_missing_imports` only for `pyarrow.*`; pytest
+    `testpaths = ["tests"]` and a `perf` marker.
+
+#### 2. `./uv.lock` (Create, generated)
+
+*   **Type / Scope**: Dependency lock file, produced by `uv lock`.
+*   **Proposed Changes**: Pins exact versions for every install made with
+    `uv sync`, so tests and producer runs use the same libraries on every
+    machine. Replay compares only the DuckDB version, and the Hypothesis
+    version when it re-runs the fuzzer; a consumer's own install need not
+    match the lock file.
+
+#### 3. `./.gitignore` (Create)
+
+*   **Type / Scope**: Repository configuration.
+*   **Proposed Changes**: Ignores `.venv/`, `__pycache__/`, `.pytest_cache/`,
+    `.mypy_cache/`, `.ruff_cache/`, `.hypothesis/`, `keys/`, `*.key`,
+    `published/`, `examples/*/data/` and `card.html`, so private keys and
+    generated data stay out of version control.
+
+#### 4. `./README.md` (Create)
+
+*   **Type / Scope**: User documentation.
+*   **Proposed Changes**: What verielt does; installing with `uv sync`; the
+    example walkthrough (make data, check the buggy and fixed SQL, `init-keys`,
+    `run`, `init-policy`, `verify`, `trace`, `report`, `replay`); the "what
+    the evidence proves" table from this design; a field reference for
+    contracts and policies; a link to this design.
+
+#### 5. `./src/verielt/__init__.py` (Create)
+
+*   **Type / Scope**: Python package root.
+*   **Proposed Changes**: `__version__ = "0.1.0"` and the public API, each name
+    added by the work package that builds it: `load_contract`, `load_policy`,
+    `write_policy`, `generate_keypair` (WP-0); `check_sql` (WP-1); `fuzz`
+    (WP-2); `run_pipeline` (WP-5); `verify_dataset`, `replay`,
+    `trace_output_row`, `render_card` (WP-6).
+
+#### 5a. `./src/verielt/py.typed` (Create)
+
+*   **Type / Scope**: Typing marker.
+*   **Proposed Changes**: An empty file (PEP 561), so `mypy` in projects that
+    use verielt reads its type hints. Hatchling ships it with the package.
+
+#### 6. `./src/verielt/__main__.py` (Create)
+
+*   **Type / Scope**: Module entry point.
+*   **Proposed Changes**: Runs the Typer app so `python -m verielt` works.
+
+#### 7. `./src/verielt/results.py` (Create)
+
+*   **Type / Scope**: Shared result models.
+*   **Proposed Changes**: Pydantic models used by several layers, kept apart so
+    layers do not import each other: `Severity` (`ERROR`, `WARNING`);
+    `SemanticViolation(rule_id, severity, message, sql_snippet)`;
+    `StaticCheckResult(passed, violations)`;
+    `CheckResult(id, kind, description, passed, lhs, rhs, delta, tolerance, observed, expected, error)`,
+    where `kind` is one of `input_schema`, `input_grain`, `input_not_null`,
+    `relationship`, `row_check`, `assumption`, `output_grain`,
+    `output_not_null`, `output_types`, `conservation`, `assertion`,
+    `row_preservation`, `reference_equivalence`, `provenance`. `lhs`, `rhs`,
+    `delta` and `tolerance` are `float | None`; `observed` and `expected` are
+    `int | float | str | bool | None`; `error` is `str | None`. A field that
+    does not apply is `None`. Built-in checks have fixed IDs:
+    `input_schema:<input>`, `input_grain:<input>`, `input_not_null:<input>`,
+    `relationship:<input>:<n>` (n counts that input's relationships from 0),
+    `output_grain`, `output_not_null`, `output_types` and `provenance`.
+    Per-row checks, assumptions and invariants use their contract IDs.
+    `CounterexampleWitness(inputs: dict[str, list[dict]], output: list[dict], failures: list[CheckResult])`;
+    `FuzzResult(passed, engine, engine_version, seed, num_cases, examples_run, discarded, max_shrink_runs, shrink_runs, witness)`.
+
+#### 7a. `./src/verielt/errors.py` (Create)
+
+*   **Type / Scope**: Error types.
+*   **Proposed Changes**: `VerieltError(Exception)` and its subclasses
+    `ContractError`, `PolicyError`, `MalformedEvidence`, `KeyFileError` (a key
+    file that is missing, unreadable, not Ed25519, or would be overwritten)
+    and `TraceError` (see #34). Library functions raise only these for
+    problems in the user's files or arguments; any other exception is a bug.
+
+#### 8. `./src/verielt/evidence.py` (Create)
+
+*   **Type / Scope**: Evidence file models.
+*   **Proposed Changes**: Pydantic models that forbid unknown fields. Every
+    field is required; a value that does not apply is `null`, never left out.
+    *   `EvidenceBundle(schema_version: Literal["verielt-evidence/v1"], payload: EvidencePayload, signature: SignatureBlock)`.
+    *   `SignatureBlock(algorithm: Literal["Ed25519"], key_id, public_key_pem, signature_b64)`.
+    *   `EvidencePayload` keeps `docs/first-draft.md` §2.2's fields, except
+        that `fuzz_checks` takes the shape below (dropping `cases_tested` and
+        `counterexamples`) and `runtime_invariants` items are `CheckResult`s
+        (`lhs` and `rhs` replace `lhs_value` and `rhs_value`). Fields:
+        *   `run_id` (UUIDv4); `timestamp_utc` (ISO-8601, UTC, whole
+            seconds, `Z` suffix); `product: {name, version}` from the
+            contract's metadata.
+        *   `artifacts`: `contract_sha256`, `sql_raw_sha256`,
+            `sql_ast_canonical_sha256`;
+            `inputs: dict[str, {row_count, logical_digest_sha256}]`;
+            `output: {path, row_count, logical_digest_sha256}`;
+            `provenance: {mode, path, logical_digest_sha256, fallback_reason}`.
+            Paths are file names in the evidence file's folder.
+        *   `static_checks: StaticCheckResult`.
+        *   `fuzz_checks`:
+            `{passed, engine, engine_version, seed, num_cases, examples_run, discarded, max_shrink_runs, shrink_runs}`,
+            or `null` when the run used `--no-fuzz`. A published run never
+            has a witness, so none is stored.
+        *   `input_checks: list[CheckResult]`.
+        *   `runtime_invariants: list[CheckResult]`: the contract's
+            invariants, then the three always-run output checks, then
+            `provenance`.
+        *   `execution_env`:
+            `{verielt_version, duckdb_version, sqlglot_version, python_version, threads, git_commit, git_dirty}`.
+        *   `proofs` (always an empty list in v1).
+    *   `FailedRun(schema_version: Literal["verielt-failed-run/v1"], run_id, timestamp_utc, product, stage, input_checks, runtime_invariants, error)`
+        is the unsigned `failed_evidence.json`. `stage` is `input_checks`,
+        `transformation`, `invariants`, `provenance` or `exception`; `error`
+        holds the exception type and message when `stage` is `exception`.
+    *   `canonical_payload_bytes(data: Mapping[str, Any]) -> bytes` holds the
+        one `json.dumps` call from Layer 3b and takes plain JSON data. The
+        signer passes `payload.model_dump(mode="json")`; the verifier passes
+        the raw `payload` object from `json.loads` of the file, so model
+        defaults and type coercion cannot change the bytes; `fingerprint.py`
+        passes the resolved contract.
+    *   `load_evidence(path) -> tuple[EvidenceBundle, dict]` returns the
+        validated bundle and the raw `payload` dict. It raises
+        `MalformedEvidence` on a missing file or any parse or schema error,
+        including an unknown `schema_version`.
+
+#### 9. `./src/verielt/contracts/__init__.py` (Create)
+
+*   **Type / Scope**: Subpackage marker.
+*   **Proposed Changes**: Re-exports `load_contract`, `load_policy` and the
+    models.
+
+#### 10. `./src/verielt/contracts/models.py` (Create)
+
+*   **Type / Scope**: Contract and policy models.
+*   **Proposed Changes**: Pydantic models; every one forbids unknown fields, so
+    typos and the removed `require_valid_signature` field fail at load.
+    *   `DataProductContract(apiVersion: Literal["verielt/v1"], kind: Literal["DataProductContract"], metadata: MetadataSpec, inputs: dict[str, TableSpec], assumptions: list[AssumptionSpec] = [], transformation: TransformationSpec, output: OutputSpec, invariants: list[InvariantSpec])`.
+    *   `MetadataSpec(name, version, owner, description: str | None = None)`.
+    *   `TableSpec(path, grain: list[str] | None = None, columns: dict[str, ColumnSpec], odcs: OdcsRef | None = None, relationships: list[RelationshipSpec] = [], checks: list[RowCheckSpec] = [])`;
+        `OutputSpec` is the same without `path`, `relationships` and `checks`.
+    *   `ColumnSpec(type: str | None, nullable: bool | None, unit: str | None, unit_column: str | None, additivity: Literal["additive", "semi_additive", "non_additive"] | None, converts: ConvertsSpec | None)`;
+        `type` and `nullable` may be omitted only for a column imported from
+        ODCS. `ConvertsSpec(unit_column, to)`.
+    *   `OdcsRef(path, schema_name: str | None = Field(None, alias="schema"))`,
+        so the field does not shadow `BaseModel.schema`.
+    *   `RelationshipSpec(columns: list[str], references: ReferencesSpec, cardinality: Literal["many_to_one", "one_to_one"])`;
+        `ReferencesSpec(input, columns: list[str])`.
+    *   `RowCheckSpec(id, sql, description: str | None = None)`;
+        `AssumptionSpec(id, description, sql)`.
+    *   `TransformationSpec(dialect: Literal["duckdb"], sql_path, allow_fanout: bool = False, allow_mixed_units: bool = False)`.
+    *   `InvariantSpec`, a union on `type`:
+        `ConservationSpec(id, description, lhs, rhs, tolerance: float)`,
+        `AssertionSpec(id, description, sql, expected: int | float | str | bool)`,
+        `RowPreservationSpec(id, description, input, relation: Literal["eq", "le", "ge"])`,
+        `ReferenceEquivalenceSpec(id, description, reference_sql_path, tolerance: float)`.
+        Tolerances are absolute.
+    *   `ConsumerTrustPolicy(apiVersion: Literal["verielt/v1"], kind: Literal["ConsumerTrustPolicy"], product_name, approved_contract_sha256: list[str], trusted_keys: list[TrustedKey], requirements: Requirements)`;
+        `TrustedKey(key_id, public_key_path)`.
+    *   `Requirements(require_static_checks_passed: bool = True, require_fuzz_checks_passed: bool = False, require_all_invariants_passed: bool = True, required_invariant_ids: list[str] = [], require_tuple_provenance: bool = True, max_age_hours: float = 24)`:
+        `first-draft.md` §2.3's defaults, minus `require_valid_signature`.
+
+    Field validators cover single-field rules: additivity values, `unit` versus
+    `unit_column`, identifier names, `apiVersion` and `kind`. Rules that span
+    tables run in `loader.py` after ODCS columns are merged.
+
+#### 11. `./src/verielt/contracts/odcs.py` (Create)
+
+*   **Type / Scope**: ODCS import.
+*   **Proposed Changes**:
+    `load_odcs_table(path, schema_name) -> ImportedTable(columns: dict[str, ColumnSpec], grain: list[str])`.
+    Reads an ODCS v3 YAML file (`apiVersion` starting with `v3.`,
+    `kind: DataContract`), selects the `schema[]` entry, and maps each property
+    by the rules in Layer 1. Raises `ContractError` naming the file and
+    property for an unknown logical type, a missing schema name when several
+    exist, or a file that is not ODCS v3. The grain is the
+    `primaryKey: true` properties, ordered by `primaryKeyPosition` (file
+    order where it is missing).
+
+#### 12. `./src/verielt/contracts/loader.py` (Create)
+
+*   **Type / Scope**: Contract and policy loading.
+*   **Proposed Changes**:
+    `load_contract(path, sql_override=None) -> LoadedContract(spec, base_dir, sql_path, sql_bytes, sql_text, reference_sql: dict[str, str], fingerprint)`.
+    Reads YAML, resolves paths, merges ODCS imports (conflicts are errors),
+    runs the cross-table load rules from Layer 1, reads the SQL files and
+    computes the fingerprint. Type names are compared after
+    `engine.normalize_type` (#25), for ODCS conflicts and relationship types
+    alike. Load also fails on an ID that is not a plain identifier, or that
+    equals a built-in check ID (`output_grain`, `output_not_null`,
+    `output_types`, `provenance`).
+    `load_policy(path) -> LoadedPolicy(spec, keys: dict[str, Ed25519PublicKey])`
+    resolves each `public_key_path` against the policy file's folder, loads
+    the key, recomputes its `key_id` with `attestation.key_id_for` and fails
+    on a mismatch.
+    `write_policy(product, contract_path, public_key_path, out_path) -> Path`
+    is the `init-policy` logic. It writes a policy with `product_name`, the
+    contract's fingerprint as the only approved one, the key, and the
+    `Requirements()` defaults, except that `required_invariant_ids` lists
+    every invariant ID in the contract. It writes `public_key_path` relative
+    to the policy file's folder and refuses to overwrite an existing file.
+    Failures raise `ContractError`, `PolicyError` or `KeyFileError` with the
+    file path and the field path in the message.
+
+#### 13. `./src/verielt/contracts/fingerprint.py` (Create)
+
+*   **Type / Scope**: Contract fingerprint.
+*   **Proposed Changes**: `contract_fingerprint(spec, base_dir) -> str` as
+    defined in Layer 1: canonical JSON (`canonical_payload_bytes`, #8) of the
+    resolved contract, with input data paths and the transformation SQL
+    removed and each referenced file replaced by `{path, sha256}`.
+
+#### 14. `./src/verielt/static_analysis/__init__.py` (Create)
+
+*   **Type / Scope**: Subpackage marker.
+*   **Proposed Changes**: Re-exports `check_sql`.
+
+#### 15. `./src/verielt/static_analysis/lineage.py` (Create)
+
+*   **Type / Scope**: SQL parsing helpers.
+*   **Proposed Changes**: `parse(sql) -> exp.Expression` (its parse error
+    becomes SEM000 in the checker);
+    `sql_fingerprints(sql_bytes) -> tuple[str, str]` (raw: SHA-256 of the
+    bytes as read; canonical: from the UTF-8 text);
+    `referenced_tables(tree) -> set[str]`, excluding CTE names; and scope
+    helpers on top of `sqlglot.optimizer.scope` that list each scope's
+    sources, projections, joins, `GROUP BY` and `WHERE` terms. The checker and
+    the provenance rewriter both use them.
+
+#### 16. `./src/verielt/static_analysis/units.py` (Create)
+
+*   **Type / Scope**: Unit and additivity inference.
+*   **Proposed Changes**: `Unit` is `Fixed(name)`, `Varies(alias, column)` or
+    `Unknown`; `Additivity` is additive, semi-additive, non-additive or
+    unknown; `ColumnMeta(unit, additivity, converts)`.
+    `infer(expression, env) -> tuple[ColumnMeta, list[SemanticViolation]]`
+    implements the Layer 2a table, including narrowing on
+    `WHERE col = 'literal'` and multiplication by a `converts` column. It
+    emits SEM002 where units clash. Where SEM002 or SEM007 fires, the
+    result's unit becomes unknown, so one mistake gives one finding; #45–#47
+    rely on this.
+
+#### 17. `./src/verielt/static_analysis/semantic_checker.py` (Create)
+
+*   **Type / Scope**: Static rule engine.
+*   **Proposed Changes**: `check_sql(contract, sql) -> StaticCheckResult`.
+    Builds the environment from contract inputs, walks scopes from inner to
+    outer, and runs SEM001–SEM007 as defined in Layer 2a, honouring
+    `allow_fanout` and `allow_mixed_units`. Each rule runs inside a guard that
+    turns an exception into a SEM000 finding with the exception text. In a
+    chain of joins, each join's right side is checked as side B for SEM003,
+    and every column from the sources joined before it counts as side A.
+
+#### 18. `./src/verielt/verification/__init__.py` (Create)
+
+*   **Type / Scope**: Subpackage marker.
+*   **Proposed Changes**: Re-exports `fuzz`, `evaluate_invariants`,
+    `check_inputs`.
+
+#### 19. `./src/verielt/verification/input_checks.py` (Create)
+
+*   **Type / Scope**: Checks on input data.
+*   **Proposed Changes**: `check_inputs(conn, contract) -> list[CheckResult]`
+    runs, per input in relationship order, the schema check, then the grain,
+    non-null, relationship and per-row checks, then the multi-input
+    assumptions (Layer 2b). The schema check (`input_schema:<input>`) passes
+    when every declared column exists and its DuckDB type (`DESCRIBE`)
+    equals the declared type after `engine.normalize_type`. Extra columns are
+    allowed; nothing is cast. If any schema check fails, the other checks do
+    not run and are recorded as failed with the error "input schema check
+    failed". A relationship check ignores child rows whose key holds a NULL,
+    as SQL foreign keys do. For the fuzzer:
+    `drop_rows_failing_row_checks(conn, contract) -> None` (per-row deletions,
+    then child cascade in relationship order) and
+    `assumptions_hold(conn, contract) -> bool`. Every query error becomes a
+    failed `CheckResult` with the error text.
+
+#### 20. `./src/verielt/verification/invariants.py` (Create)
+
+*   **Type / Scope**: Invariant evaluation.
+*   **Proposed Changes**: `evaluate_invariants(conn, contract) -> list[CheckResult]`
+    with the four declared types and the three always-run output checks.
+    Output types are compared after normalising contract type names through
+    DuckDB (`typeof(CAST(NULL AS <type>))`), so `FLOAT8` and `DOUBLE` match.
+    NULL and non-finite values fail, as Layer 2b states. `assertion` needs one
+    row with one column, and passes when that value equals `expected`:
+    numbers compare as numbers (`0` equals `0.0`); strings and booleans
+    compare exactly.
+
+#### 21. `./src/verielt/verification/strategies.py` (Create)
+
+*   **Type / Scope**: Hypothesis strategies.
+*   **Proposed Changes**:
+    `database_strategy(contract) -> SearchStrategy[dict[str, list[dict]]]`
+    per Layer 2b, fuzzer step 1: inputs in relationship order, grain-unique
+    rows, child keys drawn from parent keys, 0–15 rows per input, NULL only
+    where the column is nullable. Every value is finite:
+    *   DOUBLE: `floats(-1e6, 1e6, allow_nan=False, allow_infinity=False)`,
+        mixed with the pool 0.0, −0.01, 1e-9 and 1e6. A `converts` column (a
+        rate) draws instead from `floats(1e-6, 100)` and the pool 1e-6, 1.0
+        and 100.
+    *   DECIMAL(p, s): `decimals(places=s, allow_nan=False, allow_infinity=False)`
+        within ±min(1e6, 10^(p−s) − 10^−s). Plain `DECIMAL` means DuckDB's
+        default, DECIMAL(18, 3).
+    *   INTEGER and BIGINT: `integers(-1_000_000, 1_000_000)`.
+    *   VARCHAR: `text(alphabet="abcdefghij0123456789", min_size=1, max_size=6)`;
+        a `unit_column` column draws from `USD`, `EUR` and `BRL`.
+    *   DATE: 2026-10-01, 2026-10-02 and 2026-10-03. TIMESTAMP: midnight and
+        noon on those dates.
+    *   BOOLEAN: `booleans()`.
+
+    These bounds keep the product of an amount and a rate below 1e8, so float
+    rounding in sums of up to 15 rows stays below 1e-5, and an absolute
+    tolerance of 0.01 cannot fail correct SQL on generated data. Any other
+    column type raises `ContractError` when fuzzing starts, so the fuzzer
+    never starts with a column type that has no value strategy.
+
+#### 22. `./src/verielt/verification/fuzzer.py` (Create)
+
+*   **Type / Scope**: Fuzzer.
+*   **Proposed Changes**:
+    `fuzz(contract, sql, num_cases=50, seed=42, max_shrink_runs=500) -> FuzzResult`.
+    Opens one connection, creates typed empty tables and locks it down.
+    `evaluate(example) -> bool` replaces table contents with parameter-bound
+    inserts (allowed after lock-down), applies per-row deletions, discards on
+    broken assumptions, and runs the SQL and the checks.
+    *   **Forced cases** run first, through `evaluate`: every input empty;
+        then, for each input in relationship order, that input empty, every
+        input that references it (directly or through others) empty, and
+        every other input holding one row. That row holds VARCHAR `"a"`,
+        INTEGER and BIGINT `1`, DOUBLE and DECIMAL `1.0`, BOOLEAN `true`, DATE
+        `2026-10-01`, TIMESTAMP `2026-10-01 00:00:00` and, in a
+        `unit_column`, `"USD"`; child key columns copy the parent's row.
+        Identical databases run once. A forced case that fails becomes the
+        witness at once: `find` is not called and `shrink_runs` is 0. Forced
+        cases count toward `examples_run`, and toward `discarded` when an
+        assumption rejects them.
+    *   **Search.** `hypothesis.find` gets the Layer 2b settings,
+        `random=random.Random(seed)`, and a condition that wraps `evaluate`
+        with a cache and the shrink cap. The cache keys each example by
+        `json.dumps(example, sort_keys=True, default=str)`. A key seen before
+        returns its stored result without running anything and is not a
+        shrink run. After the first failure each new key counts as one shrink
+        run; once `max_shrink_runs` new keys have run, a new key returns false
+        without running anything and is not stored. Before `find` returns,
+        Hypothesis replays the example it chose; that example always ran
+        before, so the cache answers true and `find` returns instead of
+        raising `FlakyFailure`.
+    *   **Witness.** `evaluate` runs once more, without the cap, on the
+        returned example, to collect the rows and the failing checks.
+
+#### 23. `./src/verielt/verification/protocols.py` (Create)
+
+*   **Type / Scope**: Extension interfaces.
+*   **Proposed Changes**: `FormalVerifier` and `ProofBackend` as
+    `typing.Protocol`, plus `FormalResult` and `ProofArtifact`, as in
+    "Interfaces for later versions". No implementations.
+
+#### 24. `./src/verielt/runtime/__init__.py` (Create)
+
+*   **Type / Scope**: Subpackage marker.
+*   **Proposed Changes**: Re-exports `generate_keypair` (WP-0) and
+    `compute_table_digest` (WP-3). It does not re-export `run_pipeline`, so
+    importing any runtime module never loads the runner (see Import rules).
+
+#### 25. `./src/verielt/runtime/engine.py` (Create)
+
+*   **Type / Scope**: The only module that opens DuckDB.
+*   **Proposed Changes**: `connect() -> DuckDBPyConnection` (in-memory,
+    `threads = 1`, extension auto-install and auto-load off).
+    `load_tables(conn, tables: Mapping[str, pa.Table])` copies each Arrow table
+    into a DuckDB table named after its input. `create_tables(conn, contract)`
+    and `insert_rows(conn, name, rows)` build typed tables and fill them with
+    parameter-bound inserts, for the fuzzer. `lock_down(conn)` turns external
+    access off and locks the configuration; every caller runs it after loading
+    inputs and before any contract SQL. `run_into(conn, sql, table)` creates a
+    table from a query. `fetch_arrow(conn, table) -> pa.Table`.
+    `normalize_type(name) -> str` returns DuckDB's name for a type
+    (`typeof(CAST(NULL AS <name>))`, so `FLOAT8` gives `DOUBLE`) on its own
+    locked-down in-memory connection, and raises `ContractError` for an
+    unknown type. `column_types(conn, table) -> dict[str, str]` reads
+    `DESCRIBE <table>`.
+
+#### 26. `./src/verielt/runtime/hashing.py` (Create)
+
+*   **Type / Scope**: Table fingerprints.
+*   **Proposed Changes**: `read_parquet(path) -> pa.Table` is the one Parquet
+    reader: `pyarrow.parquet.read_table(path, use_threads=False, use_pandas_metadata=False)`.
+    `table_digest(table) -> tuple[int, str]` implements Layer 3b's type
+    folding, cell encoding and sorted row hashes, with these byte-level
+    choices. Every length and count is 8-byte big-endian. The schema header
+    is the column count, then, for each column sorted by name, its name and
+    its folded type string, each as a length followed by UTF-8 bytes. Floats
+    keep their width (4 or 8 bytes); NaN is written as `0x7FC00000` or
+    `0x7FF8000000000000`. Timestamps carry as many fraction digits as their
+    unit (0, 3, 6 or 9); zoned ones are converted to UTC and end in `Z`. The
+    result is SHA-256 of the header followed by the sorted 32-byte raw row
+    hashes.
+    `compute_table_digest(path)` reads then hashes. The runner hashes inputs
+    with `table_digest(read_parquet(path))` and loads that same Arrow table
+    into DuckDB.
+
+#### 27. `./src/verielt/runtime/provenance.py` (Create)
+
+*   **Type / Scope**: Row-level provenance.
+*   **Proposed Changes**:
+    `rewrite_for_provenance(sql, contract) -> Rewritten | Fallback` applies the
+    Layer 3a rules using the lineage scope helpers. A query with aggregates
+    and no `GROUP BY` counts as one group, so each `_prov_t` merges every
+    row's list.
+    `source_row_id(alias, grain) -> exp.Expression` builds `_src_rid`:
+    `CAST(c AS VARCHAR)` for a one-column grain, and
+    `to_json([CAST(c1 AS VARCHAR), CAST(c2 AS VARCHAR), ...])` for more, since
+    a DuckDB list needs one element type. The tracer calls the same function.
+    `capture_provenance(conn, sql, contract) -> ProvenanceResult(mode, fallback_reason, table, inputs, check)`
+    runs the rewritten query into `__prov__`, keeps the grain and `_prov_*`
+    columns, writes `coalesce(_prov_t, [])` so an unmatched outer-join row
+    holds an empty list, and checks that the grain-key sets match
+    `__output__`. `check` is the `provenance` `CheckResult`. It fails, with
+    the error text or the count of unmatched keys, when the rewritten query
+    errors or the sets differ, and the audit then fails. An exception while
+    rewriting becomes a fallback whose reason is the exception text; the
+    fallback sidecar has one column, `input` (VARCHAR), with one row per
+    contract input, and `check` passes.
+
+#### 28. `./src/verielt/runtime/attestation.py` (Create)
+
+*   **Type / Scope**: Keys and signatures.
+*   **Proposed Changes**:
+    `generate_keypair(out_dir) -> KeyInfo(key_id, private_path, public_path)`
+    refuses to overwrite (`KeyFileError`) and writes the private key with
+    mode 0600.
+    `load_private_key`, `load_public_key`,
+    `key_id_for(public_key) -> str` (SHA-256 of the raw bytes).
+    `sign_payload(payload, private_key) -> EvidenceBundle`.
+    `verify_bundle_signature(bundle, public_key) -> bool` returns false on any
+    exception.
+
+#### 29. `./src/verielt/runtime/layout.py` (Create)
+
+*   **Type / Scope**: Publish layout.
+*   **Proposed Changes**: The Layer 3c layout:
+    `product_dir(publish_dir, product) -> Path`;
+    `new_staging_dir(product_dir) -> tuple[str, Path]`;
+    `promote(product_dir, run_id)`: a folder rename, then `CURRENT.tmp` is
+    written, passed to `os.fsync`, and moved onto `CURRENT` with
+    `os.replace`; `resolve_current(product_dir) -> Path`, which raises
+    `VerieltError` when `CURRENT` is missing or empty or names a missing run
+    folder; and
+    `resolve_target(target, evidence_path) -> ArtifactPaths(data, provenance, evidence)`.
+    For an explicit data file `X.parquet`, the sidecar is
+    `X.provenance.parquet` in the same folder. Run IDs are UUIDv4 strings.
+
+#### 30. `./src/verielt/runtime/wap_runner.py` (Create)
+
+*   **Type / Scope**: Write-audit-publish orchestration.
+*   **Proposed Changes**:
+    `run_pipeline(contract_path, publish_dir, private_key_path, *, sql_path=None, run_fuzzer=True, fuzz_cases=50, seed=42, now=None) -> RunResult(status, run_id, run_dir, staging_dir, static, fuzz, input_checks, invariants, provenance_mode, evidence_path)`,
+    where `status` is `published`, `blocked_static`, `blocked_fuzz` or
+    `audit_failed`. Before step 1 it loads the contract, the SQL and the
+    private key; a problem there raises `VerieltError`, and nothing is
+    written.
+    `audit(loaded, input_tables: Mapping[str, pa.Table], out_dir: Path) -> AuditOutcome(passed, stage, input_checks, output_row_count, output_digest, invariants, provenance: ProvenanceResult, provenance_row_count, provenance_digest)`
+    performs steps 4 and 5 of Layer 3c on its own connection (`connect`,
+    `load_tables`, `lock_down`) and writes `<product>.parquet` and
+    `<product>.provenance.parquet` into `out_dir`. It stops after a failed
+    input check without running the SQL; `stage` names the step that failed,
+    or is `None`. `run` passes the staging folder and `replay` a temporary
+    folder, so both share the audit code. Any unexpected exception after
+    staging starts is recorded in `failed_evidence.json` (`FailedRun`, #8)
+    with stage `exception`, and returned as `audit_failed`.
+    Before signing, it records `git_commit` (`git rev-parse HEAD` in the SQL
+    file's folder) and `git_dirty`: true if
+    `git status --porcelain --untracked-files=all -- <files>`, run in that
+    folder, prints anything for the SQL file, the contract or any file the
+    contract references (reference SQL and ODCS files, not input data). Each
+    git call has a 5-second timeout. If git is missing, the folder is outside
+    a work tree, or a call fails, both fields are `null`. They never fail a
+    run.
+
+#### 31. `./src/verielt/consumer/__init__.py` (Create)
+
+*   **Type / Scope**: Subpackage marker.
+*   **Proposed Changes**: Re-exports `verify_dataset`, `replay`,
+    `trace_output_row` and `render_card`. The attribute
+    `verielt.consumer.replay` is therefore the function; code that needs the
+    module uses `importlib.import_module("verielt.consumer.replay")`.
+
+#### 32. `./src/verielt/consumer/verifier.py` (Create)
+
+*   **Type / Scope**: Consumer verification.
+*   **Proposed Changes**:
+    `verify_dataset(target, policy_path, evidence_path=None, now=None) -> VerificationReport(verified, product, run_id, evidence: EvidenceBundle | None, items: list[CheckItem(name, reason_code, passed, detail)])`
+    runs the checks in the Layer 4 table, in that order, and never raises for
+    a problem in the target's files. `CheckItem.name` is one of
+    `current_run`, `evidence`, `key`, `signature`, `product`, `contract`,
+    `data`, `output_digest`, `provenance_digest`, `static_checks`,
+    `fuzz_checks`, `input_checks`, `invariants`, `required_invariants`,
+    `provenance_mode`, `freshness`. Some failures skip later checks:
+    `NO_CURRENT_RUN` and `MALFORMED_EVIDENCE` skip all others;
+    `UNTRUSTED_KEY` skips `SIGNATURE_INVALID`; `DATA_UNREADABLE` for the data
+    file skips `OUTPUT_DIGEST_MISMATCH`, and for the sidecar skips
+    `PROVENANCE_DIGEST_MISMATCH`. A skipped check is not listed. Every other
+    check runs even after a signature failure, so the report lists every
+    problem, and `verified` is false if any item fails. `fuzz_checks: null`
+    fails `FUZZ_CHECKS_FAILED` only when the policy requires fuzz checks.
+    `check_signature(bundle, raw_payload, policy) -> list[CheckItem]` and
+    `check_product_and_contract(payload, policy) -> list[CheckItem]` are
+    public, so `replay` reuses them.
+
+#### 33. `./src/verielt/consumer/replay.py` (Create)
+
+*   **Type / Scope**: Consumer re-run.
+*   **Proposed Changes**:
+    `replay(contract_path, evidence_path, policy_path, input_overrides=None, sql_path=None, run_fuzzer=False, accept_tolerance=None, now=None) -> ReplayReport(outcome, exit_code, differences, max_float_rel_diff, versions)`
+    per Layer 4. It reuses `check_signature` and `check_product_and_contract`
+    from `verifier.py` and `audit` from `wap_runner.py`, and writes nothing
+    outside a temporary folder. Rules the Layer 4 text leaves open:
+    *   **Order.** A failed signature, product or contract-approval check
+        gives `rejected` (exit 1) before any SQL runs. A contract, SQL or
+        input fingerprint that differs from the evidence gives
+        `not_reproduced`, naming it, also before any SQL runs. Otherwise the
+        audit runs. If the DuckDB version differs from the evidence, or the
+        Hypothesis version differs and `run_fuzzer` is set, the outcome is
+        `inconclusive`, with the comparison still shown. Otherwise the
+        comparison decides between `reproduced`,
+        `reproduced_within_tolerance` and `not_reproduced`.
+    *   **Comparison.** Output and provenance fingerprints, then each check
+        result by ID. `passed` must match exactly. `lhs`, `rhs` and
+        `observed` must match exactly or, for floats when `accept_tolerance`
+        is set, within it. `delta` is not compared, since it follows from
+        `lhs` and `rhs`. The relative difference of two floats is 0 when they
+        are equal, else `|a − b| / max(|a|, |b|)`.
+    *   **Published output.** When output fingerprints differ, replay reads
+        the published file from the evidence file's folder, at
+        `artifacts.output.path`, and joins it with the re-run output on
+        grain.
+    *   **Fuzz.** With `run_fuzzer`, the fuzzer runs with the recorded `seed`
+        and `num_cases`, and `passed`, `examples_run`, `discarded` and
+        `shrink_runs` are compared. If the evidence has `fuzz_checks: null`,
+        the report says so and skips the fuzz comparison.
+
+#### 34. `./src/verielt/consumer/tracer.py` (Create)
+
+*   **Type / Scope**: Provenance drill-down.
+*   **Proposed Changes**:
+    `trace_output_row(published_dir, product_name, grain_filter: Mapping[str, str], raw_input_paths: Mapping[str, Path] | None = None, run_id: str | None = None, max_raw_rows: int = 100) -> TraceResult(output_row, source_ids: dict[str, list[str]], raw_rows: dict[str, list[dict]], raw_totals: dict[str, int], changed_inputs: list[str])`
+    per Layer 4. `grain_filter` must name every output grain column; its
+    values are cast to the grain columns' types before matching, so
+    `"2026-10-01"` matches a DATE. It raises `TraceError` when a grain column
+    is missing from the filter, a value cannot be cast, no output row
+    matches, or the run's provenance is `table_level_fallback` (the message
+    gives the fallback reason). Raw rows are found by computing
+    `source_row_id` (#27) over the raw file.
+
+#### 35. `./src/verielt/consumer/reporter.py` (Create)
+
+*   **Type / Scope**: HTML card.
+*   **Proposed Changes**:
+    `render_card(target, policy_path, out_path, evidence_path=None, now=None) -> VerificationReport`
+    runs `verify_dataset` and renders the template from `report.evidence`;
+    when that is `None`, the card shows only the unverified badge and the
+    failures. The Jinja environment is
+    `Environment(loader=PackageLoader("verielt", "templates"), autoescape=True)`:
+    `select_autoescape()` would not escape a `.html.j2` file, and contract
+    descriptions are untrusted free text. It writes one file.
+
+#### 36. `./src/verielt/templates/verification_card.html.j2` (Create)
+
+*   **Type / Scope**: Jinja2 template.
+*   **Proposed Changes**: One HTML page with inline CSS, no scripts and no
+    external URLs. Sections: the verified or unverified badge with any failed
+    reason codes; the "summary, not proof" line and the `verielt verify`
+    command; the invariants table (description, left side, right side,
+    difference, tolerance, result); the inputs table (name, rows, fingerprint,
+    input checks); static and fuzz summaries, including discarded cases and
+    shrink runs; the key ID; the evidence SHA-256; the git commit and dirty
+    flag, when recorded; the verification time.
+
+#### 37. `./src/verielt/cli.py` (Create)
+
+*   **Type / Scope**: Command-line interface.
+*   **Proposed Changes**: A Typer app with the commands in the CLI table. Each
+    command calls the library function, prints with `rich` (a violations
+    table; one table per witness input; failing checks with both sides;
+    verification items with reason codes), and exits with the code in the
+    table. A `VerieltError` prints its message to stderr and exits 1; any
+    other exception is a bug and keeps its traceback. `check` runs the fuzzer
+    even when the static checks fail, so both results print. `init-policy`
+    calls `write_policy` (#12). Parameters use the
+    `Annotated[..., typer.Option(...)]` form, so Ruff's B008 rule does not
+    fire. The CLI holds no logic beyond parsing arguments, printing and exit
+    codes.
+
+#### 38. `./examples/ecommerce_revenue/README.md` (Create)
+
+*   **Type / Scope**: Example documentation.
+*   **Proposed Changes**: Step-by-step commands for each scenario in
+    `test_e2e_scenarios.py`, with the expected exit codes and output.
+
+#### 39. `./examples/ecommerce_revenue/make_data.py` (Create)
+
+*   **Type / Scope**: Example data generator.
+*   **Proposed Changes**: `make_data(out_dir, seed=7, break_assumption=False)`
+    and a `__main__` entry. Writes `data/raw/orders.parquet`: 1,000 orders
+    with IDs `o0001` to `o1000`, dates spread over 2026-10-01 to 2026-10-30,
+    currencies USD, EUR and BRL at fixed rates 1.0, 1.08 and 0.18, and amounts
+    drawn from 5.00 to 500.00, rounded to cents. Writes
+    `data/raw/refunds.parquet`: 50 refunds with IDs `r001` to `r050` over 49
+    orders. Order `o0001` is dated 2026-10-01 and has the two partial refunds
+    `r001` and `r002`, which total half its USD amount; every other refund is
+    at most its order's USD amount. The data meets every check and assumption
+    in the contract unless `break_assumption` is set, which adds refund `r051`,
+    larger than its order. The data is generated, so the repository commits
+    no Parquet files.
+
+#### 40. `./examples/ecommerce_revenue/contract.yaml` (Create)
+
+*   **Type / Scope**: Example contract.
+*   **Proposed Changes**: This file, word for word. Both money invariants use
+    a tolerance of 0.01 (one cent), the figure in `docs/users.md`'s example
+    invariant. Float rounding on the example data is about 1e-8, so
+    `first-draft.md`'s 0.0001 would also pass; one cent is the figure a
+    finance reader checks. Unlike `first-draft.md`, conservation compares
+    with `gross_amount * fx_rate`, because the output is in USD.
+
+    ```yaml
+    apiVersion: "verielt/v1"
+    kind: "DataProductContract"
+    metadata:
+      name: mart_daily_revenue
+      version: "1.1.0"
+      owner: finance-data-team
+      description: "Daily net revenue in USD, reconciled against raw orders and refunds."
+
+    inputs:
+      orders:
+        path: ./data/raw/orders.parquet
+        grain: [order_id]
+        columns:
+          order_id:     { type: VARCHAR, nullable: false }
+          order_date:   { type: DATE,    nullable: false }
+          currency:     { type: VARCHAR, nullable: false }
+          gross_amount: { type: DOUBLE,  nullable: false, additivity: additive,
+                          unit_column: currency }
+          fx_rate:      { type: DOUBLE,  nullable: false, additivity: non_additive,
+                          converts: { unit_column: currency, to: USD } }
+        checks:
+          - { id: gross_non_negative, sql: "gross_amount >= 0" }
+          - { id: fx_positive,        sql: "fx_rate > 0" }
+
+      refunds:
+        path: ./data/raw/refunds.parquet
+        odcs: { path: ./odcs/refunds.yaml, schema: refunds }
+        columns:
+          refund_amount: { unit: USD, additivity: additive }
+        relationships:
+          - columns: [order_id]
+            references: { input: orders, columns: [order_id] }
+            cardinality: many_to_one
+        checks:
+          - { id: refund_positive, sql: "refund_amount > 0" }
+
+    assumptions:
+      - id: refunds_within_order
+        description: "An order's refunds never exceed its amount in USD."
+        sql: >
+          SELECT COUNT(*) FROM (
+            SELECT o.order_id
+            FROM orders o JOIN refunds r ON r.order_id = o.order_id
+            GROUP BY o.order_id, o.gross_amount, o.fx_rate
+            HAVING SUM(r.refund_amount) > o.gross_amount * o.fx_rate
+          )
+
+    transformation:
+      dialect: duckdb
+      sql_path: ./models/mart_daily_revenue.sql
+      allow_fanout: false
+      allow_mixed_units: false
+
+    output:
+      grain: [order_date]
+      columns:
+        order_date:    { type: DATE,   nullable: false }
+        gross_revenue: { type: DOUBLE, nullable: false, unit: USD, additivity: additive }
+        total_refunds: { type: DOUBLE, nullable: false, unit: USD, additivity: additive }
+        net_revenue:   { type: DOUBLE, nullable: false, unit: USD, additivity: additive }
+
+    invariants:
+      - id: inv_money_conservation
+        description: "Net revenue plus refunds equals raw gross order amounts in USD, within one cent."
+        type: conservation
+        lhs: "SELECT COALESCE(SUM(net_revenue), 0) + COALESCE(SUM(total_refunds), 0) FROM __output__"
+        rhs: "SELECT COALESCE(SUM(gross_amount * fx_rate), 0) FROM orders"
+        tolerance: 0.01
+      - id: inv_non_negative_gross
+        description: "Daily gross revenue is never negative."
+        type: assertion
+        sql: "SELECT COUNT(*) FROM __output__ WHERE gross_revenue < 0"
+        expected: 0
+      - id: inv_reference_equivalence
+        description: "Matches a simple reference query, day by day."
+        type: reference_equivalence
+        reference_sql_path: ./models/ref_daily_revenue.sql
+        tolerance: 0.01
+    ```
+
+#### 41. `./examples/ecommerce_revenue/odcs/refunds.yaml` (Create)
+
+*   **Type / Scope**: Example ODCS file.
+*   **Proposed Changes**: This file, word for word. `required: true` makes
+    each column non-null, and `primaryKey` gives the grain.
+
+    ```yaml
+    apiVersion: v3.0.2
+    kind: DataContract
+    id: refunds
+    version: 1.0.0
+    status: active
+    schema:
+      - name: refunds
+        physicalName: refunds
+        logicalType: object
+        properties:
+          - { name: refund_id,     logicalType: string, physicalType: VARCHAR,
+              required: true, primaryKey: true, primaryKeyPosition: 1 }
+          - { name: order_id,      logicalType: string, physicalType: VARCHAR,
+              required: true }
+          - { name: refund_amount, logicalType: number, physicalType: DOUBLE,
+              required: true }
+    ```
+
+#### 42. `./examples/ecommerce_revenue/models/mart_daily_revenue.sql` (Create)
+
+*   **Type / Scope**: Example SQL (corrected).
+*   **Proposed Changes**: This file, word for word. A CTE sums
+    `refund_amount` per `order_id`; the outer query left-joins orders to it
+    and groups by `order_date`. Expected: passes `check`, publishes with
+    `run`.
+
+    ```sql
+    WITH refund_totals AS (
+      SELECT order_id, SUM(refund_amount) AS refund_total
+      FROM refunds
+      GROUP BY order_id
+    )
+    SELECT
+      o.order_date,
+      SUM(o.gross_amount * o.fx_rate) AS gross_revenue,
+      SUM(COALESCE(rt.refund_total, 0)) AS total_refunds,
+      SUM(o.gross_amount * o.fx_rate) - SUM(COALESCE(rt.refund_total, 0)) AS net_revenue
+    FROM orders o
+    LEFT JOIN refund_totals rt ON rt.order_id = o.order_id
+    GROUP BY o.order_date
+    ```
+
+#### 43. `./examples/ecommerce_revenue/models/ref_daily_revenue.sql` (Create)
+
+*   **Type / Scope**: Example SQL (reference).
+*   **Proposed Changes**: This file, word for word. Daily gross from orders
+    alone and daily refunds from refunds joined to orders, computed
+    separately; the `LEFT JOIN` keeps days with no refunds.
+
+    ```sql
+    WITH daily_gross AS (
+      SELECT order_date, SUM(gross_amount * fx_rate) AS gross_revenue
+      FROM orders
+      GROUP BY order_date
+    ),
+    daily_refunds AS (
+      SELECT o.order_date, SUM(r.refund_amount) AS total_refunds
+      FROM refunds r
+      JOIN orders o ON o.order_id = r.order_id
+      GROUP BY o.order_date
+    )
+    SELECT
+      g.order_date,
+      g.gross_revenue,
+      COALESCE(d.total_refunds, 0) AS total_refunds,
+      g.gross_revenue - COALESCE(d.total_refunds, 0) AS net_revenue
+    FROM daily_gross g
+    LEFT JOIN daily_refunds d ON d.order_date = g.order_date
+    ```
+
+#### 44. `./examples/ecommerce_revenue/models/buggy_fanout.sql` (Create)
+
+*   **Type / Scope**: Example SQL (bug).
+*   **Proposed Changes**: This file, word for word. It joins orders straight
+    to refunds before summing, so an order with two refunds counts twice.
+    Expected: SEM003 only, and a fuzz witness breaking
+    `inv_money_conservation`.
+
+    ```sql
+    SELECT
+      o.order_date,
+      SUM(o.gross_amount * o.fx_rate) AS gross_revenue,
+      COALESCE(SUM(r.refund_amount), 0) AS total_refunds,
+      SUM(o.gross_amount * o.fx_rate) - COALESCE(SUM(r.refund_amount), 0) AS net_revenue
+    FROM orders o
+    LEFT JOIN refunds r ON r.order_id = o.order_id
+    GROUP BY o.order_date
+    ```
+
+#### 45. `./examples/ecommerce_revenue/models/buggy_sum_fx_rate.sql` (Create)
+
+*   **Type / Scope**: Example SQL (bug).
+*   **Proposed Changes**: This file, word for word. It multiplies the day's
+    summed amount by the day's summed `fx_rate` instead of converting each
+    row. Expected: SEM001 and SEM007, nothing else.
+
+    ```sql
+    WITH refund_totals AS (
+      SELECT order_id, SUM(refund_amount) AS refund_total
+      FROM refunds
+      GROUP BY order_id
+    )
+    SELECT
+      o.order_date,
+      SUM(o.gross_amount) * SUM(o.fx_rate) AS gross_revenue,
+      SUM(COALESCE(rt.refund_total, 0)) AS total_refunds,
+      SUM(o.gross_amount) * SUM(o.fx_rate) - SUM(COALESCE(rt.refund_total, 0)) AS net_revenue
+    FROM orders o
+    LEFT JOIN refund_totals rt ON rt.order_id = o.order_id
+    GROUP BY o.order_date
+    ```
+
+#### 46. `./examples/ecommerce_revenue/models/buggy_unit_mix.sql` (Create)
+
+*   **Type / Scope**: Example SQL (bug).
+*   **Proposed Changes**: This file, word for word. It subtracts refunds
+    (USD) from unconverted `gross_amount` on each row. Expected: SEM002 only.
+
+    ```sql
+    WITH refund_totals AS (
+      SELECT order_id, SUM(refund_amount) AS refund_total
+      FROM refunds
+      GROUP BY order_id
+    )
+    SELECT
+      o.order_date,
+      SUM(o.gross_amount * o.fx_rate) AS gross_revenue,
+      SUM(COALESCE(rt.refund_total, 0)) AS total_refunds,
+      SUM(o.gross_amount - COALESCE(rt.refund_total, 0)) AS net_revenue
+    FROM orders o
+    LEFT JOIN refund_totals rt ON rt.order_id = o.order_id
+    GROUP BY o.order_date
+    ```
+
+#### 47. `./examples/ecommerce_revenue/models/buggy_unconverted_currency.sql` (Create)
+
+*   **Type / Scope**: Example SQL (bug).
+*   **Proposed Changes**: This file, word for word. It sums `gross_amount`
+    per day without converting it. Expected: SEM007 only.
+
+    ```sql
+    WITH refund_totals AS (
+      SELECT order_id, SUM(refund_amount) AS refund_total
+      FROM refunds
+      GROUP BY order_id
+    )
+    SELECT
+      o.order_date,
+      SUM(o.gross_amount) AS gross_revenue,
+      SUM(COALESCE(rt.refund_total, 0)) AS total_refunds,
+      SUM(o.gross_amount) - SUM(COALESCE(rt.refund_total, 0)) AS net_revenue
+    FROM orders o
+    LEFT JOIN refund_totals rt ON rt.order_id = o.order_id
+    GROUP BY o.order_date
+    ```
+
+#### 48. `./tests/conftest.py` (Create)
+
+*   **Type / Scope**: Test fixtures.
+*   **Proposed Changes**: Fixtures, each added by the work package named.
+    All paths they return are absolute, so `CliRunner` tests do not depend on
+    the working folder.
+    *   WP-0: `example_dir` (copies the example into `tmp_path` and runs
+        `make_data`), `contract_path`, `keys` and `other_keys` (fresh pairs
+        from `generate_keypair`; `other_keys` is in no policy), `policy_path`
+        (written by `write_policy`, #12), and `fixed_now`, which returns the
+        constant `FIXED_NOW` (2026-10-31 12:00 UTC). It imports
+        `make_data.py` by file path, since `examples/` is not a package.
+    *   WP-5: `published`, session-scoped: one successful `run_pipeline`
+        with the fuzzer on and `now=FIXED_NOW`, into a folder from
+        `tmp_path_factory`; and `published_copy`, a per-test
+        `shutil.copytree` copy for tests that change files.
+    *   WP-6: `resign_evidence(evidence_path, mutate, private_key_path) -> None`
+        loads the file as JSON, calls `mutate(payload)` on the payload dict,
+        signs the result with `canonical_payload_bytes` and the given key,
+        and writes it back.
+
+#### 49. `./tests/test_contracts.py` (Create)
+
+*   **Type / Scope**: Unit tests, WP-0.
+*   **Proposed Changes**: The example loads with paths resolved. One failing
+    test per Layer 1 load error: missing grain column, unknown invariant type,
+    bad additivity, `unit` with `unit_column`, `unit_column` outside its
+    table, relationship to non-grain columns, relationship type mismatch,
+    relationship cycle, an ID used twice across invariants, checks and
+    assumptions, non-identifier input name, missing SQL or ODCS file, unknown
+    field. ODCS import: types, nullability and grain are taken; a type
+    conflict, an unknown column, an unknown logical type and an ambiguous
+    schema each fail. Contract fingerprint: unchanged by YAML reformatting,
+    comments, input data paths or transformation SQL edits; changed by an
+    invariant tolerance, a reference SQL file or an imported ODCS file.
+    Policy: a `key_id` mismatch, an empty `approved_contract_sha256` and
+    `require_valid_signature` each fail to load. An ID containing `:` or
+    equal to `output_grain` fails to load. `write_policy` writes a policy
+    that `load_policy` loads, with a relative key path and every invariant
+    ID required, and refuses to overwrite.
+
+#### 50. `./tests/test_semantic_checker.py` (Create)
+
+*   **Type / Scope**: Unit tests, WP-1.
+*   **Proposed Changes**: For each rule, a buggy query that triggers it and a
+    corrected one that passes. SEM001: `SUM(fx_rate)`, `AVG(fx_rate)`, SUM
+    over a semi-additive column. SEM002: USD + EUR, a mixed `COALESCE`, an
+    output unit that differs from the contract. SEM003: a direct join summing
+    order amounts fails; the same join summing only refund amounts passes; the
+    pre-aggregated refunds CTE passes; `COUNT(*)` after fan-out fails; `MIN`
+    and `MAX` after fan-out pass; `allow_fanout` passes. SEM004: cross join,
+    a `JOIN` without `ON` or `USING`, and a comma join without equality each
+    fail; comma join with equality passes.
+    SEM005: extra and missing columns. SEM006: an unknown table fails; CTE
+    names pass. SEM007: an unconverted sum fails; grouping by currency,
+    filtering to `'USD'`, converting with `fx_rate` and `allow_mixed_units`
+    each pass. SEM000: unparsable SQL, and a rule patched to raise. Each
+    example query #44–#47 gives exactly the findings its entry expects.
+
+#### 51. `./tests/test_input_checks_invariants.py` (Create)
+
+*   **Type / Scope**: Unit tests, WP-2.
+*   **Proposed Changes**: Each input check catches its violation on hand-built
+    tables: duplicate grain, NULL in a non-null column, orphan child, duplicate
+    `one_to_one` key, failing per-row check, per-row check that evaluates to
+    NULL, broken assumption. Each invariant type passes and fails once;
+    conservation fails on NULL and on infinity; `reference_equivalence` passes
+    on reordered rows and on float noise within tolerance and fails on a
+    missing grain key; each always-run output check fails once. A query error
+    gives a failed result carrying the error text. After `lock_down`, contract
+    SQL that calls `read_csv` on a local file fails. `input_schema` fails on
+    a missing declared column, a DATE column stored as VARCHAR, and a
+    TIMESTAMP column stored as `timestamp[ns]`, and passes with an extra
+    column; after a schema failure the other input checks are recorded as
+    failed without running. The relationship check ignores a NULL child key.
+    `assertion` with `expected: 0` passes on a query that returns `0.0`.
+
+#### 52. `./tests/test_fuzzer.py` (Create)
+
+*   **Type / Scope**: Unit tests, WP-2.
+*   **Proposed Changes**: Fan-out SQL fails with a witness of at most 4 rows,
+    one order and at least two refunds, with `inv_money_conservation` among
+    the failures. A separate test marked `perf` asserts this takes under 2
+    seconds; it runs only when `VERIELT_PERF=1`, so runner speed cannot fail
+    the default suite, while the witness-size test runs everywhere (Q14). The
+    corrected SQL passes 50 cases with seeds 42, 1 and 2. The same seed twice
+    gives an identical `FuzzResult`. The witness obeys grain, relationships,
+    per-row checks and assumptions. Generated values are finite and within
+    the #21 bounds. A query that fails only on empty input is caught by the
+    forced cases, with `shrink_runs == 0`, and no forced case holds a child
+    row without its parent. A contract whose assumption rejects some cases
+    reports `discarded > 0`. `max_shrink_runs=1` returns normally, without
+    `FlakyFailure`, with a failing witness and `shrink_runs <= 1`; examples
+    answered from the cache do not count toward `shrink_runs`.
+
+#### 53. `./tests/test_hashing_attestation.py` (Create)
+
+*   **Type / Scope**: Unit tests, WP-3.
+*   **Proposed Changes**: Same fingerprint for shuffled rows, reordered columns,
+    `-0.0` versus `0.0`, different NaN bit patterns, `string` versus
+    `large_string`, and the same data written by DuckDB and by pyarrow.
+    Different fingerprint for a change of 0.0001, a flipped NULL, `("ab","c")`
+    versus `("a","bc")`, a string equal to the old NULL marker versus NULL,
+    and a removed duplicate row. Keys: files are created, the private key has
+    mode 0600, overwriting is refused, and `key_id` is stable when the PEM has
+    CRLF line endings. Signing: a valid bundle verifies; changing any payload
+    field, the signature or the key makes verification false; a NaN in the
+    payload raises before signing. Round trip: a payload whose git fields and
+    one check side are `null` is signed, written, read with `load_evidence`,
+    and verifies over the raw payload. Layout: `new_staging_dir` creates
+    `.staging/<run_id>/` with a UUIDv4 ID; `promote` moves it to
+    `runs/<run_id>/` and `CURRENT` names it; `resolve_current` raises on a
+    missing, empty or dangling `CURRENT`; `resolve_target` finds
+    `X.provenance.parquet` next to an explicit `X.parquet`.
+
+#### 54. `./tests/test_provenance.py` (Create)
+
+*   **Type / Scope**: Unit tests, WP-4.
+*   **Proposed Changes**: A flat join with `GROUP BY` gives `tuple_level`, and
+    summing the traced `gross_amount * fx_rate` reproduces `gross_revenue`
+    within 1e-9. In the pre-aggregated refunds CTE, refund IDs reach the outer
+    row, and summing them reproduces `total_refunds` within 1e-9. Unmatched
+    left-join rows hold `[]`, not NULL. A self-join merges lists.
+    `SELECT DISTINCT` merges the lists of the rows it collapses, as
+    `GROUP BY` does. An aggregate with no `GROUP BY` gives one row holding
+    every source ID. Lists are sorted and identical across two runs.
+    Multi-column grain IDs over a VARCHAR and an INTEGER column bind without
+    error and don't collide. A forced grain-set mismatch and a rewritten query
+    that errors each fail the `provenance` check. A recursive CTE, `UNION`,
+    `INTERSECT`, `EXCEPT`, `PIVOT`, `UNPIVOT`, a window function,
+    `IN (SELECT ...)`, a scalar subquery and `LATERAL` each give
+    `table_level_fallback` with a reason naming the construct and a sidecar
+    with one `input` column, and raise nothing.
+
+#### 55. `./tests/test_wap_runner.py` (Create)
+
+*   **Type / Scope**: Integration tests, WP-5.
+*   **Proposed Changes**: A static failure and a fuzz failure each leave no
+    `runs/`, no `CURRENT` and no staging folder. A failing input check or
+    invariant leaves `failed_evidence.json` in staging, with `CURRENT` and
+    earlier runs unchanged. A check patched to raise gives `audit_failed`, not
+    a publish. A success creates the run folder with three files, points
+    `CURRENT` at it, and produces evidence that `verify_dataset` accepts, with
+    fingerprints matching the files. A second success moves `CURRENT` and
+    leaves the first run intact. Two runs on the same inputs give identical
+    output and provenance fingerprints. Inside a temporary git repository the evidence records the
+    commit, and `git_dirty` turns true after the SQL is edited without
+    committing. Outside a repository both fields are `null` and the run still
+    publishes. The published output equals the output of the unmodified SQL.
+    A missing private key raises `KeyFileError` before anything is written.
+
+#### 56. `./tests/test_consumer_verifier.py` (Create)
+
+*   **Type / Scope**: Integration tests, WP-6.
+*   **Proposed Changes**: An untouched publish verifies, through both a product
+    folder and explicit file paths. One test per reason code in the Layer 4
+    table, each producing exactly the expected code: edited data row
+    (`OUTPUT_DIGEST_MISMATCH`); evidence signed by `other_keys`
+    (`UNTRUSTED_KEY`); `runtime_invariants[0].description` edited without
+    re-signing (`SIGNATURE_INVALID`); wrong product; unapproved contract;
+    edited sidecar; evidence altered with `resign_evidence` to record failed
+    static, fuzz, input or invariant checks; missing required invariant;
+    fallback provenance when tuple-level is required; too old; from the
+    future; malformed file; missing evidence file (`MALFORMED_EVIDENCE`);
+    deleted data file (`DATA_UNREADABLE`); deleted `CURRENT`
+    (`NO_CURRENT_RUN`). Replacing `public_key_pem` and `key_id` with an
+    attacker's and re-signing with the attacker's key gives `UNTRUSTED_KEY`
+    alone; doing the same but keeping the trusted `key_id` gives
+    `SIGNATURE_INVALID`. A file with several problems reports all of them.
+
+#### 57. `./tests/test_replay.py` (Create)
+
+*   **Type / Scope**: Integration tests, WP-6.
+*   **Proposed Changes**: An untouched run replays as `reproduced` with exit 0.
+    A changed input, SQL file or contract gives `not_reproduced` naming that
+    fingerprint, before any SQL runs. Evidence re-signed with a different
+    `execution_env.duckdb_version` gives `inconclusive` and exit 1. Float
+    drift gives `not_reproduced` with `max_float_rel_diff` reported, and
+    `reproduced_within_tolerance` with exit 0 when `accept_tolerance=1e-9`.
+    The test simulates the drift by patching `audit` on the module from
+    `importlib.import_module("verielt.consumer.replay")`, so one output cell
+    moves by 1e-12 relative. A bad signature or an unapproved contract gives
+    `rejected` and exit 1, before any SQL runs. Nothing is written to the
+    publish folder.
+
+#### 58. `./tests/test_trace_report.py` (Create)
+
+*   **Type / Scope**: Integration tests, WP-6.
+*   **Proposed Changes**: Trace for 2026-10-01 returns the exact order and
+    refund IDs, and the raw rows sum to the published values within 1e-9. A string grain
+    value matches a DATE column. Raw rows are capped at 100 with the true
+    total reported. A raw file changed after the run is flagged. `run_id`
+    selects an earlier run. A filter missing a grain column, a value that
+    cannot be cast, no matching row, and a run with table-level provenance
+    each raise `TraceError`. Report: the HTML contains every invariant
+    description and its values, the "summary, not proof" line and the verify
+    command; it contains no `<script` and no `http://` or `https://`; a
+    tampered dataset renders the unverified badge with its reason codes; a
+    description containing HTML is escaped.
+
+#### 59. `./tests/test_e2e_scenarios.py` (Create)
+
+*   **Type / Scope**: End-to-end tests, WP-7.
+*   **Proposed Changes**: Drives the CLI through Typer's `CliRunner` on the
+    example copied into `tmp_path`:
+    1.  Fan-out: `check --sql buggy_fanout.sql` exits 1 and prints SEM003 and a
+        witness table; `run --sql buggy_fanout.sql` exits 1 and publishes
+        nothing.
+    2.  Semantic bugs: `check` exits 1 with SEM001, SEM002 and SEM007 on their
+        buggy files.
+    3.  Valid pipeline: `check`, `init-keys`, `run`, `init-policy` and
+        `verify` each exit 0; `trace --where order_date=2026-10-01` prints
+        the order and refund IDs; `report` writes the card.
+    4.  Tampering: editing one row of the published Parquet makes `verify`
+        exit 1 with `OUTPUT_DIGEST_MISMATCH`.
+    5.  Replay: `replay` exits 0 with "reproduced".
+    6.  Broken assumption: data from `make_data(break_assumption=True)` makes
+        `run` exit 1, naming `refunds_within_order`.
+
+    One subprocess test runs `python -m verielt --help` to check the module
+    entry point.
+
+### Verification Plan
+
+*   **Compilation/Build**: `uv sync` installs the package and the dev group from
+    `uv.lock`.
+*   **Test suite**: `uv run pytest -v`; all 11 test modules pass. The suite
+    should finish in under 15 seconds on a developer laptop. That is a target
+    to watch, not a pass condition; only the `perf` test asserts a time.
+*   **Static Analysis & Linting**: `uv run ruff check` and
+    `uv run mypy src/verielt` (strict) are both clean.
+*   **Test Coverage Requirement**: No percentage gate. Every SEM rule, reason
+    code, replay outcome, run status and fallback construct has a test,
+    listed above, that fails if that behaviour breaks.
+*   **Performance**: `VERIELT_PERF=1 uv run pytest -m perf` on a developer
+    laptop: the fan-out witness appears in under 2 seconds.
+*   **E2E/Integration**: `test_e2e_scenarios.py`, plus one manual run of the
+    example README: `verielt check` on `buggy_fanout.sql` prints a witness
+    table with one order row and its two refund rows, and `card.html` opens
+    offline in a browser.
+
+--------------------------------------------------------------------------------
+
+<!-- Provenance: Indicates initial structural drafting via EGM. -->
+
+*Drafted with EGM*
