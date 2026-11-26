@@ -93,6 +93,11 @@ def nullable_gross_amount(data: dict[str, Any]) -> None:
     data["inputs"]["orders"]["columns"]["gross_amount"]["nullable"] = True
 
 
+def grain_nullable_unset(data: dict[str, Any]) -> None:
+    del data["inputs"]["orders"]["columns"]["order_id"]["nullable"]
+    del data["output"]["columns"]["order_date"]["nullable"]
+
+
 def with_placed_at(data: dict[str, Any]) -> None:
     data["inputs"]["orders"]["columns"]["placed_at"] = {"type": "TIMESTAMP", "nullable": True}
 
@@ -165,6 +170,13 @@ INPUT_VIOLATIONS = [
         [],
         "input_not_null:orders",
         id="NULL in a non-null column",
+    ),
+    pytest.param(
+        grain_nullable_unset,
+        [order(order_id=None)],
+        [],
+        "input_not_null:orders",
+        id="NULL in a grain column that leaves nullable unset",
     ),
     pytest.param(
         unchanged, [order()], [refund(order_id="o9")], "relationship:refunds:0", id="orphan child"
@@ -643,6 +655,17 @@ OUTPUT_CHECK_FAILURES = [
         id="undeclared column",
     ),
 ]
+
+
+def test_output_grain_column_that_leaves_nullable_unset_holds_no_null(
+    audited: duckdb.DuckDBPyConnection, contract_path: Path
+) -> None:
+    contract = edited(contract_path, grain_nullable_unset)
+    audited.register("__output__", output((None, 100.0, 10.0, 90.0)))
+
+    result = by_id(evaluate_invariants(audited, contract))["output_not_null"]
+
+    assert (result.passed, result.observed) == (False, 1)
 
 
 @pytest.mark.parametrize(("table", "check_id", "observed", "error"), OUTPUT_CHECK_FAILURES)

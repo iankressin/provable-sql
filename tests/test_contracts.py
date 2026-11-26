@@ -183,6 +183,18 @@ LOAD_ERRORS = [
         "Extra inputs are not permitted",
         id="unknown field",
     ),
+    pytest.param(
+        lambda c: column(c, "orders", "order_id").update(nullable=True),
+        "inputs.orders.columns.order_id.nullable",
+        "order_id is in the grain, and a grain column cannot hold NULL",
+        id="nullable input grain column",
+    ),
+    pytest.param(
+        lambda c: c["output"]["columns"]["order_date"].update(nullable=True),
+        "output.columns.order_date.nullable",
+        "order_date is in the grain, and a grain column cannot hold NULL",
+        id="nullable output grain column",
+    ),
 ]
 
 
@@ -258,6 +270,44 @@ def test_odcs_import_takes_types_nullability_and_grain(
     }
     assert refunds.columns["refund_amount"].unit == "USD"
     assert refunds.columns["refund_amount"].additivity == "additive"
+
+
+def test_grain_column_with_nullable_unset_loads_as_not_null(contract_path: Path) -> None:
+    def unset(contract: dict[str, Any]) -> None:
+        del column(contract, "orders", "order_id")["nullable"]
+        del contract["output"]["columns"]["order_date"]["nullable"]
+
+    edit_yaml(contract_path, unset)
+
+    spec = load_contract(contract_path).spec
+
+    assert spec.inputs["orders"].columns["order_id"].nullable is False
+    assert spec.output.columns["order_date"].nullable is False
+
+
+def test_odcs_grain_column_that_is_not_required_fails(
+    example_dir: Path, contract_path: Path
+) -> None:
+    odcs_path = example_dir / "odcs" / "refunds.yaml"
+    edit_yaml(odcs_path, lambda o: o["schema"][0]["properties"][0].update(required=False))
+
+    expect_contract_error(
+        contract_path,
+        "inputs.refunds.columns.refund_id.nullable",
+        "is true (required: false in ./odcs/refunds.yaml), but refund_id is in the grain",
+    )
+
+
+def test_odcs_key_that_leaves_required_out_imports_as_not_null(
+    example_dir: Path, contract_path: Path
+) -> None:
+    odcs_path = example_dir / "odcs" / "refunds.yaml"
+    edit_yaml(odcs_path, lambda o: o["schema"][0]["properties"][0].pop("required"))
+
+    refunds = load_contract(contract_path).spec.inputs["refunds"]
+
+    assert refunds.grain == ["refund_id"]
+    assert refunds.columns["refund_id"].nullable is False
 
 
 def test_odcs_type_conflict_fails(contract_path: Path) -> None:

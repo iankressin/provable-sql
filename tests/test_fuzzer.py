@@ -45,6 +45,7 @@ def contract_with(
     sql: str = "SELECT 1 AS n",
     output_columns: dict[str, Any] | None = None,
     invariants: list[dict[str, Any]] | None = None,
+    assumptions: list[dict[str, Any]] | None = None,
 ) -> LoadedContract:
     (tmp_path / "model.sql").write_text(sql, encoding="utf-8")
     columns = output_columns or {"n": column("INTEGER")}
@@ -53,6 +54,7 @@ def contract_with(
         "kind": "DataProductContract",
         "metadata": {"name": "test", "version": "1", "owner": "tests"},
         "inputs": inputs,
+        "assumptions": assumptions or [],
         "transformation": {"dialect": "duckdb", "sql_path": "model.sql"},
         "output": {"grain": [next(iter(columns))], "columns": columns},
         "invariants": invariants or [],
@@ -252,17 +254,93 @@ def test_corrected_sql_passes_fifty_cases(corrected: LoadedContract, seed: int) 
     assert (result.passed, result.witness, result.shrink_runs) == (True, None, 0)
     assert (result.seed, result.num_cases, result.max_shrink_runs) == (seed, 50, 500)
     assert (result.engine, result.engine_version) == ("hypothesis", hypothesis.__version__)
-    # The assumption turns away the cases where an order's refunds exceed it. Cases that
-    # repeat an earlier one are answered from the cache and not counted.
-    assert 0 < result.discarded < result.examples_run
-    assert 25 < result.examples_run <= 50 + len(forced_cases(corrected))
+    # The assumption turns away the cases where an order's refunds exceed it. They run but
+    # are not checked, so they do not count toward the 50.
+    assert result.checked == 50
+    assert result.discarded > 0
 
 
-def test_num_cases_bounds_the_generated_cases(corrected: LoadedContract) -> None:
-    result = fuzz(corrected, corrected.sql_text, num_cases=3)
+def record_cases(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Database, str]]:
+    run_case = fuzzer._run_case
+    cases: list[tuple[Database, str]] = []
 
-    assert (result.passed, result.num_cases) == (True, 3)
-    assert result.examples_run <= 3 + len(forced_cases(corrected))
+    def recording_run_case(*args: Any) -> Any:
+        case = run_case(*args)
+        cases.append((args[-1], case.reached))
+        return case
+
+    monkeypatch.setattr(fuzzer, "_run_case", recording_run_case)
+    return cases
+
+
+def test_num_cases_counts_distinct_databases_that_reach_the_sql(
+    corrected: LoadedContract, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cases = record_cases(monkeypatch)
+
+    result = fuzz(corrected, corrected.sql_text)
+
+    reached = [database for database, reached in cases if reached != "assumptions"]
+    distinct: list[Database] = []
+    for database in reached:
+        if database not in distinct:
+            distinct.append(database)
+    assert result.checked == len(distinct) == len(reached) == 50
+    assert result.discarded == len(cases) - len(reached) > 0
+
+
+@pytest.mark.parametrize(("num_cases", "checked"), [(3, 3), (1, 2)])
+def test_num_cases_counts_the_forced_cases(
+    corrected: LoadedContract, monkeypatch: pytest.MonkeyPatch, num_cases: int, checked: int
+) -> None:
+    cases = record_cases(monkeypatch)
+
+    result = fuzz(corrected, corrected.sql_text, num_cases=num_cases)
+
+    # The two distinct forced cases always run, even past num_cases.
+    reached = [database for database, reached in cases if reached != "assumptions"]
+    assert (result.passed, result.checked, len(reached)) == (True, checked, checked)
+
+
+FLAGS = {"path": "flags.parquet", "grain": ["flag"], "columns": {"flag": column("BOOLEAN")}}
+NEVER = {"id": "never", "description": "No database satisfies this.", "sql": "SELECT 1"}
+
+
+def test_run_out_of_new_databases_passes_with_the_true_count(tmp_path: Path) -> None:
+    contract = contract_with(tmp_path, {"flags": FLAGS})
+
+    result = fuzz(contract, contract.sql_text)
+
+    # The grain lets a table hold [], [true], [false], [true, false] or [false, true].
+    assert (result.passed, result.checked, result.discarded) == (True, 5, 0)
+
+
+def test_run_whose_every_case_breaks_an_assumption_passes_with_none_checked(
+    tmp_path: Path,
+) -> None:
+    contract = contract_with(tmp_path, {"flags": FLAGS}, assumptions=[NEVER])
+
+    result = fuzz(contract, contract.sql_text)
+
+    assert (result.passed, result.checked, result.discarded) == (True, 0, 5)
+
+
+def test_error_on_some_generated_databases_is_raised(
+    corrected: LoadedContract, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_case = fuzzer._run_case
+
+    def run_case_that_errors_on_three_orders(*args: Any) -> Any:
+        if len(args[-1]["orders"]) >= 3:
+            raise ContractError("assumption refunds_within_order: cannot run")
+        return run_case(*args)
+
+    monkeypatch.setattr(fuzzer, "_run_case", run_case_that_errors_on_three_orders)
+
+    # find shrinks the error, and the smaller databases it tries pass. They must not reach
+    # num_cases and end the search as a pass.
+    with pytest.raises(ContractError, match="refunds_within_order: cannot run"):
+        fuzz(corrected, corrected.sql_text, num_cases=20)
 
 
 def test_same_seed_gives_an_identical_result(
@@ -321,7 +399,8 @@ def test_bug_on_an_empty_input_is_caught_by_the_forced_cases(tmp_path: Path) -> 
     assert result.witness is not None
     assert result.witness.inputs == {"orders": [FORCED_ORDER], "refunds": []}
     assert result.witness.output == []
-    assert (result.examples_run, result.discarded, result.shrink_runs) == (2, 0, 0)
+    counts = (result.examples_run, result.discarded, result.checked, result.shrink_runs)
+    assert counts == (2, 0, 2, 0)
 
 
 def test_forced_cases_empty_each_input_in_turn_with_the_inputs_that_reference_it(
@@ -487,6 +566,31 @@ def test_generated_values_are_finite_and_within_bounds(tmp_path: Path) -> None:
     assert None in column_values("score")
     for required in ("account_id", "name", "opened", "active", "visits", "balance", "usd_rate"):
         assert None not in column_values(required)
+
+
+def test_grain_and_child_key_columns_are_never_null(tmp_path: Path) -> None:
+    accounts = {
+        "path": "accounts.parquet",
+        "grain": ["account_id"],
+        "columns": {"account_id": {"type": "BIGINT"}},
+    }
+    # A child key copies its parent's grain, so it holds no NULL even where nullable is true.
+    transfers = EVERY_TYPE["transfers"] | {
+        "columns": {
+            "transfer_id": {"type": "VARCHAR"},
+            "account_id": column("BIGINT", nullable=True),
+        },
+    }
+    contract = contract_with(tmp_path, {"accounts": accounts, "transfers": transfers})
+
+    databases = generated(contract, examples=100)
+
+    keys = {
+        "accounts.account_id": values(databases, "accounts", "account_id"),
+        "transfers.transfer_id": values(databases, "transfers", "transfer_id"),
+        "transfers.account_id": values(databases, "transfers", "account_id"),
+    }
+    assert all(found and None not in found for found in keys.values()), keys
 
 
 def test_generated_rows_keep_their_grain_and_their_parents(tmp_path: Path) -> None:

@@ -80,6 +80,7 @@ class FuzzSummary(StrictModel):
     num_cases: int
     examples_run: int
     discarded: int
+    checked: int
     max_shrink_runs: int
     shrink_runs: int
 

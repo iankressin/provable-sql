@@ -35,6 +35,8 @@ from verielt.verification.strategies import (
 )
 
 MAX_SHRINK_RUNS = 500
+# find gives up after this many cases for each database num_cases asks it to check.
+SEARCH_BUDGET = 10
 
 
 @dataclass(frozen=True)
@@ -43,17 +45,31 @@ class _Case:
     failures: list[CheckResult]
 
 
+class _Enough(BaseException):
+    """Ends find once num_cases databases have reached the SQL.
+
+    Hypothesis lets a BaseException other than SystemExit and GeneratorExit through, as it
+    does KeyboardInterrupt, so find stops instead of reading this as a failure.
+    """
+
+
 @dataclass
 class _Search:
     run_case: Callable[[Database], _Case]
+    num_cases: int
     max_shrink_runs: int
     results: dict[str, bool] = field(default_factory=dict)
     examples_run: int = 0
     discarded: int = 0
     shrink_runs: int = 0
     failed: bool = False
+    errored: bool = False
 
-    def condition(self, database: Database) -> bool:
+    @property
+    def checked(self) -> int:
+        return self.examples_run - self.discarded
+
+    def fails(self, database: Database) -> bool:
         key = json.dumps(database, sort_keys=True, default=str)
         # The cache answers before the cap can: Hypothesis replays the example it settles on,
         # and a "no" for a case that failed earlier makes find raise FlakyFailure.
@@ -63,12 +79,26 @@ class _Search:
             if self.shrink_runs >= self.max_shrink_runs:
                 return False
             self.shrink_runs += 1
-        case = self.run_case(database)
+        try:
+            case = self.run_case(database)
+        except Exception:
+            # find shrinks an error as it does a failure, and then raises it.
+            self.errored = True
+            raise
         self.examples_run += 1
         self.discarded += case.reached == "assumptions"
         self.results[key] = bool(case.failures)
         self.failed = self.failed or bool(case.failures)
         return bool(case.failures)
+
+    def condition(self, database: Database) -> bool:
+        # Hypothesis counts repeats and discards toward max_examples, so the search counts
+        # checked databases and stops itself. Marking repeats invalid with assume would give a
+        # database two answers, and find raises FlakyFailure when shrinking re-runs a case and
+        # gets the other one.
+        if not (self.failed or self.errored) and self.checked >= self.num_cases:
+            raise _Enough
+        return self.fails(database)
 
 
 def fuzz(
@@ -83,11 +113,11 @@ def fuzz(
     with connect() as conn:
         lock_down(conn)
         run_case = partial(_run_case, conn, contract, sql, schemas)
-        search = _Search(run_case, max_shrink_runs)
-        forced = (database for database in forced_cases(contract) if search.condition(database))
+        search = _Search(run_case, num_cases, max_shrink_runs)
+        forced = (database for database in forced_cases(contract) if search.fails(database))
         example = next(forced, None)
         if example is None:
-            example = _find(strategy, search, num_cases, seed)
+            example = _find(strategy, search, seed)
         witness = None if example is None else _witness(conn, contract, run_case(example))
     return FuzzResult(
         passed=witness is None,
@@ -97,6 +127,7 @@ def fuzz(
         num_cases=num_cases,
         examples_run=search.examples_run,
         discarded=search.discarded,
+        checked=search.checked,
         max_shrink_runs=max_shrink_runs,
         shrink_runs=search.shrink_runs,
         witness=witness,
@@ -130,11 +161,10 @@ def forced_cases(contract: LoadedContract) -> list[Database]:
 def _find(
     strategy: hypothesis.strategies.SearchStrategy[Database],
     search: _Search,
-    num_cases: int,
     seed: int,
 ) -> Database | None:
     search_settings = settings(
-        max_examples=num_cases,
+        max_examples=SEARCH_BUDGET * search.num_cases,
         database=None,
         deadline=None,
         phases=[Phase.generate, Phase.shrink],
@@ -148,7 +178,7 @@ def _find(
         return find(
             strategy, search.condition, settings=search_settings, random=random.Random(seed)
         )
-    except NoSuchExample:
+    except (NoSuchExample, _Enough):
         return None
 
 
