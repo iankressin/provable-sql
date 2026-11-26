@@ -194,17 +194,19 @@ def audit(
         )
         invariants = evaluate_invariants(conn, loaded)
         provenance = capture_provenance(conn, loaded.sql_text, loaded)
-    if provenance.table is None:
-        raise NotImplementedError("recording a failed provenance check")
-    sidecar = ProvenanceArtifact(
-        mode=provenance.mode,
-        path=paths.provenance.name,
-        logical_digest_sha256=_write(provenance.table, paths.provenance)[1],
-        fallback_reason=provenance.fallback_reason,
-    )
-    stage: AuditStage | None = None if _all_passed(invariants) else "invariants"
-    if stage is None and not provenance.check.passed:
-        raise NotImplementedError("recording a failed provenance check")
+    sidecar = None
+    if provenance.table is not None:
+        sidecar = ProvenanceArtifact(
+            mode=provenance.mode,
+            path=paths.provenance.name,
+            logical_digest_sha256=_write(provenance.table, paths.provenance)[1],
+            fallback_reason=provenance.fallback_reason,
+        )
+    stage: AuditStage | None = None
+    if not _all_passed(invariants):
+        stage = "invariants"
+    elif not provenance.check.passed:
+        stage = "provenance"
     return AuditOutcome(
         stage, input_checks, [*invariants, provenance.check], output, provenance, sidecar
     )

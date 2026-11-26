@@ -12,12 +12,14 @@ from conftest import FIXED_NOW, PRODUCT, PublishedProduct, make_data
 
 import verielt
 from verielt import check_sql, fuzz, load_contract
+from verielt.contracts import LoadedContract
 from verielt.errors import KeyFileError, VerieltError
 from verielt.evidence import EvidencePayload, FailedRun, Product, load_evidence
-from verielt.runtime import compute_table_digest
+from verielt.runtime import compute_table_digest, wap_runner
 from verielt.runtime.attestation import KeyInfo, load_public_key, verify_bundle_signature
 from verielt.runtime.engine import connect, load_tables, lock_down
 from verielt.runtime.layout import resolve_current
+from verielt.runtime.provenance import ProvenanceResult, capture_provenance
 from verielt.runtime.wap_runner import RunResult, run_pipeline
 
 INVARIANT_IDS = [
@@ -325,4 +327,28 @@ def test_failed_invariant_leaves_an_unsigned_record_in_staging(
         f"{PRODUCT}.parquet",
         f"{PRODUCT}.provenance.parquet",
     ]
+    assert published_files(published_copy) == before
+
+
+@pytest.mark.parametrize("keep_table", [True, False], ids=["rows_differ", "query_failed"])
+def test_failed_provenance_check_fails_the_audit(
+    published_copy: PublishedProduct, monkeypatch: pytest.MonkeyPatch, keep_table: bool
+) -> None:
+    def mismatched(
+        conn: duckdb.DuckDBPyConnection, sql: str, loaded: LoadedContract
+    ) -> ProvenanceResult:
+        real = capture_provenance(conn, sql, loaded)
+        check = real.check.model_copy(update={"passed": False, "observed": 1})
+        return ProvenanceResult(None, real.table if keep_table else None, real.inputs, check)
+
+    before = published_files(published_copy)
+    monkeypatch.setattr(wap_runner, "capture_provenance", mismatched)
+
+    result = rerun(published_copy, run_fuzzer=False)
+
+    failed = failed_run(result)
+    assert failed.stage == "provenance"
+    assert failing_ids(failed.runtime_invariants) == ["provenance"]
+    sidecar = [f"{PRODUCT}.provenance.parquet"] if keep_table else []
+    assert staged_files(result) == ["failed_evidence.json", f"{PRODUCT}.parquet", *sidecar]
     assert published_files(published_copy) == before
