@@ -1819,8 +1819,8 @@ closed" rule requires.
         #21. Identical databases run once. A forced case that fails becomes the
         witness at once: `find` is not called and `shrink_runs` is 0. Forced
         cases count toward `examples_run`, toward `discarded` when an
-        assumption rejects them, and toward `checked` otherwise. `find` runs
-        only when they leave fewer than `num_cases` checked.
+        assumption rejects them, and toward `checked` otherwise. Unless one
+        fails, they all run, so `checked` can exceed a smaller `num_cases`.
     *   **Search.** `hypothesis.find` gets the Layer 2b settings,
         `random=random.Random(seed)`, and a condition that wraps `_run_case`
         with a cache, the shrink cap and a stop. The cache keys each example
@@ -1831,11 +1831,14 @@ closed" rule requires.
         without running anything and is not stored. Before `find` returns,
         Hypothesis replays the example it chose; that example always ran
         before, so the cache answers true and `find` returns instead of
-        raising `FlakyFailure`. Before any failure, once `checked` reaches
-        `num_cases`, the condition raises `_Enough`, a `BaseException`.
+        raising `FlakyFailure`. Until a case fails or raises an error, each
+        call first checks whether `checked` has reached `num_cases`, and if
+        so raises `_Enough`, a `BaseException`, without running anything.
         Hypothesis lets it through, as it does `KeyboardInterrupt`, and `fuzz`
-        reads it as a pass. No database ever gets two different answers,
-        which Hypothesis needs when it re-runs a case.
+        reads it as a pass. After an error, such as an assumption that cannot
+        run, the stop is off, so `find` shrinks the error and raises it. No
+        database ever gets two different answers, which Hypothesis needs when
+        it re-runs a case.
     *   **Witness.** `_run_case` runs once more, without the cap, on the
         returned example, to collect the rows and the failing checks. This
         run does not count toward `examples_run`.
