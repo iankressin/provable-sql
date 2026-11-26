@@ -994,14 +994,14 @@ raises, and `CURRENT` keeps naming the previous run.
 **Known limits.** The first two cases were run through `run_pipeline` on
 main.
 
-*   SQL that gives a `TIMESTAMP_S` output column cannot publish. Parquet has
-    no seconds unit, so pyarrow writes the column in milliseconds. The run
-    then fails the `provenance` check, since the instrumented copy's column
-    stays `TIMESTAMP_S` and the file's does not. A contract that declares
-    `TIMESTAMP_S` also fails `output_types`, with
+*   An output column declared `TIMESTAMP_S` always fails `output_types`.
+    Parquet has no seconds unit, so pyarrow writes the column in
+    milliseconds, and the check on the file read back reports
     `<column> is TIMESTAMP_MS, declared TIMESTAMP_S`. Do not declare
-    `TIMESTAMP_S`. Cast the column to `TIMESTAMP_MS` or `TIMESTAMP` in the
-    SQL and declare that type; both publish.
+    `TIMESTAMP_S`. SQL that gives a `TIMESTAMP_S` column also fails the
+    `provenance` check in a tuple-level run, since the instrumented copy's
+    column stays `TIMESTAMP_S`. Cast such a column to `TIMESTAMP_MS` or
+    `TIMESTAMP` in the SQL and declare that type; both publish.
 *   A failed `CURRENT` swap leaves a signed run in `runs/` that `CURRENT`
     does not name, since the rename came first. With `os.replace` made to
     fail on a second run, `run_pipeline` raised `OSError`, `runs/` held both
