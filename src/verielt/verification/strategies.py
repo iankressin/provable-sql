@@ -24,6 +24,9 @@ Slots = list[Row | None]
 Role = Literal["rate", "unit"] | None
 
 MAX_ROWS = 15
+# A slot holds a row when this draws its highest value: one slot in four. At one in two the
+# example's tables held so many refunds that its assumption discarded three cases in four.
+SLOT_FILL = st.integers(0, 3)
 DATES = [date(2026, 10, 1), date(2026, 10, 2), date(2026, 10, 3)]
 TIMESTAMPS = [datetime(day.year, day.month, day.day, hour) for day in DATES for hour in (0, 12)]
 TYPE = re.compile(r"(?P<name>[^(]+)(\((?P<parameters>[0-9, ]+)\))?")
@@ -282,7 +285,7 @@ def _slot(
     free: Mapping[str, st.SearchStrategy[Any]],
     parents: Sequence[st.SearchStrategy[Row | None]],
 ) -> Row | None:
-    if not draw(st.booleans()):
+    if draw(SLOT_FILL) < 3:
         return None
     chosen = [draw(parent) for parent in parents]
     # The columns are drawn even under an empty parent slot, so emptying a parent does not

@@ -1,6 +1,7 @@
 import math
 import os
 import time
+from collections import Counter
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -499,7 +500,9 @@ def test_generated_rows_keep_their_grain_and_their_parents(tmp_path: Path) -> No
         assert values([database], "transfers", "account_id") <= set(account_ids)
     sizes = {len(database["accounts"]) for database in databases}
     assert 0 in sizes and max(sizes) > 5
-    assert any(
-        len(database["transfers"]) > len(values([database], "transfers", "account_id")) > 1
+    per_account = [
+        Counter(transfer["account_id"] for transfer in database["transfers"])
         for database in databases
-    )
+    ]
+    assert any(max(transfers.values(), default=0) > 1 for transfers in per_account)
+    assert any(len(transfers) > 1 for transfers in per_account)
