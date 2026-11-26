@@ -470,6 +470,17 @@ def test_write_policy_writes_a_loadable_policy(
     assert list(policy.keys) == [keys.key_id]
 
 
+def test_write_policy_refuses_a_product_the_contract_does_not_name(
+    tmp_path: Path, contract_path: Path, keys: KeyInfo
+) -> None:
+    out_path = tmp_path / "consumer" / "policy.yaml"
+
+    with pytest.raises(PolicyError, match="metadata.name: is 'mart_daily_revenue', but the"):
+        write_policy("mart_weekly_revenue", contract_path, keys.public_path, out_path)
+
+    assert not out_path.exists()
+
+
 def test_write_policy_refuses_to_overwrite(
     contract_path: Path, keys: KeyInfo, policy_path: Path
 ) -> None:

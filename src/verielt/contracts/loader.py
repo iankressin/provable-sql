@@ -103,6 +103,12 @@ def load_policy(path: Path) -> LoadedPolicy:
 def write_policy(product: str, contract_path: Path, public_key_path: Path, out_path: Path) -> Path:
     out_path = Path(out_path).resolve()
     contract = load_contract(contract_path)
+    if product != contract.spec.metadata.name:
+        raise PolicyError.at(
+            Path(contract_path).resolve(),
+            "metadata.name",
+            f"is {contract.spec.metadata.name!r}, but the policy names product {product!r}",
+        )
     public_key_path = Path(public_key_path).resolve()
     policy = ConsumerTrustPolicy(
         apiVersion="verielt/v1",
