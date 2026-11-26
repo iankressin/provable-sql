@@ -1,9 +1,11 @@
 import base64
 import hashlib
 import json
+import os
 import re
 import stat
 import struct
+import threading
 import uuid
 from collections.abc import Callable, Sequence
 from datetime import date
@@ -679,3 +681,58 @@ def test_product_dir_rejects_a_folder_that_resolves_outside_the_publish_folder(
 
 def test_product_dir_names_a_folder_directly_under_the_publish_folder(tmp_path: Path) -> None:
     assert product_dir(tmp_path, "mart_daily-revenue.v2") == tmp_path / "mart_daily-revenue.v2"
+
+
+def test_two_promotes_at_once_each_leave_a_whole_current(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = product_dir(tmp_path, "mart")
+    run_ids = [new_staging_dir(folder)[0] for _ in range(2)]
+    both_written = threading.Barrier(2, timeout=5)
+    real_replace = os.replace
+
+    def replace_together(source: Path, target: Path) -> None:
+        both_written.wait()
+        real_replace(source, target)
+
+    monkeypatch.setattr(os, "replace", replace_together)
+    errors: list[BaseException] = []
+
+    def publish(run_id: str) -> None:
+        try:
+            promote(folder, run_id)
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=publish, args=(run_id,)) for run_id in run_ids]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
+    assert (folder / "CURRENT").read_text(encoding="ascii") in {f"{run}\n" for run in run_ids}
+    assert resolve_current(folder).name in run_ids
+    assert sorted(path.name for path in folder.iterdir()) == [".staging", "CURRENT", "runs"]
+
+
+def test_failed_current_swap_removes_its_pointer_file_and_keeps_current(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = product_dir(tmp_path, "mart")
+    first_id, _ = new_staging_dir(folder)
+    promote(folder, first_id)
+    second_id, _ = new_staging_dir(folder)
+
+    def refuse(source: Path, target: Path) -> None:
+        raise OSError("no space left on device")
+
+    monkeypatch.setattr(os, "replace", refuse)
+
+    with pytest.raises(OSError, match="no space left"):
+        promote(folder, second_id)
+
+    assert sorted(path.name for path in folder.iterdir()) == [".staging", "CURRENT", "runs"]
+    assert resolve_current(folder).name == first_id
+    # The rename came first, so the new run stays in runs/ with no CURRENT naming it.
+    assert (folder / "runs" / second_id).is_dir()

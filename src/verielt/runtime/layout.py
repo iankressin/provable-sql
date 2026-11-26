@@ -48,12 +48,17 @@ def promote(product_dir: Path, run_id: str) -> Path:
     run_dir = product_dir / RUNS / run_id
     run_dir.parent.mkdir(exist_ok=True)
     (product_dir / STAGING / run_id).rename(run_dir)
-    pointer = product_dir / f"{CURRENT}.tmp"
-    with pointer.open("w", encoding="ascii") as handle:
-        handle.write(run_id + "\n")
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(pointer, product_dir / CURRENT)
+    # One pointer file per run, so two runs promoting at once cannot write the same file.
+    pointer = product_dir / f"{CURRENT}.{run_id}.tmp"
+    try:
+        with pointer.open("w", encoding="ascii") as handle:
+            handle.write(run_id + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(pointer, product_dir / CURRENT)
+    except OSError:
+        pointer.unlink(missing_ok=True)
+        raise
     return run_dir
 
 
