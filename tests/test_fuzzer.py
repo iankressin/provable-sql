@@ -1,9 +1,12 @@
+import math
 import os
 import time
+from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+import hypothesis
 import pytest
 import yaml
 from hypothesis import HealthCheck, Phase, given, seed, settings
@@ -12,36 +15,50 @@ from verielt import load_contract
 from verielt.contracts import LoadedContract
 from verielt.errors import ContractError
 from verielt.results import CounterexampleWitness, FuzzResult
-from verielt.runtime.engine import build_tables
-from verielt.verification import fuzz
+from verielt.runtime.engine import build_tables, connect, load_tables, lock_down
+from verielt.verification import check_inputs, fuzz, fuzzer
 from verielt.verification.fuzzer import forced_cases, typed_tables
 from verielt.verification.strategies import Database, database_strategy
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "ecommerce_revenue"
+FORCED_ORDER = {
+    "order_id": "a",
+    "order_date": date(2026, 10, 1),
+    "currency": "USD",
+    "gross_amount": 1.0,
+    "fx_rate": 1.0,
+}
 
 
 def example_contract(sql_name: str) -> LoadedContract:
     return load_contract(EXAMPLE / "contract.yaml", sql_override=EXAMPLE / "models" / sql_name)
 
 
-def contract_with(tmp_path: Path, inputs: dict[str, Any]) -> LoadedContract:
-    (tmp_path / "model.sql").write_text("SELECT 1 AS n", encoding="utf-8")
+def column(type_name: str, nullable: bool = False) -> dict[str, Any]:
+    return {"type": type_name, "nullable": nullable}
+
+
+def contract_with(
+    tmp_path: Path,
+    inputs: dict[str, Any],
+    sql: str = "SELECT 1 AS n",
+    output_columns: dict[str, Any] | None = None,
+    invariants: list[dict[str, Any]] | None = None,
+) -> LoadedContract:
+    (tmp_path / "model.sql").write_text(sql, encoding="utf-8")
+    columns = output_columns or {"n": column("INTEGER")}
     contract = {
         "apiVersion": "verielt/v1",
         "kind": "DataProductContract",
         "metadata": {"name": "test", "version": "1", "owner": "tests"},
         "inputs": inputs,
         "transformation": {"dialect": "duckdb", "sql_path": "model.sql"},
-        "output": {"grain": ["n"], "columns": {"n": {"type": "INTEGER", "nullable": False}}},
-        "invariants": [],
+        "output": {"grain": [next(iter(columns))], "columns": columns},
+        "invariants": invariants or [],
     }
     path = tmp_path / "contract.yaml"
     path.write_text(yaml.safe_dump(contract, sort_keys=False), encoding="utf-8")
     return load_contract(path)
-
-
-def column(type_name: str, nullable: bool = False) -> dict[str, Any]:
-    return {"type": type_name, "nullable": nullable}
 
 
 EVERY_TYPE = {
@@ -220,3 +237,269 @@ def test_cases_are_typed_exactly_as_the_engine_types_them(tmp_path: Path) -> Non
 
     for database in [*forced_cases(contract), *generated(contract, examples=15)]:
         assert typed_tables(schemas, database) == build_tables(contract.spec, database)
+
+
+@pytest.fixture(scope="module")
+def corrected() -> LoadedContract:
+    return example_contract("mart_daily_revenue.sql")
+
+
+@pytest.mark.parametrize("seed", [42, 1, 2])
+def test_corrected_sql_passes_fifty_cases(corrected: LoadedContract, seed: int) -> None:
+    result = fuzz(corrected, corrected.sql_text, seed=seed)
+
+    assert (result.passed, result.witness, result.shrink_runs) == (True, None, 0)
+    assert (result.seed, result.num_cases, result.max_shrink_runs) == (seed, 50, 500)
+    assert (result.engine, result.engine_version) == ("hypothesis", hypothesis.__version__)
+    # The assumption turns away the cases where an order's refunds exceed it. Cases that
+    # repeat an earlier one are answered from the cache and not counted.
+    assert 0 < result.discarded < result.examples_run
+    assert 25 < result.examples_run <= 50 + len(forced_cases(corrected))
+
+
+def test_num_cases_bounds_the_generated_cases(corrected: LoadedContract) -> None:
+    result = fuzz(corrected, corrected.sql_text, num_cases=3)
+
+    assert (result.passed, result.num_cases) == (True, 3)
+    assert result.examples_run <= 3 + len(forced_cases(corrected))
+
+
+def test_same_seed_gives_an_identical_result(
+    fanout: LoadedContract, fanout_result: FuzzResult
+) -> None:
+    assert fuzz(fanout, fanout.sql_text) == fanout_result
+
+
+def test_witness_obeys_every_input_check(
+    fanout: LoadedContract, witness: CounterexampleWitness
+) -> None:
+    with connect() as conn:
+        lock_down(conn)
+        load_tables(conn, build_tables(fanout.spec, witness.inputs))
+        results = check_inputs(conn, fanout)
+
+    assert [result.id for result in results if not result.passed] == []
+    assert {result.kind for result in results} >= {"input_grain", "relationship", "row_check"}
+    assert "refunds_within_order" in {result.id for result in results}
+
+
+def test_shrink_cap_of_one_returns_a_failing_witness(
+    fanout: LoadedContract, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_case = fuzzer._run_case
+    failed: list[bool] = []
+
+    def recording_run_case(*args: Any) -> Any:
+        case = run_case(*args)
+        failed.append(bool(case.failures))
+        return case
+
+    monkeypatch.setattr(fuzzer, "_run_case", recording_run_case)
+
+    result = fuzz(fanout, fanout.sql_text, max_shrink_runs=1)
+
+    assert not result.passed
+    assert result.witness is not None and result.witness.failures
+    # The last run rebuilds the witness. Answers from the cache ran nothing, so they are in
+    # neither count.
+    counted = failed[:-1]
+    assert result.examples_run == len(counted)
+    assert result.shrink_runs == len(counted) - (counted.index(True) + 1) == 1
+
+
+def test_bug_on_an_empty_input_is_caught_by_the_forced_cases(tmp_path: Path) -> None:
+    correct = (EXAMPLE / "models" / "mart_daily_revenue.sql").read_text(encoding="utf-8")
+    sql_path = tmp_path / "nothing_without_refunds.sql"
+    sql_path.write_text(
+        f"SELECT * FROM ({correct}) WHERE EXISTS (SELECT 1 FROM refunds)", encoding="utf-8"
+    )
+    contract = load_contract(EXAMPLE / "contract.yaml", sql_override=sql_path)
+
+    result = fuzz(contract, contract.sql_text)
+
+    assert result.witness is not None
+    assert result.witness.inputs == {"orders": [FORCED_ORDER], "refunds": []}
+    assert result.witness.output == []
+    assert (result.examples_run, result.discarded, result.shrink_runs) == (2, 0, 0)
+
+
+def test_forced_cases_empty_each_input_in_turn_with_the_inputs_that_reference_it(
+    tmp_path: Path,
+) -> None:
+    def table(grain: str, columns: dict[str, Any], parent: str | None = None) -> dict[str, Any]:
+        key = next(reversed(columns))
+        relationship = {
+            "columns": [key],
+            "references": {"input": parent, "columns": [key]},
+            "cardinality": "many_to_one",
+        }
+        return {
+            "path": f"{grain}.parquet",
+            "grain": [grain],
+            "columns": columns,
+            "relationships": [relationship] if parent else [],
+        }
+
+    rate = column("DOUBLE") | {"converts": {"unit_column": "currency", "to": "USD"}}
+    inputs = {
+        "regions": table("region_id", {"region_id": column("VARCHAR")}),
+        "stores": table(
+            "store_id", {"store_id": column("BIGINT"), "region_id": column("VARCHAR")}, "regions"
+        ),
+        "sales": table(
+            "sale_id",
+            {
+                "sale_id": column("VARCHAR"),
+                "amount": column("DOUBLE"),
+                "store_id": column("BIGINT"),
+            },
+            "stores",
+        ),
+        "rates": table("currency", {"rate": rate, "currency": column("VARCHAR")}),
+        "prices": table(
+            "price_id", {"price_id": column("VARCHAR"), "currency": column("VARCHAR")}, "rates"
+        ),
+    }
+
+    cases = forced_cases(contract_with(tmp_path, inputs))
+
+    assert sorted(tuple(len(case[name]) for name in inputs) for case in cases) == [
+        (0, 0, 0, 0, 0),
+        (0, 0, 0, 1, 1),
+        (1, 0, 0, 1, 1),
+        (1, 1, 0, 1, 1),
+        (1, 1, 1, 0, 0),
+        (1, 1, 1, 1, 0),
+    ]
+    rows = {name: row for case in cases for name in inputs for row in case[name]}
+    assert rows["sales"] == {"sale_id": "a", "amount": 1.0, "store_id": 1}
+    assert rows["rates"] == {"rate": 1.0, "currency": "USD"}
+    # On its own the price's currency would be "a"; it copies the key of its parent row.
+    assert rows["prices"] == {"price_id": "a", "currency": "USD"}
+
+
+def test_sql_that_fails_on_generated_data_is_a_counterexample(tmp_path: Path) -> None:
+    items = {
+        "path": "items.parquet",
+        "grain": ["item_id"],
+        "columns": {"item_id": column("VARCHAR")},
+    }
+    contract = contract_with(
+        tmp_path,
+        {"items": items},
+        sql="SELECT COUNT(CAST(item_id AS BIGINT)) + 1 AS n FROM items",
+        output_columns={"n": column("BIGINT")},
+    )
+
+    result = fuzz(contract, contract.sql_text)
+
+    assert result.witness is not None
+    assert result.witness.inputs == {"items": [{"item_id": "a"}]}
+    # Earlier cases ran the SQL and left their rows in the output table.
+    assert result.witness.output == []
+    errors = {failure.id: failure.error or "" for failure in result.witness.failures}
+    assert set(errors) == {"output_grain", "output_not_null", "output_types"}
+    for error in errors.values():
+        assert error.startswith("transformation SQL failed: Conversion Error")
+
+
+def test_rows_that_break_a_per_row_check_never_reach_the_sql(tmp_path: Path) -> None:
+    columns = {"item_id": column("VARCHAR"), "quantity": column("INTEGER")}
+    items = {
+        "path": "items.parquet",
+        "grain": ["item_id"],
+        "columns": columns,
+        "checks": [{"id": "quantity_positive", "sql": "quantity > 0 AND quantity < 100"}],
+    }
+    only_checked_rows = {
+        "id": "only_checked_rows",
+        "description": "No output row breaks the per-row check.",
+        "type": "assertion",
+        "sql": "SELECT COUNT(*) FROM __output__ WHERE quantity <= 0 OR quantity >= 100",
+        "expected": 0,
+    }
+    contract = contract_with(
+        tmp_path,
+        {"items": items},
+        sql="SELECT item_id, quantity FROM items",
+        output_columns=columns,
+        invariants=[only_checked_rows],
+    )
+
+    result = fuzz(contract, contract.sql_text)
+
+    assert result.passed
+    # The check is not one comparison, so the strategy still draws rows that break it.
+    assert min(values(generated(contract), "items", "quantity")) <= 0
+
+
+def test_transformation_that_is_not_one_select_is_refused(fanout: LoadedContract) -> None:
+    with pytest.raises(ContractError, match="must be a SELECT statement, found DELETE"):
+        fuzz(fanout, "DELETE FROM orders")
+
+
+def test_column_type_without_a_value_strategy_stops_the_fuzzer(tmp_path: Path) -> None:
+    items = {
+        "path": "items.parquet",
+        "grain": ["item_id"],
+        "columns": {"item_id": column("VARCHAR"), "ratio": column("FLOAT")},
+    }
+    contract = contract_with(tmp_path, {"items": items})
+
+    with pytest.raises(ContractError, match=r"inputs\.items\.columns\.ratio\.type: .*FLOAT"):
+        fuzz(contract, contract.sql_text)
+
+
+def test_generated_values_are_finite_and_within_bounds(tmp_path: Path) -> None:
+    databases = generated(contract_with(tmp_path, EVERY_TYPE), examples=100)
+    accounts = [row for database in databases for row in database["accounts"]]
+    assert len(accounts) > 100
+
+    def column_values(name: str) -> set[Any]:
+        return {account[name] for account in accounts}
+
+    def all_within(name: str, low: float, high: float) -> bool:
+        present = [value for value in column_values(name) if value is not None]
+        return all(math.isfinite(value) and low <= value <= high for value in present)
+
+    assert all_within("account_id", -1_000_000, 1_000_000)
+    assert all_within("visits", -1_000_000, 1_000_000)
+    assert all_within("score", -1e6, 1e6)
+    assert all_within("credit", -1e6, 1e6)
+    assert all_within("usd_rate", 1e-6, 100)
+    assert all_within("balance", Decimal("-9999.99"), Decimal("9999.99"))
+    assert all_within("fee", -1_000_000, 1_000_000)
+    assert {value.as_tuple().exponent for value in column_values("balance")} == {-2}
+    assert {value.as_tuple().exponent for value in column_values("fee")} == {-3}
+    assert all(type(value) is int for value in column_values("visits"))
+    assert all(
+        1 <= len(name) <= 6 and set(name) <= set("abcdefghij0123456789")
+        for name in column_values("name")
+    )
+    assert column_values("currency") == {"USD", "EUR", "BRL"}
+    assert column_values("opened") == {date(2026, 10, 1), date(2026, 10, 2), date(2026, 10, 3)}
+    assert column_values("seen_at") == {
+        None,
+        *(datetime(2026, 10, day, hour) for day in (1, 2, 3) for hour in (0, 12)),
+    }
+    assert column_values("active") == {True, False}
+    assert None in column_values("score")
+    for required in ("account_id", "name", "opened", "active", "visits", "balance", "usd_rate"):
+        assert None not in column_values(required)
+
+
+def test_generated_rows_keep_their_grain_and_their_parents(tmp_path: Path) -> None:
+    databases = generated(contract_with(tmp_path, EVERY_TYPE), examples=100)
+
+    for database in databases:
+        account_ids = [account["account_id"] for account in database["accounts"]]
+        transfer_ids = [transfer["transfer_id"] for transfer in database["transfers"]]
+        assert len(set(account_ids)) == len(account_ids) <= 15
+        assert len(set(transfer_ids)) == len(transfer_ids) <= 15
+        assert values([database], "transfers", "account_id") <= set(account_ids)
+    sizes = {len(database["accounts"]) for database in databases}
+    assert 0 in sizes and max(sizes) > 5
+    assert any(
+        len(database["transfers"]) > len(values([database], "transfers", "account_id")) > 1
+        for database in databases
+    )
