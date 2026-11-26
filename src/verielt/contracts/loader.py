@@ -231,6 +231,22 @@ def _tables(spec: DataProductContract) -> Iterator[tuple[str, OutputSpec]]:
     yield "output", spec.output
 
 
+def _input_names_distinct(spec: DataProductContract, source: Path) -> None:
+    first_use: dict[str, str] = {}
+    for name in spec.inputs:
+        if name.startswith("__"):
+            raise ContractError.at(
+                source, f"inputs.{name}", "names starting with __ are reserved for verielt's tables"
+            )
+        other = first_use.setdefault(name.lower(), name)
+        if other != name:
+            raise ContractError.at(
+                source,
+                f"inputs.{name}",
+                f"clashes with input {other!r}; DuckDB table names ignore case",
+            )
+
+
 def _column_types(spec: DataProductContract, source: Path) -> None:
     for field, table in _tables(spec):
         for name, column in table.columns.items():
@@ -368,6 +384,7 @@ def _row_preservation_inputs_exist(spec: DataProductContract, source: Path) -> N
 
 
 CONTRACT_RULES: tuple[Callable[[DataProductContract, Path], None], ...] = (
+    _input_names_distinct,
     _column_types,
     _grain_declared,
     _grain_columns_exist,

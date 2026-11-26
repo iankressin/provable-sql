@@ -160,6 +160,18 @@ LOAD_ERRORS = [
         id="non-identifier input name",
     ),
     pytest.param(
+        lambda c: c["inputs"].update(Orders=c["inputs"].pop("refunds")),
+        "inputs.Orders",
+        "clashes with input 'orders'",
+        id="input names differing only in case",
+    ),
+    pytest.param(
+        lambda c: c["inputs"].update(__refunds=c["inputs"].pop("refunds")),
+        "inputs.__refunds",
+        "names starting with __ are reserved",
+        id="input name starting with __",
+    ),
+    pytest.param(
         lambda c: column(c, "orders", "order_date").update(type=INJECTED_TYPE),
         "inputs.orders.columns.order_date.type",
         "unsupported type",
