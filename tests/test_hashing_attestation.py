@@ -1,6 +1,7 @@
 import hashlib
 import re
 import struct
+import uuid
 from collections.abc import Sequence
 from datetime import date
 from decimal import Decimal
@@ -14,6 +15,14 @@ import pytest
 from verielt.errors import VerieltError
 from verielt.runtime import compute_table_digest
 from verielt.runtime.hashing import read_parquet, table_digest
+from verielt.runtime.layout import (
+    ArtifactPaths,
+    new_staging_dir,
+    product_dir,
+    promote,
+    resolve_current,
+    resolve_target,
+)
 
 OLD_NULL_MARKER = "\x00NULL\x00"
 NOON_UTC_US = 1_793_448_000_000_000
@@ -305,3 +314,92 @@ def test_unreadable_file_raises(tmp_path: Path) -> None:
     for path in (not_parquet, tmp_path / "missing.parquet"):
         with pytest.raises(VerieltError, match="cannot read Parquet file"):
             compute_table_digest(path)
+
+
+def is_uuid4(text: str) -> bool:
+    parsed = uuid.UUID(text)
+    return parsed.version == 4 and str(parsed) == text
+
+
+def test_new_staging_dir_creates_a_uuid4_run_folder(tmp_path: Path) -> None:
+    folder = product_dir(tmp_path, "mart")
+
+    run_id, staging = new_staging_dir(folder)
+    other_id, _ = new_staging_dir(folder)
+
+    assert staging == tmp_path / "mart" / ".staging" / run_id
+    assert staging.is_dir()
+    assert is_uuid4(run_id)
+    assert other_id != run_id
+
+
+def test_promote_publishes_the_run_and_points_current_at_it(tmp_path: Path) -> None:
+    folder = product_dir(tmp_path, "mart")
+    first_id, first_staging = new_staging_dir(folder)
+    (first_staging / "mart.parquet").write_bytes(b"first")
+
+    first_run = promote(folder, first_id)
+
+    assert first_run == folder / "runs" / first_id
+    assert not first_staging.exists()
+    assert (first_run / "mart.parquet").read_bytes() == b"first"
+    assert (folder / "CURRENT").read_text(encoding="ascii").splitlines() == [first_id]
+    assert resolve_current(folder) == first_run
+
+    second_id, _ = new_staging_dir(folder)
+    second_run = promote(folder, second_id)
+
+    assert resolve_current(folder) == second_run
+    assert (first_run / "mart.parquet").read_bytes() == b"first"
+    assert sorted(path.name for path in folder.iterdir()) == [".staging", "CURRENT", "runs"]
+
+
+@pytest.mark.parametrize(
+    ("current", "message"),
+    [
+        (None, "cannot read the live run ID"),
+        ("", "empty"),
+        ("\n", "empty"),
+        ("{missing}\n", "not a published run"),
+        ("../.staging/{staged}\n", "not a published run"),
+    ],
+    ids=["missing", "empty", "blank line", "dangling", "outside runs"],
+)
+def test_resolve_current_raises(tmp_path: Path, current: str | None, message: str) -> None:
+    folder = product_dir(tmp_path, "mart")
+    staged_id, _ = new_staging_dir(folder)
+    (folder / "runs").mkdir()
+    if current is not None:
+        text = current.format(missing=uuid.uuid4(), staged=staged_id)
+        (folder / "CURRENT").write_text(text, encoding="ascii")
+
+    with pytest.raises(VerieltError, match=message):
+        resolve_current(folder)
+
+
+def test_resolve_target_finds_the_sidecar_next_to_an_explicit_data_file(tmp_path: Path) -> None:
+    data = tmp_path / "exports" / "daily.parquet"
+    evidence = tmp_path / "daily.evidence.json"
+
+    assert resolve_target(data, evidence) == ArtifactPaths(
+        data, tmp_path / "exports" / "daily.provenance.parquet", evidence
+    )
+
+
+def test_resolve_target_needs_evidence_for_a_data_file(tmp_path: Path) -> None:
+    with pytest.raises(VerieltError, match="evidence file is required"):
+        resolve_target(tmp_path / "daily.parquet", None)
+
+
+def test_resolve_target_reads_a_product_folder_through_current(tmp_path: Path) -> None:
+    folder = product_dir(tmp_path, "mart")
+    run_id, _ = new_staging_dir(folder)
+    run_dir = promote(folder, run_id)
+    evidence = tmp_path / "elsewhere.evidence.json"
+
+    assert resolve_target(folder, None) == ArtifactPaths(
+        run_dir / "mart.parquet",
+        run_dir / "mart.provenance.parquet",
+        run_dir / "mart.evidence.json",
+    )
+    assert resolve_target(folder, evidence).evidence == evidence
