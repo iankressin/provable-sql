@@ -8,17 +8,17 @@ import duckdb
 import pyarrow.parquet as pq
 import pytest
 import sqlglot
-from conftest import PRODUCT, PublishedProduct
+from conftest import FIXED_NOW, PRODUCT, PublishedProduct, make_data
 
 import verielt
 from verielt import check_sql, fuzz, load_contract
 from verielt.errors import KeyFileError, VerieltError
-from verielt.evidence import EvidencePayload, Product, load_evidence
+from verielt.evidence import EvidencePayload, FailedRun, Product, load_evidence
 from verielt.runtime import compute_table_digest
 from verielt.runtime.attestation import KeyInfo, load_public_key, verify_bundle_signature
 from verielt.runtime.engine import connect, load_tables, lock_down
 from verielt.runtime.layout import resolve_current
-from verielt.runtime.wap_runner import run_pipeline
+from verielt.runtime.wap_runner import RunResult, run_pipeline
 
 INVARIANT_IDS = [
     "inv_money_conservation",
@@ -31,13 +31,12 @@ INVARIANT_IDS = [
 ]
 
 
-def correct_sql(example_dir: Path) -> str:
-    return (example_dir / "models" / "mart_daily_revenue.sql").read_text(encoding="utf-8")
-
-
-def write_sql(example_dir: Path, name: str, sql: str) -> Path:
-    path = example_dir / "models" / name
-    path.write_text(sql, encoding="utf-8")
+def filtered_sql(example_dir: Path, name: str, where: str) -> Path:
+    """Writes the example's SQL with its output rows filtered, and returns its path."""
+    models = example_dir / "models"
+    correct = (models / "mart_daily_revenue.sql").read_text(encoding="utf-8")
+    path = models / name
+    path.write_text(f"SELECT * FROM ({correct}) WHERE {where}", encoding="utf-8")
     return path
 
 
@@ -65,10 +64,8 @@ def test_fuzz_failure_writes_nothing(
 ) -> None:
     publish_dir = tmp_path / "published"
     # Correct on the example data, which always has refunds; wrong on a database without any.
-    sql_path = write_sql(
-        example_dir,
-        "nothing_without_refunds.sql",
-        f"SELECT * FROM ({correct_sql(example_dir)}) WHERE EXISTS (SELECT 1 FROM refunds)",
+    sql_path = filtered_sql(
+        example_dir, "nothing_without_refunds.sql", "EXISTS (SELECT 1 FROM refunds)"
     )
 
     result = run_pipeline(contract_path, publish_dir, keys.private_path, sql_path=sql_path)
@@ -225,3 +222,107 @@ def test_published_output_equals_the_output_of_the_unmodified_sql(
 
 def rows(table: Any) -> list[dict[str, Any]]:
     return sorted(table.to_pylist(), key=lambda row: row["order_date"])
+
+
+def rerun(copy: PublishedProduct, **options: Any) -> RunResult:
+    return run_pipeline(
+        copy.contract_path, copy.publish_dir, copy.keys.private_path, now=FIXED_NOW, **options
+    )
+
+
+def published_files(copy: PublishedProduct) -> dict[str, bytes]:
+    """Every file a reader can reach: CURRENT and the run folders, not staging."""
+    files = sorted(path for path in copy.product_dir.rglob("*") if path.is_file())
+    return {
+        str(path.relative_to(copy.product_dir)): path.read_bytes()
+        for path in files
+        if path.relative_to(copy.product_dir).parts[0] != ".staging"
+    }
+
+
+def failed_run(result: RunResult) -> FailedRun:
+    assert result.status == "audit_failed"
+    assert result.run_dir is None and result.staging_dir is not None
+    assert result.staging_dir.name == result.run_id
+    assert result.evidence_path == result.staging_dir / "failed_evidence.json"
+    failed = FailedRun.model_validate_json(result.evidence_path.read_text(encoding="utf-8"))
+    assert (failed.run_id, failed.timestamp_utc) == (result.run_id, "2026-10-31T12:00:00Z")
+    assert (failed.stage, failed.error) == (result.stage, result.error)
+    assert (failed.input_checks, failed.runtime_invariants) == (
+        result.input_checks,
+        result.invariants,
+    )
+    return failed
+
+
+def staged_files(result: RunResult) -> list[str]:
+    assert result.staging_dir is not None
+    return sorted(path.name for path in result.staging_dir.iterdir())
+
+
+def failing_ids(checks: list[Any]) -> list[str]:
+    return [check.id for check in checks if not check.passed]
+
+
+def test_failed_input_check_stops_before_the_sql_and_publishes_nothing(
+    published_copy: PublishedProduct,
+) -> None:
+    before = published_files(published_copy)
+    make_data(published_copy.example_dir, break_assumption=True)
+
+    result = rerun(published_copy, run_fuzzer=False)
+
+    failed = failed_run(result)
+    assert failed.stage == "input_checks"
+    assert failing_ids(failed.input_checks) == ["refunds_within_order"]
+    assert failed.runtime_invariants == []
+    assert staged_files(result) == ["failed_evidence.json"]
+    assert published_files(published_copy) == before
+
+
+def test_sql_that_errors_on_the_real_data_fails_every_output_check(
+    published_copy: PublishedProduct,
+) -> None:
+    before = published_files(published_copy)
+    sql_path = filtered_sql(
+        published_copy.example_dir,
+        "errors_at_run_time.sql",
+        "CAST(CAST(order_date AS VARCHAR) AS INTEGER) > 0",
+    )
+
+    result = rerun(published_copy, sql_path=sql_path, run_fuzzer=False)
+
+    failed = failed_run(result)
+    assert failed.stage == "transformation"
+    assert failing_ids(failed.runtime_invariants) == INVARIANT_IDS[:-1]
+    assert all(
+        check.error is not None and "Conversion Error" in check.error
+        for check in failed.runtime_invariants
+    )
+    assert all(check.passed for check in failed.input_checks)
+    assert staged_files(result) == ["failed_evidence.json"]
+    assert published_files(published_copy) == before
+
+
+def test_failed_invariant_leaves_an_unsigned_record_in_staging(
+    published_copy: PublishedProduct,
+) -> None:
+    before = published_files(published_copy)
+    sql_path = filtered_sql(
+        published_copy.example_dir, "drops_a_day.sql", "order_date <> DATE '2026-10-01'"
+    )
+
+    result = rerun(published_copy, sql_path=sql_path, run_fuzzer=False)
+
+    failed = failed_run(result)
+    assert failed.stage == "invariants"
+    assert failing_ids(failed.runtime_invariants) == [
+        "inv_money_conservation",
+        "inv_reference_equivalence",
+    ]
+    assert staged_files(result) == [
+        "failed_evidence.json",
+        f"{PRODUCT}.parquet",
+        f"{PRODUCT}.provenance.parquet",
+    ]
+    assert published_files(published_copy) == before

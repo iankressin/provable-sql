@@ -11,11 +11,12 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from verielt.contracts import LoadedContract, load_contract
-from verielt.errors import VerieltError
+from verielt.errors import ContractError, VerieltError
 from verielt.evidence import (
     Artifacts,
     EvidencePayload,
     ExecutionEnv,
+    FailedRun,
     InputArtifact,
     OutputArtifact,
     Product,
@@ -30,12 +31,13 @@ from verielt.runtime.provenance import ProvenanceMode, ProvenanceResult, capture
 from verielt.static_analysis import check_sql
 from verielt.static_analysis.lineage import sql_fingerprints
 from verielt.verification import check_inputs, evaluate_invariants, fuzz
-from verielt.verification.invariants import OUTPUT_TABLE
+from verielt.verification.invariants import OUTPUT_TABLE, invariant_checks
 
 RunStatus = Literal["published", "blocked_static", "blocked_fuzz", "audit_failed"]
 AuditStage = Literal["input_checks", "transformation", "invariants", "provenance"]
 FailedStage = AuditStage | Literal["exception"]
 
+FAILED_EVIDENCE = "failed_evidence.json"
 _UTC_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 
@@ -65,10 +67,6 @@ class AuditOutcome:
     provenance: ProvenanceResult | None = None
     sidecar: ProvenanceArtifact | None = None
 
-    @property
-    def passed(self) -> bool:
-        return self.stage is None
-
 
 def run_pipeline(
     contract_path: Path,
@@ -96,12 +94,24 @@ def run_pipeline(
     run_id, staging = new_staging_dir(target)
     tables, inputs = read_inputs(loaded)
     outcome = audit(loaded, tables, staging)
+    if outcome.stage is not None:
+        failed = FailedRun(
+            schema_version="verielt-failed-run/v1",
+            run_id=run_id,
+            timestamp_utc=timestamp,
+            product=_product(loaded),
+            stage=outcome.stage,
+            input_checks=outcome.input_checks,
+            runtime_invariants=outcome.invariants,
+            error=None,
+        )
+        return _audit_failed(static, fuzz_result, staging, failed, outcome.provenance)
     if outcome.output is None or outcome.provenance is None or outcome.sidecar is None:
         raise RuntimeError("a passed audit has fingerprinted the output and the sidecar")
     payload = EvidencePayload(
         run_id=run_id,
         timestamp_utc=timestamp,
-        product=Product(name=product, version=loaded.spec.metadata.version),
+        product=_product(loaded),
         artifacts=_artifacts(loaded, inputs, outcome.output, outcome.sidecar),
         static_checks=static,
         fuzz_checks=_fuzz_summary(fuzz_result),
@@ -128,6 +138,30 @@ def run_pipeline(
     )
 
 
+def _audit_failed(
+    static: StaticCheckResult,
+    fuzz_result: FuzzResult | None,
+    staging: Path,
+    failed: FailedRun,
+    provenance: ProvenanceResult | None,
+) -> RunResult:
+    path = staging / FAILED_EVIDENCE
+    path.write_text(failed.model_dump_json(indent=2), encoding="utf-8")
+    return RunResult(
+        "audit_failed",
+        static,
+        fuzz_result,
+        run_id=failed.run_id,
+        staging_dir=staging,
+        input_checks=failed.input_checks,
+        invariants=failed.runtime_invariants,
+        provenance_mode=None if provenance is None else provenance.mode,
+        evidence_path=path,
+        stage=failed.stage,
+        error=failed.error,
+    )
+
+
 def read_inputs(loaded: LoadedContract) -> tuple[dict[str, pa.Table], dict[str, InputArtifact]]:
     """Reads each input once, so the table fingerprinted is the table the SQL queries."""
     tables = {name: read_parquet(loaded.input_path(name)) for name in loaded.spec.inputs}
@@ -146,23 +180,38 @@ def audit(
         lock_down(conn)
         load_tables(conn, input_tables)
         input_checks = check_inputs(conn, loaded)
-        run_into(conn, loaded.sql_text, OUTPUT_TABLE)
+        if not _all_passed(input_checks):
+            return AuditOutcome("input_checks", input_checks)
+        try:
+            run_into(conn, loaded.sql_text, OUTPUT_TABLE)
+        except (duckdb.Error, ContractError) as exc:
+            error = f"transformation SQL failed: {exc}"
+            failed = [check.fail(error) for check in invariant_checks(loaded)]
+            return AuditOutcome("transformation", input_checks, failed)
         row_count, digest = _write(fetch_arrow(conn, OUTPUT_TABLE), paths.data)
         output = OutputArtifact(
             path=paths.data.name, row_count=row_count, logical_digest_sha256=digest
         )
         invariants = evaluate_invariants(conn, loaded)
         provenance = capture_provenance(conn, loaded.sql_text, loaded)
-    invariants.append(provenance.check)
-    if provenance.table is None or not all(check.passed for check in [*input_checks, *invariants]):
-        raise NotImplementedError("recording a failed audit")
+    if provenance.table is None:
+        raise NotImplementedError("recording a failed provenance check")
     sidecar = ProvenanceArtifact(
         mode=provenance.mode,
         path=paths.provenance.name,
         logical_digest_sha256=_write(provenance.table, paths.provenance)[1],
         fallback_reason=provenance.fallback_reason,
     )
-    return AuditOutcome(None, input_checks, invariants, output, provenance, sidecar)
+    stage: AuditStage | None = None if _all_passed(invariants) else "invariants"
+    if stage is None and not provenance.check.passed:
+        raise NotImplementedError("recording a failed provenance check")
+    return AuditOutcome(
+        stage, input_checks, [*invariants, provenance.check], output, provenance, sidecar
+    )
+
+
+def _all_passed(checks: list[CheckResult]) -> bool:
+    return all(check.passed for check in checks)
 
 
 def _write(table: pa.Table, path: Path) -> tuple[int, str]:
@@ -186,6 +235,10 @@ def _artifacts(
         output=output,
         provenance=sidecar,
     )
+
+
+def _product(loaded: LoadedContract) -> Product:
+    return Product(name=loaded.spec.metadata.name, version=loaded.spec.metadata.version)
 
 
 def _fuzz_summary(result: FuzzResult | None) -> FuzzSummary | None:
