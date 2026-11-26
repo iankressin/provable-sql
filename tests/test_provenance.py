@@ -588,6 +588,23 @@ FALLBACKS = [
         "WITH c AS (SELECT order_id, upper(currency) FROM orders) SELECT * FROM c",
         id="star-over-unnamed-column",
     ),
+    *(
+        pytest.param(
+            name,
+            f"SELECT order_date, count(*) AS n FROM orders WHERE {where} GROUP BY order_date",
+            id=f"{name}-filter",
+        )
+        for name, where in [
+            ("random", "random() < 0.5 OR order_id = 'o2'"),
+            ("uuid", "uuid()::VARCHAR < '8' OR order_id = 'o2'"),
+            ("uuid", "gen_random_uuid()::VARCHAR < '8' OR order_id = 'o2'"),
+            ("now", "now() > TIMESTAMPTZ '2000-01-01'"),
+            ("current_date", "current_date > order_date"),
+            ("current_timestamp", "current_timestamp > TIMESTAMPTZ '2000-01-01'"),
+            ("ago", "CAST(order_date AS TIMESTAMPTZ) < ago(INTERVAL 1 DAY)"),
+            ("current_query", "length(current_query()) > 0"),
+        ]
+    ),
     pytest.param("PIVOT", f"WITH p AS ({PIVOT_FORM}) {COUNT_P}", id="pivot-in-cte"),
     pytest.param("PIVOT", f"SELECT count(*) AS n FROM ({PIVOT_FORM}) p", id="pivot-in-from"),
     pytest.param("UNPIVOT", f"WITH p AS ({UNPIVOT_FORM}) {COUNT_P}", id="unpivot-in-cte"),
@@ -738,6 +755,14 @@ def test_values_read_no_input_and_keep_duckdb_column_names(tmp_path: Path, sql: 
         "_prov_orders": ["o1"],
         "_prov_refunds": [],
     }
+
+
+def test_nextval_falls_back() -> None:
+    # No sequence can exist on a locked connection, so only the rewriter can see this query.
+    result = rewrite_for_provenance("SELECT nextval('s') AS id FROM orders", example_contract())
+
+    assert isinstance(result, Fallback)
+    assert "nextval" in result.reason
 
 
 def test_rewrite_leaves_no_star_but_count_star() -> None:

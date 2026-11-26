@@ -1,3 +1,4 @@
+import re
 import secrets
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -79,6 +80,9 @@ ALLOWED_NODES: tuple[type[exp.Expr], ...] = (
     exp.Filter,
 )
 FUNCTION_KINDS = frozenset({"scalar", "aggregate", "macro"})
+# DuckDB reads these keywords as calls to get_current_timestamp and its kin, which
+# duckdb_functions() does not list under these names.
+CLOCK_KEYWORDS = frozenset({"current_timestamp", "current_time", "localtimestamp", "localtime"})
 # Nodes a scope walk steps past without visiting: the aliases on CTEs and FROM subqueries.
 SCOPE_FRAME: tuple[type[exp.Expr], ...] = (exp.TableAlias, exp.Identifier)
 
@@ -208,6 +212,12 @@ def rewrite_for_provenance(
         for construct, found in UNSUPPORTED:
             if any(found(node) for statement in statements for node in statement.walk()):
                 raise Unsupported(construct)
+        # The output and the provenance query each draw their own value from such a function.
+        for statement in statements:
+            for node in statement.walk():
+                name = _function_name(node)
+                if name in _unstable_functions():
+                    raise Unsupported(f"{name}, whose value can change from one run to the next")
         tree = parse(sql)
         nodes = list(tree.walk())
         # The SQL cannot know this suffix, so no column it names or builds can take a list's
@@ -452,6 +462,50 @@ def _is_aggregate(node: exp.Expr) -> bool:
     # sqlglot leaves some DuckDB aggregates, such as fsum and product, as anonymous calls.
     kinds = _duckdb_functions().get(node.name.lower(), set())
     return isinstance(node, exp.Anonymous) and "aggregate" in kinds
+
+
+def _function_name(node: exp.Expr) -> str | None:
+    if isinstance(node, exp.Anonymous):
+        return node.name.lower()
+    if not isinstance(node, exp.Func):
+        return None
+    # sqlglot's class names differ from DuckDB's (Rand is random), so read the name DuckDB gets.
+    match = re.match(r"[A-Za-z_][A-Za-z0-9_]*", node.sql(dialect=DIALECT))
+    return match.group(0).lower() if match else None
+
+
+@cache
+def _unstable_functions() -> frozenset[str]:
+    """Names with no CONSISTENT overload, keywords that read the clock, and macros using them.
+
+    A name with any CONSISTENT overload stays: DuckDB marks + and date_trunc on TIMESTAMPTZ
+    CONSISTENT_WITHIN_QUERY only because they read the time zone, which both runs share.
+    """
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT lower(function_name), stability, lower(coalesce(macro_definition, '')) "
+            "FROM duckdb_functions()"
+        ).fetchall()
+    stabilities: dict[str, set[str | None]] = {}
+    macros: dict[str, str] = {}
+    for name, stability, definition in rows:
+        stabilities.setdefault(name, set()).add(stability)
+        if definition:
+            macros[name] = definition
+    consistent = {name for name, kinds in stabilities.items() if "CONSISTENT" in kinds}
+    unstable = {name for name, kinds in stabilities.items() if kinds - {None, "CONSISTENT"}}
+    unstable = (unstable - consistent) | CLOCK_KEYWORDS
+    # error() is VOLATILE because it raises, so a macro that calls it on bad input still
+    # gives one answer per input.
+    spreading = unstable - {"error"}
+    while found := {
+        name
+        for name, definition in macros.items()
+        if name not in spreading | consistent
+        and spreading & set(re.findall(r"[a-z_][a-z0-9_]*", definition))
+    }:
+        spreading |= found
+    return frozenset(unstable | spreading)
 
 
 @cache
