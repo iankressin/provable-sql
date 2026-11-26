@@ -1,19 +1,38 @@
+import base64
 import hashlib
+import json
 import re
+import stat
 import struct
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from pydantic import ValidationError
 
-from verielt.errors import VerieltError
-from verielt.runtime import compute_table_digest
+from verielt.errors import KeyFileError, VerieltError
+from verielt.evidence import (
+    EvidenceBundle,
+    EvidencePayload,
+    canonical_payload_bytes,
+    load_evidence,
+)
+from verielt.runtime import compute_table_digest, generate_keypair
+from verielt.runtime.attestation import (
+    KeyInfo,
+    key_id_for,
+    load_private_key,
+    load_public_key,
+    sign_payload,
+    verify_bundle_signature,
+)
 from verielt.runtime.hashing import read_parquet, table_digest
 from verielt.runtime.layout import (
     ArtifactPaths,
@@ -208,7 +227,7 @@ def length(data: bytes) -> bytes:
 
 
 def expected_digest(columns: list[tuple[str, str]], rows: list[list[bytes | None]]) -> str:
-    """Layer 3b and #26 written out by hand; columns and rows must already be in order."""
+    """Layer 3b and #26 written out by hand; columns must already be sorted by name."""
     header = count(len(columns)) + b"".join(
         length(name.encode()) + length(type_text.encode()) for name, type_text in columns
     )
@@ -403,3 +422,223 @@ def test_resolve_target_reads_a_product_folder_through_current(tmp_path: Path) -
         run_dir / "mart.evidence.json",
     )
     assert resolve_target(folder, evidence).evidence == evidence
+
+
+def payload_data() -> dict[str, Any]:
+    def digest(label: str) -> str:
+        return hashlib.sha256(label.encode()).hexdigest()
+
+    return {
+        "run_id": "0b8f5c1e-2d3a-4f6b-9c7d-1e2f3a4b5c6d",
+        "timestamp_utc": "2026-10-31T12:00:00Z",
+        "product": {"name": "mart_daily_revenue", "version": "1.0.0"},
+        "artifacts": {
+            "contract_sha256": digest("contract"),
+            "sql_raw_sha256": digest("sql"),
+            "sql_ast_canonical_sha256": digest("ast"),
+            "inputs": {"orders": {"row_count": 3, "logical_digest_sha256": digest("orders")}},
+            "output": {
+                "path": "mart_daily_revenue.parquet",
+                "row_count": 2,
+                "logical_digest_sha256": digest("output"),
+            },
+            "provenance": {
+                "mode": "tuple_level",
+                "path": "mart_daily_revenue.provenance.parquet",
+                "logical_digest_sha256": digest("provenance"),
+                "fallback_reason": None,
+            },
+        },
+        "static_checks": {"passed": True, "violations": []},
+        "fuzz_checks": {
+            "passed": True,
+            "engine": "hypothesis",
+            "engine_version": "6.100.0",
+            "seed": 42,
+            "num_cases": 50,
+            "examples_run": 50,
+            "discarded": 0,
+            "max_shrink_runs": 500,
+            "shrink_runs": 0,
+        },
+        "input_checks": [],
+        "runtime_invariants": [
+            {
+                "id": "inv_money_conservation",
+                "kind": "conservation",
+                "description": "Net revenue ≤ gross, in €",
+                "passed": True,
+                "lhs": 0.1 + 0.2,
+                "rhs": None,
+                "delta": None,
+                "tolerance": 0.01,
+                "observed": None,
+                "expected": None,
+                "error": None,
+            }
+        ],
+        "execution_env": {
+            "verielt_version": "0.1.0",
+            "duckdb_version": "2.0.1",
+            "sqlglot_version": "26.0.0",
+            "python_version": "3.13.0",
+            "threads": 1,
+            "git_commit": None,
+            "git_dirty": None,
+        },
+        "proofs": [],
+    }
+
+
+def sign(keys: KeyInfo) -> EvidenceBundle:
+    payload = EvidencePayload.model_validate(payload_data())
+    return sign_payload(payload, load_private_key(keys.private_path))
+
+
+def raw_payload(bundle: EvidenceBundle) -> dict[str, Any]:
+    return bundle.payload.model_dump(mode="json")
+
+
+def test_generate_keypair_writes_a_matching_key_pair(keys: KeyInfo) -> None:
+    private_key = load_private_key(keys.private_path)
+    public_key = load_public_key(keys.public_path)
+
+    assert keys.private_path.name == "producer.key"
+    assert keys.public_path.name == "producer.pub"
+    assert key_id_for(public_key) == keys.key_id
+    assert key_id_for(private_key.public_key()) == keys.key_id
+
+
+def test_private_key_file_has_mode_0600(keys: KeyInfo) -> None:
+    assert stat.S_IMODE(keys.private_path.stat().st_mode) == 0o600
+
+
+def test_generate_keypair_refuses_to_overwrite(keys: KeyInfo) -> None:
+    before = (keys.private_path.read_bytes(), keys.public_path.read_bytes())
+
+    with pytest.raises(KeyFileError, match="refusing to overwrite"):
+        generate_keypair(keys.private_path.parent)
+
+    assert (keys.private_path.read_bytes(), keys.public_path.read_bytes()) == before
+
+
+def test_key_id_is_stable_for_a_pem_with_crlf_line_endings(keys: KeyInfo, tmp_path: Path) -> None:
+    crlf = tmp_path / "crlf.pub"
+    crlf.write_bytes(keys.public_path.read_bytes().replace(b"\n", b"\r\n"))
+
+    assert crlf.read_bytes() != keys.public_path.read_bytes()
+    assert key_id_for(load_public_key(crlf)) == keys.key_id
+
+
+def test_signed_bundle_verifies(keys: KeyInfo) -> None:
+    bundle = sign(keys)
+
+    assert bundle.signature.key_id == keys.key_id
+    assert verify_bundle_signature(bundle, load_public_key(keys.public_path), raw_payload(bundle))
+
+
+def replace_field(field: str) -> Callable[[dict[str, Any]], None]:
+    def change(payload: dict[str, Any]) -> None:
+        payload[field] = "tampered"
+
+    return change
+
+
+def flip_invariant(payload: dict[str, Any]) -> None:
+    payload["runtime_invariants"][0]["passed"] = False
+
+
+def add_a_row(payload: dict[str, Any]) -> None:
+    payload["artifacts"]["output"]["row_count"] += 1
+
+
+def add_a_field(payload: dict[str, Any]) -> None:
+    payload["note"] = None
+
+
+def drop_a_field(payload: dict[str, Any]) -> None:
+    del payload["proofs"]
+
+
+PAYLOAD_CHANGES = [
+    *(pytest.param(replace_field(field), id=f"replace {field}") for field in payload_data()),
+    pytest.param(flip_invariant, id="flip an invariant"),
+    pytest.param(add_a_row, id="change the output row count"),
+    pytest.param(add_a_field, id="add a field"),
+    pytest.param(drop_a_field, id="drop a field"),
+]
+
+
+@pytest.mark.parametrize("change", PAYLOAD_CHANGES)
+def test_changed_payload_fails_verification(
+    keys: KeyInfo, change: Callable[[dict[str, Any]], None]
+) -> None:
+    bundle = sign(keys)
+    payload = raw_payload(bundle)
+
+    change(payload)
+
+    assert canonical_payload_bytes(payload) != canonical_payload_bytes(raw_payload(bundle))
+    assert not verify_bundle_signature(bundle, load_public_key(keys.public_path), payload)
+
+
+def test_changed_signature_fails_verification(keys: KeyInfo, other_keys: KeyInfo) -> None:
+    bundle = sign(keys)
+    flipped = bytearray(base64.b64decode(bundle.signature.signature_b64))
+    flipped[0] ^= 1
+    other_signature = sign(other_keys).signature.signature_b64
+
+    for signature_b64 in (base64.b64encode(flipped).decode(), other_signature, "not base64", ""):
+        forged = bundle.model_copy(
+            update={
+                "signature": bundle.signature.model_copy(update={"signature_b64": signature_b64})
+            }
+        )
+        assert not verify_bundle_signature(
+            forged, load_public_key(keys.public_path), raw_payload(bundle)
+        )
+
+
+def test_another_key_fails_verification(keys: KeyInfo, other_keys: KeyInfo) -> None:
+    bundle = sign(keys)
+
+    assert not verify_bundle_signature(
+        bundle, load_public_key(other_keys.public_path), raw_payload(bundle)
+    )
+
+
+def test_nan_in_the_payload_raises_before_signing(keys: KeyInfo) -> None:
+    data = payload_data()
+    data["runtime_invariants"][0]["lhs"] = float("nan")
+    with pytest.raises(ValidationError, match="finite number"):
+        EvidencePayload.model_validate(data)
+
+    payload = EvidencePayload.model_validate(payload_data())
+    payload.runtime_invariants[0].lhs = float("nan")
+    with pytest.raises(ValueError, match="not JSON compliant"):
+        sign_payload(payload, load_private_key(keys.private_path))
+
+
+def pydantic_json(bundle: EvidenceBundle) -> str:
+    return bundle.model_dump_json(indent=2)
+
+
+def stdlib_json(bundle: EvidenceBundle) -> str:
+    return json.dumps(bundle.model_dump(mode="json"), indent=2, ensure_ascii=False)
+
+
+@pytest.mark.parametrize("write", [pydantic_json, stdlib_json])
+def test_evidence_round_trips_through_a_file(
+    keys: KeyInfo, tmp_path: Path, write: Callable[[EvidenceBundle], str]
+) -> None:
+    bundle = sign(keys)
+    path = tmp_path / "mart_daily_revenue.evidence.json"
+    path.write_text(write(bundle), encoding="utf-8")
+
+    loaded, raw = load_evidence(path)
+
+    assert raw["execution_env"]["git_commit"] is None
+    assert raw["execution_env"]["git_dirty"] is None
+    assert raw["runtime_invariants"][0]["rhs"] is None
+    assert loaded == bundle
+    assert verify_bundle_signature(loaded, load_public_key(keys.public_path), raw)
