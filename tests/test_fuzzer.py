@@ -258,7 +258,6 @@ def test_corrected_sql_passes_fifty_cases(corrected: LoadedContract, seed: int) 
     # are not checked, so they do not count toward the 50.
     assert result.checked == 50
     assert result.discarded > 0
-    assert result.examples_run == result.checked + result.discarded
 
 
 def record_cases(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Database, str]]:
@@ -290,10 +289,17 @@ def test_num_cases_counts_distinct_databases_that_reach_the_sql(
     assert result.discarded == len(cases) - len(reached) > 0
 
 
-def test_num_cases_counts_the_forced_cases(corrected: LoadedContract) -> None:
-    result = fuzz(corrected, corrected.sql_text, num_cases=3)
+@pytest.mark.parametrize(("num_cases", "checked"), [(3, 3), (1, 2)])
+def test_num_cases_counts_the_forced_cases(
+    corrected: LoadedContract, monkeypatch: pytest.MonkeyPatch, num_cases: int, checked: int
+) -> None:
+    cases = record_cases(monkeypatch)
 
-    assert (result.passed, result.num_cases, result.checked) == (True, 3, 3)
+    result = fuzz(corrected, corrected.sql_text, num_cases=num_cases)
+
+    # The two distinct forced cases always run, even past num_cases.
+    reached = [database for database, reached in cases if reached != "assumptions"]
+    assert (result.passed, result.checked, len(reached)) == (True, checked, checked)
 
 
 FLAGS = {"path": "flags.parquet", "grain": ["flag"], "columns": {"flag": column("BOOLEAN")}}

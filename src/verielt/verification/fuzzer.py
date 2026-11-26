@@ -92,14 +92,13 @@ class _Search:
         return bool(case.failures)
 
     def condition(self, database: Database) -> bool:
-        failed = self.fails(database)
         # Hypothesis counts repeats and discards toward max_examples, so the search counts
         # checked databases and stops itself. Marking repeats invalid with assume would give a
         # database two answers, and find raises FlakyFailure when shrinking re-runs a case and
         # gets the other one.
         if not (self.failed or self.errored) and self.checked >= self.num_cases:
             raise _Enough
-        return failed
+        return self.fails(database)
 
 
 def fuzz(
@@ -117,7 +116,7 @@ def fuzz(
         search = _Search(run_case, num_cases, max_shrink_runs)
         forced = (database for database in forced_cases(contract) if search.fails(database))
         example = next(forced, None)
-        if example is None and search.checked < num_cases:
+        if example is None:
             example = _find(strategy, search, seed)
         witness = None if example is None else _witness(conn, contract, run_case(example))
     return FuzzResult(
