@@ -1,13 +1,16 @@
 import importlib.util
 import shutil
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
-from verielt import generate_keypair, write_policy
+from verielt import generate_keypair, run_pipeline, write_policy
 from verielt.runtime.attestation import KeyInfo
+from verielt.runtime.layout import ArtifactPaths, run_artifacts
+from verielt.runtime.wap_runner import RunResult
 
 FIXED_NOW = datetime(2026, 10, 31, 12, 0, tzinfo=UTC)
 EXAMPLE_SOURCE = Path(__file__).resolve().parents[1] / "examples" / "ecommerce_revenue"
@@ -58,3 +61,68 @@ def policy_path(tmp_path: Path, contract_path: Path, keys: KeyInfo) -> Path:
 @pytest.fixture
 def fixed_now() -> datetime:
     return FIXED_NOW
+
+
+PRODUCT = "mart_daily_revenue"
+
+
+@dataclass(frozen=True)
+class PublishedProduct:
+    """An example copy, its key pair and one published run, all under root."""
+
+    root: Path
+    # Its paths name the session's folder, even in a copy; the properties name root's.
+    result: RunResult
+    key_id: str
+
+    @property
+    def example_dir(self) -> Path:
+        return self.root / "ecommerce_revenue"
+
+    @property
+    def contract_path(self) -> Path:
+        return self.example_dir / "contract.yaml"
+
+    @property
+    def keys(self) -> KeyInfo:
+        return KeyInfo(
+            self.key_id, self.root / "keys" / "producer.key", self.root / "keys" / "producer.pub"
+        )
+
+    @property
+    def publish_dir(self) -> Path:
+        return self.root / "publish"
+
+    @property
+    def product_dir(self) -> Path:
+        return self.publish_dir / PRODUCT
+
+    @property
+    def run_dir(self) -> Path:
+        assert self.result.run_id is not None
+        return self.product_dir / "runs" / self.result.run_id
+
+    @property
+    def artifacts(self) -> ArtifactPaths:
+        return run_artifacts(self.run_dir, PRODUCT)
+
+
+@pytest.fixture(scope="session")
+def published(tmp_path_factory: pytest.TempPathFactory) -> PublishedProduct:
+    root = tmp_path_factory.mktemp("published")
+    example = root / "ecommerce_revenue"
+    shutil.copytree(EXAMPLE_SOURCE, example, ignore=shutil.ignore_patterns("data", "__pycache__"))
+    make_data(example)
+    keys = generate_keypair(root / "keys")
+    result = run_pipeline(
+        example / "contract.yaml", root / "publish", keys.private_path, now=FIXED_NOW
+    )
+    assert result.status == "published", result
+    return PublishedProduct(root, result, keys.key_id)
+
+
+@pytest.fixture
+def published_copy(tmp_path: Path, published: PublishedProduct) -> PublishedProduct:
+    root = tmp_path / "published_copy"
+    shutil.copytree(published.root, root)
+    return PublishedProduct(root, published.result, published.key_id)
