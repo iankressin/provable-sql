@@ -9,6 +9,7 @@ from typing import Literal
 import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from verielt.contracts import LoadedContract, load_contract
 from verielt.errors import ContractError, VerieltError
@@ -26,7 +27,13 @@ from verielt.results import CheckResult, FuzzResult, FuzzSummary, StaticCheckRes
 from verielt.runtime.attestation import load_private_key, sign_payload
 from verielt.runtime.engine import connect, fetch_arrow, load_tables, lock_down, run_into
 from verielt.runtime.hashing import compute_table_digest, read_parquet, table_digest
-from verielt.runtime.layout import new_staging_dir, product_dir, promote, run_artifacts
+from verielt.runtime.layout import (
+    ArtifactPaths,
+    new_staging_dir,
+    product_dir,
+    promote,
+    run_artifacts,
+)
 from verielt.runtime.provenance import ProvenanceMode, ProvenanceResult, capture_provenance
 from verielt.static_analysis import check_sql
 from verielt.static_analysis.lineage import sql_fingerprints
@@ -89,77 +96,113 @@ def run_pipeline(
     if fuzz_result is not None and not fuzz_result.passed:
         return RunResult("blocked_fuzz", static, fuzz_result)
 
-    product = loaded.spec.metadata.name
-    target = product_dir(Path(publish_dir), product)
+    target = product_dir(Path(publish_dir), loaded.spec.metadata.name)
     run_id, staging = new_staging_dir(target)
-    tables, inputs = read_inputs(loaded)
-    outcome = audit(loaded, tables, staging)
+    run = _StagedRun(loaded, static, fuzz_result, run_id, staging, timestamp)
+    try:
+        tables, inputs = read_inputs(loaded)
+        outcome = audit(loaded, tables, staging)
+        if outcome.stage is None:
+            run.sign(outcome, inputs, private_key)
+    except Exception as exc:  # fail closed: a crash after staging starts is a failed audit
+        return run.failed("exception", error=f"{type(exc).__name__}: {exc}")
     if outcome.stage is not None:
-        failed = FailedRun(
-            schema_version="verielt-failed-run/v1",
-            run_id=run_id,
-            timestamp_utc=timestamp,
-            product=_product(loaded),
-            stage=outcome.stage,
+        return run.failed(outcome.stage, outcome=outcome)
+    return run.published(promote(target, run_id), outcome)
+
+
+@dataclass(frozen=True)
+class _StagedRun:
+    loaded: LoadedContract
+    static: StaticCheckResult
+    fuzz: FuzzResult | None
+    run_id: str
+    staging: Path
+    timestamp: str
+
+    @property
+    def product(self) -> Product:
+        metadata = self.loaded.spec.metadata
+        return Product(name=metadata.name, version=metadata.version)
+
+    def sign(
+        self,
+        outcome: AuditOutcome,
+        inputs: dict[str, InputArtifact],
+        private_key: Ed25519PrivateKey,
+    ) -> None:
+        if outcome.output is None or outcome.sidecar is None:
+            raise RuntimeError("a passed audit has fingerprinted the output and the sidecar")
+        sql_raw, sql_canonical = sql_fingerprints(self.loaded.sql_bytes)
+        payload = EvidencePayload(
+            run_id=self.run_id,
+            timestamp_utc=self.timestamp,
+            product=self.product,
+            artifacts=Artifacts(
+                contract_sha256=self.loaded.fingerprint,
+                sql_raw_sha256=sql_raw,
+                sql_ast_canonical_sha256=sql_canonical,
+                inputs=inputs,
+                output=outcome.output,
+                provenance=outcome.sidecar,
+            ),
+            static_checks=self.static,
+            fuzz_checks=_fuzz_summary(self.fuzz),
             input_checks=outcome.input_checks,
             runtime_invariants=outcome.invariants,
-            error=None,
+            execution_env=_execution_env(),
+            proofs=[],
         )
-        return _audit_failed(static, fuzz_result, staging, failed, outcome.provenance)
-    if outcome.output is None or outcome.provenance is None or outcome.sidecar is None:
-        raise RuntimeError("a passed audit has fingerprinted the output and the sidecar")
-    payload = EvidencePayload(
-        run_id=run_id,
-        timestamp_utc=timestamp,
-        product=_product(loaded),
-        artifacts=_artifacts(loaded, inputs, outcome.output, outcome.sidecar),
-        static_checks=static,
-        fuzz_checks=_fuzz_summary(fuzz_result),
-        input_checks=outcome.input_checks,
-        runtime_invariants=outcome.invariants,
-        execution_env=_execution_env(),
-        proofs=[],
-    )
-    evidence_path = run_artifacts(staging, product).evidence
-    evidence_path.write_text(
-        sign_payload(payload, private_key).model_dump_json(indent=2), encoding="utf-8"
-    )
-    run_dir = promote(target, run_id)
-    return RunResult(
-        "published",
-        static,
-        fuzz_result,
-        run_id=run_id,
-        run_dir=run_dir,
-        input_checks=outcome.input_checks,
-        invariants=outcome.invariants,
-        provenance_mode=outcome.provenance.mode,
-        evidence_path=run_artifacts(run_dir, product).evidence,
-    )
+        bundle = sign_payload(payload, private_key)
+        self._paths(self.staging).evidence.write_text(
+            bundle.model_dump_json(indent=2), encoding="utf-8"
+        )
 
+    def failed(
+        self, stage: FailedStage, *, outcome: AuditOutcome | None = None, error: str | None = None
+    ) -> RunResult:
+        record = FailedRun(
+            schema_version="verielt-failed-run/v1",
+            run_id=self.run_id,
+            timestamp_utc=self.timestamp,
+            product=self.product,
+            stage=stage,
+            input_checks=[] if outcome is None else outcome.input_checks,
+            runtime_invariants=[] if outcome is None else outcome.invariants,
+            error=error,
+        )
+        path = self.staging / FAILED_EVIDENCE
+        path.write_text(record.model_dump_json(indent=2), encoding="utf-8")
+        provenance = None if outcome is None else outcome.provenance
+        return RunResult(
+            "audit_failed",
+            self.static,
+            self.fuzz,
+            run_id=self.run_id,
+            staging_dir=self.staging,
+            input_checks=record.input_checks,
+            invariants=record.runtime_invariants,
+            provenance_mode=None if provenance is None else provenance.mode,
+            evidence_path=path,
+            stage=stage,
+            error=error,
+        )
 
-def _audit_failed(
-    static: StaticCheckResult,
-    fuzz_result: FuzzResult | None,
-    staging: Path,
-    failed: FailedRun,
-    provenance: ProvenanceResult | None,
-) -> RunResult:
-    path = staging / FAILED_EVIDENCE
-    path.write_text(failed.model_dump_json(indent=2), encoding="utf-8")
-    return RunResult(
-        "audit_failed",
-        static,
-        fuzz_result,
-        run_id=failed.run_id,
-        staging_dir=staging,
-        input_checks=failed.input_checks,
-        invariants=failed.runtime_invariants,
-        provenance_mode=None if provenance is None else provenance.mode,
-        evidence_path=path,
-        stage=failed.stage,
-        error=failed.error,
-    )
+    def published(self, run_dir: Path, outcome: AuditOutcome) -> RunResult:
+        return RunResult(
+            "published",
+            self.static,
+            self.fuzz,
+            run_id=self.run_id,
+            run_dir=run_dir,
+            input_checks=outcome.input_checks,
+            invariants=outcome.invariants,
+            provenance_mode=None if outcome.provenance is None else outcome.provenance.mode,
+            evidence_path=self._paths(run_dir).evidence,
+        )
+
+    def _paths(self, folder: Path) -> ArtifactPaths:
+        return run_artifacts(folder, self.loaded.spec.metadata.name)
 
 
 def read_inputs(loaded: LoadedContract) -> tuple[dict[str, pa.Table], dict[str, InputArtifact]]:
@@ -220,27 +263,6 @@ def _write(table: pa.Table, path: Path) -> tuple[int, str]:
     pq.write_table(table, path)
     # The fingerprint describes the file a consumer reads, not the table in memory.
     return compute_table_digest(path)
-
-
-def _artifacts(
-    loaded: LoadedContract,
-    inputs: dict[str, InputArtifact],
-    output: OutputArtifact,
-    sidecar: ProvenanceArtifact,
-) -> Artifacts:
-    sql_raw, sql_canonical = sql_fingerprints(loaded.sql_bytes)
-    return Artifacts(
-        contract_sha256=loaded.fingerprint,
-        sql_raw_sha256=sql_raw,
-        sql_ast_canonical_sha256=sql_canonical,
-        inputs=inputs,
-        output=output,
-        provenance=sidecar,
-    )
-
-
-def _product(loaded: LoadedContract) -> Product:
-    return Product(name=loaded.spec.metadata.name, version=loaded.spec.metadata.version)
 
 
 def _fuzz_summary(result: FuzzResult | None) -> FuzzSummary | None:

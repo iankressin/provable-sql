@@ -352,3 +352,35 @@ def test_failed_provenance_check_fails_the_audit(
     sidecar = [f"{PRODUCT}.provenance.parquet"] if keep_table else []
     assert staged_files(result) == ["failed_evidence.json", f"{PRODUCT}.parquet", *sidecar]
     assert published_files(published_copy) == before
+
+
+def test_check_that_raises_gives_audit_failed_not_a_publish(
+    published_copy: PublishedProduct, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def raises(conn: duckdb.DuckDBPyConnection, loaded: LoadedContract) -> list[Any]:
+        raise RuntimeError("the check crashed")
+
+    before = published_files(published_copy)
+    monkeypatch.setattr(wap_runner, "evaluate_invariants", raises)
+
+    result = rerun(published_copy, run_fuzzer=False)
+
+    failed = failed_run(result)
+    assert (failed.stage, failed.error) == ("exception", "RuntimeError: the check crashed")
+    assert staged_files(result) == ["failed_evidence.json", f"{PRODUCT}.parquet"]
+    assert published_files(published_copy) == before
+
+
+def test_unreadable_input_gives_audit_failed(published_copy: PublishedProduct) -> None:
+    before = published_files(published_copy)
+    orders = published_copy.example_dir / "data" / "raw" / "orders.parquet"
+    orders.write_text("not parquet", encoding="utf-8")
+
+    result = rerun(published_copy, run_fuzzer=False)
+
+    failed = failed_run(result)
+    assert failed.stage == "exception"
+    assert failed.error is not None
+    assert failed.error.startswith(f"VerieltError: {orders}: cannot read Parquet file")
+    assert staged_files(result) == ["failed_evidence.json"]
+    assert published_files(published_copy) == before
