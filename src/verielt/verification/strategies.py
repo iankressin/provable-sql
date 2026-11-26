@@ -2,10 +2,13 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
-from decimal import Decimal
-from typing import Any, Literal
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
+from functools import partial
+from typing import Any, Literal, Self
 
+import sqlglot
 from hypothesis import strategies as st
+from sqlglot import exp
 
 from verielt.contracts import LoadedContract, TableSpec
 from verielt.errors import ContractError
@@ -24,6 +27,52 @@ MAX_ROWS = 15
 DATES = [date(2026, 10, 1), date(2026, 10, 2), date(2026, 10, 3)]
 TIMESTAMPS = [datetime(day.year, day.month, day.day, hour) for day in DATES for hour in (0, 12)]
 TYPE = re.compile(r"(?P<name>[^(]+)(\((?P<parameters>[0-9, ]+)\))?")
+INFINITY = Decimal("Infinity")
+NO_VALUES = "its per-row checks leave no value the fuzzer can generate"
+
+
+@dataclass(frozen=True)
+class Interval:
+    low: Decimal = -INFINITY
+    high: Decimal = INFINITY
+    low_open: bool = False
+    high_open: bool = False
+
+    def within(self, other: Self) -> Self:
+        low, low_open = max((self.low, self.low_open), (other.low, other.low_open))
+        high, high_closed = min((self.high, not self.high_open), (other.high, not other.high_open))
+        return type(self)(low, high, low_open, not high_closed)
+
+    def contains(self, value: float) -> bool:
+        number = Decimal(value)
+        above = number > self.low or (number == self.low and not self.low_open)
+        below = number < self.high or (number == self.high and not self.high_open)
+        return above and below
+
+    def multiples(self, quantum: Decimal) -> range:
+        low = (self.low / quantum).to_integral_value(ROUND_CEILING)
+        high = (self.high / quantum).to_integral_value(ROUND_FLOOR)
+        if self.low_open and low * quantum == self.low:
+            low += 1
+        if self.high_open and high * quantum == self.high:
+            high -= 1
+        return range(int(low), int(high) + 1)
+
+
+EVERY_NUMBER = Interval()
+# A per-row check of the form `column > 5` narrows the column to the values that pass it.
+NARROWINGS: Mapping[type, Callable[[Decimal], Interval]] = {
+    exp.GT: lambda number: Interval(low=number, low_open=True),
+    exp.GTE: lambda number: Interval(low=number),
+    exp.LT: lambda number: Interval(high=number, high_open=True),
+    exp.LTE: lambda number: Interval(high=number),
+}
+MIRRORED: Mapping[type, type] = {
+    exp.GT: exp.LT,
+    exp.GTE: exp.LTE,
+    exp.LT: exp.GT,
+    exp.LTE: exp.GTE,
+}
 
 
 @dataclass(frozen=True)
@@ -32,36 +81,65 @@ class Domain:
     forced: Any
 
 
-def _decimal(precision: int, scale: int) -> Domain:
-    bound = min(Decimal(10) ** 6, Decimal(10) ** (precision - scale) - Decimal(10) ** -scale)
-    values = st.decimals(-bound, bound, places=scale, allow_nan=False, allow_infinity=False)
-    return Domain(values, min(Decimal(1), bound))
+def _double(outer: Interval, pool: Sequence[float], checked: Interval) -> Domain:
+    allowed = outer.within(checked)
+    if allowed.low > allowed.high or (
+        allowed.low == allowed.high and (allowed.low_open or allowed.high_open)
+    ):
+        raise ContractError(NO_VALUES)
+    in_pool = [value for value in pool if allowed.contains(value)]
+    floats = st.floats(
+        float(allowed.low),
+        float(allowed.high),
+        exclude_min=allowed.low_open,
+        exclude_max=allowed.high_open,
+        allow_nan=False,
+        allow_infinity=False,
+    )
+    pooled = [st.sampled_from(in_pool)] if in_pool else []
+    return Domain(st.one_of(*pooled, floats), 1.0)
 
 
-def _integer() -> Domain:
-    return Domain(st.integers(-1_000_000, 1_000_000), 1)
+def _decimal(checked: Interval, precision: int, scale: int) -> Domain:
+    quantum = Decimal(10) ** -scale
+    bound = min(Decimal(10) ** 6, Decimal(10) ** (precision - scale) - quantum)
+    grid = Interval(-bound, bound).within(checked).multiples(quantum)
+    if not grid:
+        raise ContractError(NO_VALUES)
+    decimals = st.decimals(
+        grid[0] * quantum, grid[-1] * quantum, places=scale, allow_nan=False, allow_infinity=False
+    )
+    return Domain(decimals, min(Decimal(1), bound))
 
 
-# Each simple value comes first, so a witness shrinks to 0.0, a rate of 1.0 or USD.
+def _integer(checked: Interval) -> Domain:
+    whole = Interval(Decimal(-1_000_000), Decimal(1_000_000)).within(checked).multiples(Decimal(1))
+    if not whole:
+        raise ContractError(NO_VALUES)
+    return Domain(st.integers(whole[0], whole[-1]), 1)
+
+
+def _fixed(values: st.SearchStrategy[Any], forced: Any) -> Callable[[Interval], Domain]:
+    return lambda _checked: Domain(values, forced)
+
+
 DOMAINS: Mapping[tuple[str, Role], Callable[..., Domain]] = {
-    ("DOUBLE", None): lambda: Domain(
-        st.floats(-1e6, 1e6, allow_nan=False, allow_infinity=False)
-        | st.sampled_from([0.0, -0.01, 1e-9, 1e6]),
-        1.0,
+    ("DOUBLE", None): partial(
+        _double, Interval(Decimal(-1_000_000), Decimal(1_000_000)), [0.0, -0.01, 1e-9, 1e6]
     ),
-    ("DOUBLE", "rate"): lambda: Domain(
-        st.sampled_from([1.0, 1e-6, 100.0]) | st.floats(1e-6, 100), 1.0
+    ("DOUBLE", "rate"): partial(
+        _double, Interval(Decimal("1e-6"), Decimal(100)), [1.0, 1e-6, 100.0]
     ),
     ("DECIMAL", None): _decimal,
     ("INTEGER", None): _integer,
     ("BIGINT", None): _integer,
-    ("VARCHAR", None): lambda: Domain(
+    ("VARCHAR", None): _fixed(
         st.text(alphabet="abcdefghij0123456789", min_size=1, max_size=6), "a"
     ),
-    ("VARCHAR", "unit"): lambda: Domain(st.sampled_from(["USD", "EUR", "BRL"]), "USD"),
-    ("DATE", None): lambda: Domain(st.sampled_from(DATES), DATES[0]),
-    ("TIMESTAMP", None): lambda: Domain(st.sampled_from(TIMESTAMPS), TIMESTAMPS[0]),
-    ("BOOLEAN", None): lambda: Domain(st.booleans(), True),
+    ("VARCHAR", "unit"): _fixed(st.sampled_from(["USD", "EUR", "BRL"]), "USD"),
+    ("DATE", None): _fixed(st.sampled_from(DATES), DATES[0]),
+    ("TIMESTAMP", None): _fixed(st.sampled_from(TIMESTAMPS), TIMESTAMPS[0]),
+    ("BOOLEAN", None): _fixed(st.booleans(), True),
 }
 
 
@@ -82,12 +160,17 @@ def database_strategy(contract: LoadedContract) -> st.SearchStrategy[Database]:
 
 def input_domains(contract: LoadedContract) -> dict[str, dict[str, Domain]]:
     return {
-        name: {column: _domain(name, table, column) for column in table.columns}
+        name: {
+            column: _domain(name, table, column, checked.get(column, EVERY_NUMBER))
+            for column in table.columns
+        }
         for name, table in contract.spec.inputs.items()
+        for checked in [_checked_intervals(name, table)]
     }
 
 
-def _domain(input_name: str, table: TableSpec, column: str) -> Domain:
+def _domain(input_name: str, table: TableSpec, column: str, checked: Interval) -> Domain:
+    field = f"inputs.{input_name}.columns.{column}"
     normalized = normalize_type(table.columns[column].type or "")
     parsed = TYPE.fullmatch(normalized)
     name = parsed["name"] if parsed else normalized
@@ -95,11 +178,47 @@ def _domain(input_name: str, table: TableSpec, column: str) -> Domain:
     if domain is None:
         supported = ", ".join(sorted({type_name for type_name, _ in DOMAINS}))
         raise ContractError(
-            f"inputs.{input_name}.columns.{column}.type: the fuzzer cannot generate "
-            f"{normalized} values; it supports {supported}"
+            f"{field}.type: the fuzzer cannot generate {normalized} values; it supports {supported}"
         )
-    parameters = parsed["parameters"] if parsed else None
-    return domain(*(int(parameter) for parameter in (parameters or "").split(",") if parameter))
+    parameters = (parsed["parameters"] or "") if parsed else ""
+    try:
+        return domain(
+            checked, *(int(parameter) for parameter in parameters.split(",") if parameter)
+        )
+    except ContractError as exc:
+        raise ContractError(f"{field}: {exc}") from exc
+
+
+def _checked_intervals(input_name: str, table: TableSpec) -> dict[str, Interval]:
+    declared = {column.lower(): column for column in table.columns}
+    intervals: dict[str, Interval] = {}
+    for check in table.checks:
+        try:
+            comparison = sqlglot.parse_one(check.sql, read="duckdb").unnest()
+        except sqlglot.errors.SqlglotError:
+            continue
+        kind = type(comparison)
+        if kind not in NARROWINGS:
+            continue
+        column, number = comparison.this.unnest(), comparison.expression.unnest()
+        if isinstance(number, exp.Column):
+            column, number, kind = number, column, MIRRORED[kind]
+        name = _column_name(column, input_name, declared)
+        if name is None or not number.is_number:
+            continue
+        narrowed = NARROWINGS[kind](Decimal(number.to_py()))
+        intervals[name] = intervals.get(name, EVERY_NUMBER).within(narrowed)
+    return intervals
+
+
+def _column_name(
+    column: exp.Expression, input_name: str, declared: Mapping[str, str]
+) -> str | None:
+    if not isinstance(column, exp.Column) or column.db or column.catalog:
+        return None
+    if column.table and column.table.lower() != input_name.lower():
+        return None
+    return declared.get(column.name.lower())
 
 
 def _role(table: TableSpec, column: str) -> Role:

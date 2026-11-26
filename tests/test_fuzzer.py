@@ -1,17 +1,72 @@
 import os
 import time
+from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 import pytest
+import yaml
+from hypothesis import HealthCheck, Phase, given, seed, settings
 
 from verielt import load_contract
 from verielt.contracts import LoadedContract
+from verielt.errors import ContractError
 from verielt.verification import fuzz
+from verielt.verification.strategies import Database, database_strategy
+
+EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "ecommerce_revenue"
 
 
-@pytest.fixture
-def fanout(example_dir: Path, contract_path: Path) -> LoadedContract:
-    return load_contract(contract_path, sql_override=example_dir / "models" / "buggy_fanout.sql")
+def example_contract(sql_name: str) -> LoadedContract:
+    return load_contract(EXAMPLE / "contract.yaml", sql_override=EXAMPLE / "models" / sql_name)
+
+
+def contract_with(tmp_path: Path, inputs: dict[str, Any]) -> LoadedContract:
+    (tmp_path / "model.sql").write_text("SELECT 1 AS n", encoding="utf-8")
+    contract = {
+        "apiVersion": "verielt/v1",
+        "kind": "DataProductContract",
+        "metadata": {"name": "test", "version": "1", "owner": "tests"},
+        "inputs": inputs,
+        "transformation": {"dialect": "duckdb", "sql_path": "model.sql"},
+        "output": {"grain": ["n"], "columns": {"n": {"type": "INTEGER", "nullable": False}}},
+        "invariants": [],
+    }
+    path = tmp_path / "contract.yaml"
+    path.write_text(yaml.safe_dump(contract, sort_keys=False), encoding="utf-8")
+    return load_contract(path)
+
+
+def column(type_name: str, nullable: bool = False) -> dict[str, Any]:
+    return {"type": type_name, "nullable": nullable}
+
+
+def generated(contract: LoadedContract, examples: int = 60) -> list[Database]:
+    databases: list[Database] = []
+
+    @seed(0)
+    @settings(
+        max_examples=examples,
+        database=None,
+        deadline=None,
+        phases=[Phase.generate],
+        suppress_health_check=list(HealthCheck),
+    )
+    @given(database_strategy(contract))
+    def collect(database: Database) -> None:
+        databases.append(database)
+
+    collect()
+    return databases
+
+
+def values(databases: list[Database], table: str, name: str) -> set[Any]:
+    return {row[name] for database in databases for row in database[table]}
+
+
+@pytest.fixture(scope="module")
+def fanout() -> LoadedContract:
+    return example_contract("buggy_fanout.sql")
 
 
 def test_fanout_sql_fails_with_a_witness_of_at_most_four_rows(fanout: LoadedContract) -> None:
@@ -35,3 +90,61 @@ def test_fanout_witness_appears_in_under_two_seconds(fanout: LoadedContract) -> 
 
     assert not result.passed
     assert elapsed < 2
+
+
+def test_generated_values_pass_the_simple_per_row_checks(fanout: LoadedContract) -> None:
+    databases = generated(fanout)
+
+    assert min(values(databases, "orders", "gross_amount")) >= 0
+    assert min(values(databases, "orders", "fx_rate")) > 0
+    assert min(values(databases, "refunds", "refund_amount")) > 0
+
+
+def test_simple_per_row_checks_narrow_each_numeric_type(tmp_path: Path) -> None:
+    items = {
+        "path": "items.parquet",
+        "grain": ["item_id"],
+        "columns": {
+            "item_id": column("VARCHAR"),
+            "quantity": column("INTEGER"),
+            "price": column("DECIMAL(6, 2)"),
+            "discount": column("DOUBLE"),
+            "weight": column("DOUBLE"),
+        },
+        "checks": [
+            {"id": "quantity_positive", "sql": "quantity > 0"},
+            {"id": "quantity_small", "sql": "3 >= quantity"},
+            {"id": "price_positive", "sql": "0 < price"},
+            {"id": "price_cents", "sql": "items.price < 0.05"},
+            {"id": "discount_floor", "sql": "(discount >= -0.5)"},
+            {"id": "discount_negative", "sql": "discount < 0"},
+            {"id": "weight_or_quantity", "sql": "weight > 1 OR quantity > 1"},
+        ],
+    }
+
+    databases = generated(contract_with(tmp_path, {"items": items}), examples=100)
+
+    cents = {Decimal("0.01"), Decimal("0.02"), Decimal("0.03"), Decimal("0.04")}
+    assert values(databases, "items", "quantity") == {1, 2, 3}
+    assert values(databases, "items", "price") == cents
+    discounts = values(databases, "items", "discount")
+    assert min(discounts) >= -0.5
+    assert max(discounts) < 0
+    # A check that is not one comparison narrows nothing; evaluation drops its rows instead.
+    assert min(values(databases, "items", "weight")) <= 1
+
+
+def test_checks_that_leave_no_value_stop_the_fuzzer_before_it_starts(tmp_path: Path) -> None:
+    items = {
+        "path": "items.parquet",
+        "grain": ["item_id"],
+        "columns": {"item_id": column("VARCHAR"), "quantity": column("INTEGER")},
+        "checks": [
+            {"id": "above_five", "sql": "quantity > 5"},
+            {"id": "below_six", "sql": "quantity < 6"},
+        ],
+    }
+    contract = contract_with(tmp_path, {"items": items})
+
+    with pytest.raises(ContractError, match=r"inputs\.items\.columns\.quantity: .*no value"):
+        fuzz(contract, contract.sql_text)
