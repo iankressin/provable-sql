@@ -493,6 +493,11 @@ def test_natural_join_of_different_inputs_stays_tuple_level(tmp_path: Path) -> N
 
 SET_OPERANDS = "SELECT order_id FROM orders UNION ALL SELECT order_id FROM refunds"
 BY_DATE = "SELECT order_date, count(*) AS n FROM c GROUP BY order_date"
+COUNT_P = "SELECT count(*) AS n FROM p"
+PIVOT_FORM = "SELECT * FROM orders PIVOT (sum(gross_amount) FOR currency IN ('USD', 'EUR'))"
+PIVOT_STATEMENT = "PIVOT orders ON currency USING sum(gross_amount)"
+UNPIVOT_FORM = "SELECT * FROM orders UNPIVOT (amount FOR measure IN (gross_amount, fx_rate))"
+UNPIVOT_STATEMENT = "UNPIVOT orders ON gross_amount, fx_rate INTO NAME measure VALUE amount"
 # any_value(o) keeps one order's whole row, list column included, under the date's group.
 ONE_ORDER_PER_DATE = "y AS (SELECT order_date, any_value(o) AS r FROM orders o GROUP BY order_date)"
 FALLBACKS = [
@@ -583,10 +588,26 @@ FALLBACKS = [
         "WITH c AS (SELECT order_id, upper(currency) FROM orders) SELECT * FROM c",
         id="star-over-unnamed-column",
     ),
+    pytest.param("PIVOT", f"WITH p AS ({PIVOT_FORM}) {COUNT_P}", id="pivot-in-cte"),
+    pytest.param("PIVOT", f"SELECT count(*) AS n FROM ({PIVOT_FORM}) p", id="pivot-in-from"),
+    pytest.param("UNPIVOT", f"WITH p AS ({UNPIVOT_FORM}) {COUNT_P}", id="unpivot-in-cte"),
+    pytest.param("UNPIVOT", f"SELECT count(*) AS n FROM ({UNPIVOT_FORM}) p", id="unpivot-in-from"),
+    pytest.param("UNPIVOT", UNPIVOT_STATEMENT, id="unpivot-statement"),
     pytest.param(
-        "a star over a column with no name",
-        "SELECT * FROM (VALUES (1)) v, orders",
-        id="star-over-unnamed-values",
+        "UNPIVOT", f"WITH p AS ({UNPIVOT_STATEMENT}) {COUNT_P}", id="unpivot-statement-in-cte"
+    ),
+    pytest.param(
+        "UNPIVOT",
+        f"SELECT count(*) AS n FROM ({UNPIVOT_STATEMENT}) p",
+        id="unpivot-statement-in-from",
+    ),
+    pytest.param("SUMMARIZE", f"WITH p AS (SUMMARIZE orders) {COUNT_P}", id="summarize-in-cte"),
+    pytest.param(
+        "SUMMARIZE", "SELECT count(*) AS n FROM (SUMMARIZE orders) p", id="summarize-in-from"
+    ),
+    pytest.param("DESCRIBE", f"WITH p AS (DESCRIBE orders) {COUNT_P}", id="describe-in-cte"),
+    pytest.param(
+        "DESCRIBE", "SELECT count(*) AS n FROM (DESCRIBE orders) p", id="describe-in-from"
     ),
     pytest.param(
         "DISTINCT with GROUP BY",
@@ -681,6 +702,42 @@ def test_unsupported_construct_falls_back_to_table_level(construct: str, sql: st
     assert result.table is not None
     assert result.table.to_pydict() == {"input": ["orders", "refunds"]}
     assert result.check.passed, result.check
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        PIVOT_STATEMENT,
+        f"WITH p AS ({PIVOT_STATEMENT}) {COUNT_P}",
+        f"SELECT count(*) AS n FROM ({PIVOT_STATEMENT}) p",
+    ],
+)
+def test_pivot_statement_falls_back_wherever_it_sits(sql: str) -> None:
+    # DuckDB runs a PIVOT statement as several statements, so it is never contract SQL; the
+    # rewriter must still not trace through one.
+    result = rewrite_for_provenance(sql, example_contract())
+
+    assert isinstance(result, Fallback)
+    assert "PIVOT" in result.reason
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "WITH v(x) AS (VALUES (1, 2)) SELECT o.order_id, v.x, v.col1 FROM orders o, v",
+        "SELECT * FROM (VALUES (1)) v, orders",
+    ],
+)
+def test_values_read_no_input_and_keep_duckdb_column_names(tmp_path: Path, sql: str) -> None:
+    _, result = capture(contract_for(tmp_path, sql, {"order_id": "VARCHAR"}))
+
+    assert result.mode == "tuple_level", result.fallback_reason
+    assert result.check.passed, result.check
+    assert sidecar(result, "order_id")["o1"] == {
+        "order_id": "o1",
+        "_prov_orders": ["o1"],
+        "_prov_refunds": [],
+    }
 
 
 def test_rewrite_leaves_no_star_but_count_star() -> None:

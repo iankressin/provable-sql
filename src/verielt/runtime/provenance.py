@@ -6,6 +6,7 @@ from typing import Final, Literal
 
 import duckdb
 import pyarrow as pa
+import sqlglot
 from sqlglot import exp
 from sqlglot.optimizer.scope import Scope
 
@@ -78,6 +79,8 @@ ALLOWED_NODES: tuple[type[exp.Expr], ...] = (
     exp.Filter,
 )
 FUNCTION_KINDS = frozenset({"scalar", "aggregate", "macro"})
+# Nodes a scope walk steps past without visiting: the aliases on CTEs and FROM subqueries.
+SCOPE_FRAME: tuple[type[exp.Expr], ...] = (exp.TableAlias, exp.Identifier)
 
 
 class Unsupported(Exception):
@@ -201,18 +204,26 @@ def rewrite_for_provenance(
     if input_columns is None:
         input_columns = {name: list(table.columns) for name, table in inputs.items()}
     try:
+        statements = [statement for statement in sqlglot.parse(sql, read=DIALECT) if statement]
+        for construct, found in UNSUPPORTED:
+            if any(found(node) for statement in statements for node in statement.walk()):
+                raise Unsupported(construct)
         tree = parse(sql)
         nodes = list(tree.walk())
-        for construct, found in UNSUPPORTED:
-            if any(found(node) for node in nodes):
-                raise Unsupported(construct)
         # The SQL cannot know this suffix, so no column it names or builds can take a list's
         # place. DuckDB binds a repeated name to its first column without an error.
         token = _run_token()
         columns = {name: f"{prov_column(name)}_{token}" for name in inputs}
         _name_unaliased_subqueries(tree, token)
-        outputs: dict[Scope, _ScopeOutput] = {}
         views = scope_views(tree)
+        checked: set[int] = set()
+        for view in views:
+            checked |= _checked_nodes(view)
+        # A body sqlglot cannot scope, such as SUMMARIZE in a CTE, is in no scope's walk.
+        for node in nodes:
+            if id(node) not in checked and not isinstance(node, SCOPE_FRAME):
+                raise Unsupported(node.key.upper())
+        outputs: dict[Scope, _ScopeOutput] = {}
         for view in views:
             outputs[view.scope] = _instrument(view, outputs, inputs, input_columns, columns)
         traced = outputs[views[-1].scope].inputs
@@ -246,14 +257,10 @@ def _instrument(
     columns: Mapping[str, str],
 ) -> _ScopeOutput:
     select = view.scope.expression
-    if view.scope.is_subquery:
-        raise Unsupported("a subquery outside FROM")
     if isinstance(select, exp.Values):
         # VALUES rows come from constants, so they read no input.
-        return _ScopeOutput((), _alias_columns(select.args.get("alias")) or None)
-    if not isinstance(select, exp.Select):
-        raise Unsupported(select.key.upper())
-    _reject_unlisted_nodes(view)
+        return _ScopeOutput((), _values_columns(select))
+    assert isinstance(select, exp.Select), "_checked_nodes lets only SELECT and VALUES through"
     _expand_stars(view, select, outputs, inputs, input_columns)
     names = [projection.alias_or_name for projection in select.expressions]
     aggregated = _aggregates(view)
@@ -286,14 +293,21 @@ def _instrument(
     return _ScopeOutput(traced, names if all(names) else None)
 
 
-def _reject_unlisted_nodes(view: ScopeView) -> None:
+def _checked_nodes(view: ScopeView) -> set[int]:
+    """Raise unless the scope holds only nodes the rewrite understands; return their ids."""
+    scope = view.scope
+    if scope.is_subquery:
+        raise Unsupported("a subquery outside FROM")
+    if not isinstance(scope.expression, exp.Select | exp.Values):
+        raise Unsupported(scope.expression.key.upper())
     # DuckDB reads a bare table or CTE alias as the whole row, list column included.
     aliases: set[str] = set()
-    scope: Scope | None = view.scope
-    while scope is not None:
-        aliases |= {alias.lower() for alias in scope.selected_sources}
-        scope = scope.parent
-    for node in view.scope.walk():
+    enclosing: Scope | None = scope
+    while enclosing is not None:
+        aliases |= {alias.lower() for alias in enclosing.selected_sources}
+        enclosing = enclosing.parent
+    checked: set[int] = set()
+    for node in scope.walk():
         if isinstance(node, exp.Column) and not node.table and node.name.lower() in aliases:
             raise Unsupported("a table or CTE alias used as a value")
         if isinstance(node, exp.Anonymous):
@@ -303,6 +317,14 @@ def _reject_unlisted_nodes(view: ScopeView) -> None:
             isinstance(node, exp.UDTF) and not isinstance(node, exp.Values)
         ):
             raise Unsupported(node.key.upper())
+        checked.add(id(node))
+    return checked
+
+
+def _values_columns(values: exp.Values) -> list[str]:
+    first = values.expressions[0] if values.expressions else None
+    width = len(first.expressions) if isinstance(first, exp.Tuple) else 1
+    return _renamed([f"col{index}" for index in range(width)], values.args.get("alias"))
 
 
 def _expand_stars(
