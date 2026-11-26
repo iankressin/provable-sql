@@ -1,6 +1,6 @@
 import re
 import secrets
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache
 from typing import Final, Literal
@@ -16,7 +16,7 @@ from verielt.errors import ContractError
 from verielt.results import CheckResult
 from verielt.runtime.engine import column_types, connect, fetch_arrow, quote_identifier, run_into
 from verielt.static_analysis.lineage import DIALECT, ScopeView, parse, scope_views
-from verielt.verification.input_checks import Check, CheckError, Outcome, count_check
+from verielt.verification.input_checks import Check, CheckError, Outcome, count_check, one_value
 from verielt.verification.invariants import OUTPUT_TABLE
 
 ProvenanceMode = Literal["tuple_level", "table_level_fallback"]
@@ -191,6 +191,7 @@ def capture_provenance(
         _unmatched_keys_sql(grain),
     )
     try:
+        _require_grain_values(conn, contract, rewritten.columns)
         run_into(conn, rewritten.sql, PROV_TABLE)
         _require_list_columns_last(conn, list(rewritten.columns.values()))
         run_into(conn, _sidecar_sql(grain, inputs, rewritten.columns), PROV_TABLE)
@@ -530,6 +531,22 @@ def _fallback_check(conn: duckdb.DuckDBPyConnection) -> CheckResult:
         lambda _: Outcome(passed=True),
     )
     return check.run(conn)
+
+
+def _require_grain_values(
+    conn: duckdb.DuckDBPyConnection, contract: LoadedContract, traced: Iterable[str]
+) -> None:
+    # A NULL grain gives a NULL source ID, which list_distinct drops from a merged list.
+    for name in traced:
+        grain = contract.spec.inputs[name].grain or []
+        nulls = " OR ".join(f"{quote_identifier(column)} IS NULL" for column in grain)
+        count = one_value(conn, f"SELECT COUNT(*) FROM {quote_identifier(name)} WHERE {nulls}")
+        if count:
+            rows = "1 row" if count == 1 else f"{count} rows"
+            raise CheckError(
+                f"input {name} has {rows} with NULL in its grain ({', '.join(grain)}); "
+                "a NULL grain gives no source ID"
+            )
 
 
 def _require_list_columns_last(conn: duckdb.DuckDBPyConnection, names: Sequence[str]) -> None:

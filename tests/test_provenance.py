@@ -358,6 +358,59 @@ def test_rewritten_query_that_errors_fails_the_check() -> None:
     assert "no_such_column" in result.check.error
 
 
+NULL_ID_ORDER = {**ORDERS[1], "order_id": None}
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT order_date, count(*) AS n FROM orders GROUP BY order_date",
+        "SELECT order_id, order_date FROM orders",
+    ],
+)
+def test_null_in_a_traced_input_grain_fails_the_check(tmp_path: Path, sql: str) -> None:
+    contract = contract_for(tmp_path, sql, {"order_date": "DATE"})
+    _, result = capture(contract, {"orders": [*ORDERS, NULL_ID_ORDER], "refunds": REFUNDS})
+
+    assert result.table is None
+    assert not result.check.passed
+    assert result.check.error == (
+        "input orders has 1 row with NULL in its grain (order_id); a NULL grain gives no source ID"
+    )
+
+
+def test_null_in_one_part_of_a_multi_column_grain_fails_the_check(tmp_path: Path) -> None:
+    lines = {
+        "path": "lines.parquet",
+        "grain": ["order_id", "line_no"],
+        "columns": {
+            "order_id": {"type": "VARCHAR", "nullable": False},
+            "line_no": {"type": "INTEGER", "nullable": False},
+        },
+    }
+    sql = "SELECT order_id, count(*) AS n FROM lines GROUP BY order_id"
+    contract = contract_for(tmp_path, sql, {"order_id": "VARCHAR"}, {"lines": lines})
+    rows = [
+        {"order_id": "a", "line_no": 1},
+        {"order_id": "a", "line_no": None},
+        {"order_id": None, "line_no": 2},
+    ]
+    _, result = capture(contract, {"lines": rows})
+
+    assert not result.check.passed
+    assert result.check.error is not None
+    assert "input lines has 2 rows with NULL in its grain (order_id, line_no)" in result.check.error
+
+
+def test_null_grain_in_an_input_the_query_does_not_read_is_fine(tmp_path: Path) -> None:
+    sql = "SELECT order_date, count(*) AS n FROM orders GROUP BY order_date"
+    contract = contract_for(tmp_path, sql, {"order_date": "DATE"})
+    refunds = [*REFUNDS, {"refund_id": None, "order_id": "o2", "refund_amount": 1.0}]
+    _, result = capture(contract, {"orders": ORDERS, "refunds": refunds})
+
+    assert result.check.passed, result.check
+
+
 def test_self_join_merges_both_sides_into_one_list(tmp_path: Path) -> None:
     sql = """
 SELECT a.order_id, b.order_id AS earlier_order
