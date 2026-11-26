@@ -499,41 +499,59 @@ by the same row's `currency`), or unknown (fits anything).
 | `AVG(x)` | that of `x` | non-additive |
 | `MIN(x)`, `MAX(x)` | that of `x` | unknown |
 | `COUNT(...)` | unknown | additive |
-| `COALESCE`, `CASE` | the shared unit of the branches; SEM002 if they differ | additive only if every branch is |
+| `COALESCE`, `CASE`, `IF` | the shared unit of the branches; SEM002 if they differ | additive only if every branch is |
 | `CAST(x AS ...)` | that of `x` | that of `x` |
 | anything else | unknown | unknown |
+
+Where not every part is additive, the result is non-additive if any part is,
+else semi-additive if any part is, else unknown.
 
 A column whose unit varies by `currency` becomes fixed inside a scope whose
 `WHERE` has `currency = '<literal>'` as a top-level `AND` term. Two varying
 units are equal only when they vary by the same column of the same table
-alias.
+alias. A unit that varies by row leaves a CTE or subquery varying by the name
+the unit column is projected as, so an outer scope can group by that name.
 
 **Rules.** Each finding is a
 `SemanticViolation(rule_id, severity, message, sql_snippet)`.
-`StaticCheckResult.passed` is false if any ERROR exists.
+`StaticCheckResult.passed` is false if any ERROR exists. Identical findings
+are reported once.
 
 | Rule | Severity | Fires when |
 | --- | --- | --- |
-| `SEM000_CHECKER_ERROR` | ERROR | SQLGlot cannot parse the SQL, or a rule raises an exception. |
+| `SEM000_CHECKER_ERROR` | ERROR | SQLGlot cannot parse the SQL, the SQL is not exactly one query, or a rule raises an exception. |
 | `SEM001_NON_ADDITIVE_AGG` | ERROR | `SUM` over a non-additive or semi-additive expression; `AVG` over a non-additive one. |
 | `SEM002_UNIT_MISMATCH` | ERROR | Per the table above, or an output column's known unit differs from the contract's. |
 | `SEM003_UNSAFE_JOIN_FANOUT` | ERROR | See below. Off when `allow_fanout: true`. |
-| `SEM004_CROSS_JOIN` | ERROR | `CROSS JOIN`, a join without `ON`/`USING`, or a comma join whose `WHERE` has no equality between the two sides. |
-| `SEM005_OUTPUT_SCHEMA_MISMATCH` | ERROR | The outer `SELECT`'s column names differ from `output.columns` (compared as sets). Types are checked at runtime, where DuckDB knows them. |
+| `SEM004_CROSS_JOIN` | ERROR | `CROSS JOIN`, a join without `ON`/`USING`, or a comma join whose `WHERE` has no equality between the two sides. So `NATURAL JOIN` and `FROM t, UNNEST(...)` fire too. |
+| `SEM005_OUTPUT_SCHEMA_MISMATCH` | ERROR | The outer `SELECT`'s column names differ from `output.columns` (compared as sets, ignoring case). Types are checked at runtime, where DuckDB knows them. That check compares exact names. |
 | `SEM006_UNKNOWN_INPUT` | ERROR | The query reads a table that is neither a contract input nor one of its own CTEs. |
 | `SEM007_MIXED_UNIT_AGG` | ERROR | `SUM` or `AVG` over an expression whose unit varies by row, unless the same scope groups by that unit column. Off when `allow_mixed_units: true`. |
 
 **SEM003, narrowed.** For each join the checker works out the grain of each
 side: a contract input's declared grain; for a CTE or subquery with
-`GROUP BY k`, the columns `k`; for `SELECT DISTINCT`, all its columns;
-otherwise unknown. If side B's equality join keys do not cover B's grain, or
-B's grain is unknown, each row of side A can appear more than once. SEM003
-fires only if the query then applies something that repetition inflates:
-`SUM`, `AVG` or non-distinct `COUNT` over a column of A, or `COUNT(*)`. `MIN`,
-`MAX` and `COUNT(DISTINCT ...)` are safe. When no aggregation follows, the
-runtime output-grain check catches the repeated rows. Under `first-draft.md`'s
-wording, joining orders to refunds and summing only `refund_amount` would fire;
-under this rule it does not, because each refund still appears once.
+`GROUP BY k`, the columns `k`, if it projects them all; for `SELECT DISTINCT`,
+all its columns; for a CTE or subquery that reads one source and has no join,
+`GROUP BY`, `DISTINCT`, `UNNEST`, `PIVOT` or aggregate outside a window, that
+source's grain under its projected names, if every grain column is projected
+as a plain column; otherwise unknown. An unknown grain is never covered. At
+each join the checker tests both directions. The left side's rows repeat if
+the right side's equality keys do not cover the right side's grain. The right
+side's rows repeat if the left side's keys do not cover the left side's grain.
+The left side's grain is its first source's grain until a join repeats the
+left side, and unknown after that. Its keys are that first source's columns
+in the equalities. SEM003 fires only if the query then applies something that
+repetition inflates: `SUM`, `AVG` or non-distinct `COUNT` over a column of the
+repeated side, or `COUNT(*)`. `MIN`, `MAX`, `COUNT(DISTINCT ...)`,
+`SUM(DISTINCT ...)` and `AVG(DISTINCT ...)` are safe. A scope that does not
+group, use `DISTINCT` or aggregate outside a window passes the repetition on
+to every column it projects from the repeated side. So `SUM`, `AVG` or
+non-distinct `COUNT` over such a column in any later scope, or `COUNT(*)` over
+a source that has one, also fires SEM003 and points at the join. When no
+aggregation follows, the runtime output-grain check catches the repeated rows.
+Under `first-draft.md`'s wording, joining orders to refunds and summing only
+`refund_amount` would fire; under this rule it does not, because each refund
+still appears once.
 
 ### Layer 2b: Invariants and fuzzer (`verification/`)
 
@@ -1325,7 +1343,7 @@ closed" rule requires.
 *   **Proposed Changes**: Package `verielt` 0.1.0, `requires-python >= 3.12`,
     built with hatchling from `src/`, with `src/verielt/templates/*.j2`
     included as package data. Runtime dependencies: `duckdb>=1.1`,
-    `sqlglot>=25.0`, `pydantic>=2.8`, `pyyaml>=6.0`, `pyarrow>=17.0`,
+    `sqlglot>=30`, `pydantic>=2.8`, `pyyaml>=6.0`, `pyarrow>=17.0`,
     `cryptography>=43.0`, `hypothesis>=6.100`, `typer>=0.12`, `rich>=13.0`,
     `jinja2>=3.1`. Hypothesis is a runtime dependency, not a dev one, because
     `check` and `run` use it. Dev group: `pytest`, `ruff`, `mypy`,
@@ -1557,8 +1575,8 @@ closed" rule requires.
 #### 15. `./src/verielt/static_analysis/lineage.py` (Create)
 
 *   **Type / Scope**: SQL parsing helpers.
-*   **Proposed Changes**: `parse(sql) -> exp.Expression` (its parse error
-    becomes SEM000 in the checker);
+*   **Proposed Changes**: `parse(sql) -> exp.Query`, which raises unless the
+    text is exactly one query (the checker turns the error into SEM000);
     `sql_fingerprints(sql_bytes) -> tuple[str, str]` (raw: SHA-256 of the
     bytes as read; canonical: from the UTF-8 text);
     `referenced_tables(tree) -> set[str]`, excluding CTE names; and scope
@@ -1582,13 +1600,18 @@ closed" rule requires.
 #### 17. `./src/verielt/static_analysis/semantic_checker.py` (Create)
 
 *   **Type / Scope**: Static rule engine.
-*   **Proposed Changes**: `check_sql(contract, sql) -> StaticCheckResult`.
+*   **Proposed Changes**:
+    `check_sql(contract: DataProductContract, sql) -> StaticCheckResult`.
     Builds the environment from contract inputs, walks scopes from inner to
     outer, and runs SEM001–SEM007 as defined in Layer 2a, honouring
     `allow_fanout` and `allow_mixed_units`. Each rule runs inside a guard that
-    turns an exception into a SEM000 finding with the exception text. In a
-    chain of joins, each join's right side is checked as side B for SEM003,
-    and every column from the sources joined before it counts as side A.
+    turns an exception into a SEM000 finding with the exception text. It
+    lowercases identifiers and contract names, since DuckDB ignores case. In a
+    chain of joins, each join is checked in both directions for SEM003, with
+    the sources joined before it as the left side. A comma join takes its keys
+    from equalities in `WHERE`. `GROUP BY` keys match projections by expression
+    or position, and `GROUP BY ALL` takes every projection without an
+    aggregate. `ROLLUP`, `CUBE` and `GROUPING SETS` give an unknown grain.
 
 #### 18. `./src/verielt/verification/__init__.py` (Create)
 
