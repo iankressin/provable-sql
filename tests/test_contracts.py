@@ -274,9 +274,7 @@ def test_odcs_type_conflict_fails(contract_path: Path) -> None:
 def test_odcs_unknown_column_fails(contract_path: Path) -> None:
     edit_yaml(contract_path, lambda c: column(c, "refunds", "refund_note").update(unit="USD"))
 
-    expect_contract_error(
-        contract_path, "inputs.refunds.columns.refund_note", "not a column in"
-    )
+    expect_contract_error(contract_path, "inputs.refunds.columns.refund_note", "not a column in")
 
 
 def test_odcs_unknown_logical_type_fails(example_dir: Path, contract_path: Path) -> None:

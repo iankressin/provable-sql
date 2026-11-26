@@ -28,9 +28,7 @@ make_data = _load_make_data()
 @pytest.fixture
 def example_dir(tmp_path: Path) -> Path:
     target = tmp_path / "ecommerce_revenue"
-    shutil.copytree(
-        EXAMPLE_SOURCE, target, ignore=shutil.ignore_patterns("data", "__pycache__")
-    )
+    shutil.copytree(EXAMPLE_SOURCE, target, ignore=shutil.ignore_patterns("data", "__pycache__"))
     make_data(target)
     return target
 
