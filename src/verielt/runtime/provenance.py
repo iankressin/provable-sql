@@ -360,12 +360,7 @@ def _source_columns(
         if isinstance(cte, exp.CTE):
             names = _renamed(names, cte.args.get("alias"))
     else:
-        name = _input_named(source, inputs)
-        if name is None:
-            raise Unsupported(
-                f"reading {source.sql(dialect=DIALECT)}, which is not a contract input"
-            )
-        names = list(input_columns[name])
+        names = list(input_columns[_input_of(source, inputs)])
     return _renamed(names, node.args.get("alias"))
 
 
@@ -388,19 +383,18 @@ def _source_inputs(
 ) -> tuple[str, ...]:
     if isinstance(source, Scope):
         return outputs[source].inputs
-    name = _input_named(source, inputs)
-    if name is None:
-        raise Unsupported(f"reading {source.sql(dialect=DIALECT)}, which is not a contract input")
+    name = _input_of(source, inputs)
     source.replace(_scan(source, columns[name], inputs[name].grain or []))
     return (name,)
 
 
-def _input_named(table: exp.Table, inputs: Mapping[str, TableSpec]) -> str | None:
-    if not isinstance(table.this, exp.Identifier):
-        return None
-    if (table.catalog.lower(), table.db.lower()) not in INPUT_QUALIFIERS:
-        return None
-    return next((name for name in inputs if name.lower() == table.name.lower()), None)
+def _input_of(table: exp.Table, inputs: Mapping[str, TableSpec]) -> str:
+    qualifiers = (table.catalog.lower(), table.db.lower())
+    if isinstance(table.this, exp.Identifier) and qualifiers in INPUT_QUALIFIERS:
+        for name in inputs:
+            if name.lower() == table.name.lower():
+                return name
+    raise Unsupported(f"reading {table.sql(dialect=DIALECT)}, which is not a contract input")
 
 
 def _scan(table: exp.Table, column: str, grain: Sequence[str]) -> exp.Subquery:

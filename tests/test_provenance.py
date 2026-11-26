@@ -20,7 +20,13 @@ from verielt.runtime.engine import (
     query,
     run_into,
 )
-from verielt.runtime.provenance import ProvenanceResult, capture_provenance, source_row_id
+from verielt.runtime.provenance import (
+    Fallback,
+    ProvenanceResult,
+    capture_provenance,
+    rewrite_for_provenance,
+    source_row_id,
+)
 from verielt.static_analysis.lineage import DIALECT
 from verielt.verification.invariants import OUTPUT_TABLE
 
@@ -430,6 +436,27 @@ def test_star_expansion_follows_column_alias_lists(tmp_path: Path, sql: str) -> 
     }
 
 
+def test_star_expansion_uses_the_input_columns_duckdb_sees(tmp_path: Path) -> None:
+    sql = "WITH c(day) AS (SELECT * FROM orders) SELECT day, max(note) AS note FROM c GROUP BY day"
+    contract = contract_for(tmp_path, sql, {"day": "DATE"})
+    tables = build_tables(contract.spec, ROWS)
+    reordered = tables["orders"].select(["order_date", "order_id", "currency", "gross_amount"])
+    tables["orders"] = reordered.append_column("fx_rate", tables["orders"]["fx_rate"])
+    tables["orders"] = tables["orders"].append_column("note", pa.array(["a", "b", "c"]))
+    with connect() as conn:
+        load_tables(conn, tables)
+        lock_down(conn)
+        run_into(conn, sql, OUTPUT_TABLE)
+        result = capture_provenance(conn, sql, contract)
+
+    assert result.mode == "tuple_level", result.fallback_reason
+    assert result.check.passed, result.check
+    assert {k: row["_prov_orders"] for k, row in sidecar(result, "day").items()} == {
+        OCT_1: ["o1", "o3"],
+        OCT_2: ["o2"],
+    }
+
+
 @pytest.mark.parametrize("projection", ["*", "o.*, e.earlier_id"])
 def test_star_does_not_copy_provenance_lists(tmp_path: Path, projection: str) -> None:
     sql = f"""
@@ -649,6 +676,15 @@ def test_unsupported_construct_falls_back_to_table_level(construct: str, sql: st
     assert result.table is not None
     assert result.table.to_pydict() == {"input": ["orders", "refunds"]}
     assert result.check.passed, result.check
+
+
+def test_rewrite_leaves_no_star_but_count_star() -> None:
+    # DuckDB rejects (s).*, but sqlglot parses it, so the rewriter must not pass it on.
+    sql = "SELECT order_date, (s).* FROM (SELECT order_date, {'a': 1} AS s FROM orders) t"
+
+    assert rewrite_for_provenance(sql, example_contract()) == Fallback(
+        "row-level provenance does not support struct .*"
+    )
 
 
 def test_exception_while_rewriting_falls_back_with_its_text() -> None:
