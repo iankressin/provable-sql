@@ -84,8 +84,8 @@ def fuzz(
         lock_down(conn)
         run_case = partial(_run_case, conn, contract, sql, schemas)
         search = _Search(run_case, max_shrink_runs)
-        failing = (case for case in forced_cases(contract) if search.condition(case))
-        example = next(failing, None)
+        forced = (database for database in forced_cases(contract) if search.condition(database))
+        example = next(forced, None)
         if example is None:
             example = _find(strategy, search, num_cases, seed)
         witness = None if example is None else _witness(conn, contract, run_case(example))
@@ -105,21 +105,26 @@ def fuzz(
 
 def forced_cases(contract: LoadedContract) -> list[Database]:
     order = relationship_order(contract.spec)
-    return [_one_row_each(contract, order, empty) for empty in (set(order), *({n} for n in order))]
+    forced_rows = {
+        name: {column: domain.forced for column, domain in domains.items()}
+        for name, domains in input_domains(contract).items()
+    }
 
+    def one_row_each(empty: set[str]) -> Database:
+        database: Database = {}
+        for name in order:
+            table = contract.spec.inputs[name]
+            parents = [
+                database[relationship.references.input] for relationship in table.relationships
+            ]
+            if name in empty or not all(parents):
+                database[name] = []
+                continue
+            first_rows = [rows[0] for rows in parents]
+            database[name] = [with_parent_keys(table, forced_rows[name], first_rows)]
+        return database
 
-def _one_row_each(contract: LoadedContract, order: list[str], empty: set[str]) -> Database:
-    domains = input_domains(contract)
-    database: Database = {}
-    for name in order:
-        table = contract.spec.inputs[name]
-        parents = [database[relationship.references.input] for relationship in table.relationships]
-        if name in empty or not all(parents):
-            database[name] = []
-            continue
-        row = {column: domain.forced for column, domain in domains[name].items()}
-        database[name] = [with_parent_keys(table, row, [rows[0] for rows in parents])]
-    return database
+    return [one_row_each(empty) for empty in (set(order), *({name} for name in order))]
 
 
 def _find(
