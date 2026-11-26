@@ -1,5 +1,6 @@
+from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 
 from sqlglot import exp
@@ -44,9 +45,17 @@ MIXED_UNIT_AGG = "SEM007_MIXED_UNIT_AGG"
 
 
 @dataclass(frozen=True)
+class Fanout:
+    step: JoinStep
+    keys: frozenset[str]
+    grain: frozenset[str] | None
+
+
+@dataclass(frozen=True)
 class TableShape:
     columns: dict[str, ColumnMeta]
     grain: frozenset[str] | None
+    repeated: dict[Fanout, frozenset[str]] = field(default_factory=dict)
 
 
 UNSEEN = TableShape({}, None)
@@ -58,6 +67,7 @@ class CheckedScope:
     sources: dict[str, TableShape]
     env: Env
     shape: TableShape
+    repeated: dict[Fanout, set[tuple[str, str]]]
 
     def aggregates(self, *kinds: type[exp.Expr]) -> Iterable[exp.Expr]:
         return self.view.scope.find_all(*kinds)
@@ -90,9 +100,10 @@ class Context:
                 view.group_by,
                 self.contract.transformation.allow_mixed_units,
             )
-            shape = _scope_shape(view, env)
+            repeated = _repeated(view, sources, env)
+            shape = _scope_shape(view, env, repeated)
             shapes[view.scope] = shape
-            checked.append(CheckedScope(view, sources, env, shape))
+            checked.append(CheckedScope(view, sources, env, shape, repeated))
         return checked
 
     @property
@@ -154,13 +165,10 @@ def unsafe_join_fanout(context: Context) -> list[SemanticViolation]:
         return []
     found = []
     for scope in context.scopes:
-        for step in scope.view.joins:
-            grain = scope.sources.get(step.alias, UNSEEN).grain
-            keys = _join_keys(scope, step)
-            if grain is not None and grain <= keys:
-                continue
-            inflated = _inflated_aggregate(scope, step.before)
+        for fanout, columns in scope.repeated.items():
+            inflated = _inflated_aggregate(scope, columns)
             if inflated is not None:
+                step, keys, grain = fanout.step, fanout.keys, fanout.grain
                 covers = ", ".join(sorted(grain)) if grain is not None else "unknown"
                 message = (
                     f"joining {step.alias} on [{', '.join(sorted(keys))}] does not cover its "
@@ -261,7 +269,28 @@ def _lift(alias: str, shape: TableShape) -> dict[str, ColumnMeta]:
     }
 
 
-def _scope_shape(view: ScopeView, env: Env) -> TableShape:
+def _repeated(
+    view: ScopeView, sources: Mapping[str, TableShape], env: Env
+) -> dict[Fanout, set[tuple[str, str]]]:
+    repeated: defaultdict[Fanout, set[tuple[str, str]]] = defaultdict(set)
+    for alias, shape in sources.items():
+        for fanout, names in shape.repeated.items():
+            repeated[fanout].update((alias, name) for name in names)
+    for step in view.joins:
+        grain = sources.get(step.alias, UNSEEN).grain
+        keys = _join_keys(view, env, step)
+        if grain is None or not grain <= keys:
+            repeated[Fanout(step, keys, grain)].update(
+                (alias, name)
+                for alias in step.before
+                for name in sources.get(alias, UNSEEN).columns
+            )
+    return dict(repeated)
+
+
+def _scope_shape(
+    view: ScopeView, env: Env, repeated: Mapping[Fanout, set[tuple[str, str]]]
+) -> TableShape:
     query = view.scope.expression
     if not isinstance(query, exp.Select):
         names = query.named_selects if isinstance(query, exp.Query) else []
@@ -276,7 +305,31 @@ def _scope_shape(view: ScopeView, env: Env) -> TableShape:
         name: meta.map_varies(lambda unit: Varies(SELF, exposed.get(unit, unit.column)))
         for name, meta in columns.items()
     }
-    return TableShape(own, _grain(view, named))
+    return TableShape(own, _grain(view, named), _carried(view, env, named, repeated))
+
+
+def _carried(
+    view: ScopeView,
+    env: Env,
+    named: list[tuple[str, exp.Expr]],
+    repeated: Mapping[Fanout, set[tuple[str, str]]],
+) -> dict[Fanout, frozenset[str]]:
+    if _collapses(view):
+        return {}
+    carried = {
+        fanout: frozenset(name for name, node in named if _reads(node, columns, env))
+        for fanout, columns in repeated.items()
+    }
+    return {fanout: names for fanout, names in carried.items() if names}
+
+
+def _collapses(view: ScopeView) -> bool:
+    aggregates = view.scope.find_all(exp.AggFunc)
+    return (
+        bool(view.group_by)
+        or view.distinct
+        or any(not isinstance(node.parent, exp.Window) for node in aggregates)
+    )
 
 
 def _expand(projection: exp.Expr, env: Env) -> list[tuple[str, exp.Expr]]:
@@ -303,13 +356,11 @@ def _grain(view: ScopeView, named: list[tuple[str, exp.Expr]]) -> frozenset[str]
     return frozenset(key for key in keys if key is not None)
 
 
-def _join_keys(scope: CheckedScope, step: JoinStep) -> frozenset[str]:
+def _join_keys(view: ScopeView, env: Env, step: JoinStep) -> frozenset[str]:
     using = step.join.args.get("using")
     if using:
         return frozenset(identifier.name for identifier in using)
-    terms = (
-        scope.view.where_terms if _is_comma_join(step.join) else and_terms(step.join.args.get("on"))
-    )
+    terms = view.where_terms if _is_comma_join(step.join) else and_terms(step.join.args.get("on"))
     keys = set()
     for term in terms:
         if not isinstance(term, exp.EQ):
@@ -318,21 +369,25 @@ def _join_keys(scope: CheckedScope, step: JoinStep) -> frozenset[str]:
             column = side.unnest()
             if (
                 isinstance(column, exp.Column)
-                and scope.env.aliases(column) == {step.alias}
-                and step.alias not in scope.env.aliases(other)
+                and env.aliases(column) == {step.alias}
+                and step.alias not in env.aliases(other)
             ):
                 keys.add(column.name)
     return frozenset(keys)
 
 
-def _inflated_aggregate(scope: CheckedScope, before: frozenset[str]) -> exp.Expr | None:
+def _inflated_aggregate(scope: CheckedScope, columns: set[tuple[str, str]]) -> exp.Expr | None:
     for aggregate in scope.aggregates(exp.Sum, exp.Avg, exp.Count):
         if isinstance(aggregate.this, exp.Distinct):
             continue
         argument = aggregate_argument(aggregate)
-        if isinstance(argument, exp.Star) or scope.env.aliases(argument) & before:
+        if isinstance(argument, exp.Star) or _reads(argument, columns, scope.env):
             return aggregate
     return None
+
+
+def _reads(node: exp.Expr, columns: set[tuple[str, str]], env: Env) -> bool:
+    return any(env.resolve(column) in columns for column in node.find_all(exp.Column))
 
 
 def _pairs_every_row(scope: CheckedScope, step: JoinStep) -> bool:
