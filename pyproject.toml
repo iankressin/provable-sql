@@ -1,0 +1,56 @@
+[project]
+name = "verielt"
+dynamic = ["version"]
+description = "Checked, signed and traceable SQL data products."
+requires-python = ">=3.12"
+dependencies = [
+    "duckdb>=1.1",
+    "sqlglot>=25.0",
+    "pydantic>=2.8",
+    "pyyaml>=6.0",
+    "pyarrow>=17.0",
+    "cryptography>=43.0",
+    "hypothesis>=6.100",
+    "typer>=0.12",
+    "rich>=13.0",
+    "jinja2>=3.1",
+]
+
+[project.scripts]
+verielt = "verielt.cli:app"
+
+[dependency-groups]
+dev = [
+    "pytest",
+    "ruff",
+    "mypy",
+    "types-PyYAML",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+path = "src/verielt/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/verielt"]
+
+[tool.ruff]
+line-length = 100
+src = ["src"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.mypy]
+strict = true
+
+[[tool.mypy.overrides]]
+module = ["pyarrow.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["perf: timing test, run only when VERIELT_PERF=1"]
