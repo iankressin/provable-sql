@@ -708,20 +708,25 @@ reads the Parquet file with pyarrow and:
 
 1.  Sorts columns by name and builds a schema header from `name:type` pairs.
     Types are folded where the reader, not the data, decides them: `string`,
-    `large_string` and `string_view` become `string`; binary variants become
-    `binary`; dictionary-encoded columns become their value type; lists become
-    `list<inner>`. Integer width, decimal precision and scale, and timestamp
-    unit and zone stay as they are.
+    `large_string` and `string_view` become `string`; binary variants,
+    fixed-size binary included, become `binary`; dictionary-encoded columns
+    become their value type; lists, large and fixed-size ones included, become
+    `list<inner>`; a decimal of precision 38 or less becomes `decimal128` of
+    the same precision and scale, since Parquet stores precision and scale,
+    not the Arrow width. Integer width, decimal precision and scale, and
+    timestamp unit and zone stay as they are.
 2.  Encodes each cell as a tag byte (`0x00` NULL, `0x01` value), then for
-    values an 8-byte big-endian length and the bytes: integers and decimals as
-    decimal text; floats as IEEE-754 big-endian bytes, with `-0.0` written as
-    `0.0` and every NaN as one fixed NaN; strings as UTF-8; dates and
-    timestamps as ISO-8601 text, with zoned timestamps converted to UTC;
-    booleans as `true` or `false`; lists as an element count followed by each
-    element encoded the same way. The length prefix stops `("ab","c")` and
-    `("a","bc")` from producing the same bytes. It replaces
-    `first-draft.md`'s `\x00NULL\x00` marker, which a string value could
-    contain.
+    values an 8-byte big-endian length and the bytes: integers as decimal
+    text; decimals as fixed-point text with exactly `scale` fraction digits
+    (`0.0000001`, not `1E-7`); floats as IEEE-754 big-endian bytes, with
+    `-0.0` written as `0.0` and every NaN as one fixed NaN; strings as UTF-8;
+    binary values as their bytes; dates and timestamps as ISO-8601 text, with
+    zoned timestamps converted to UTC; booleans as `true` or `false`; lists as
+    an element count followed by each element encoded the same way. The tag
+    byte already keeps `("ab","c")` and `("a","bc")` apart. The length prefix
+    keeps values that hold a tag byte apart, such as `("a\x01","b")` and
+    `("a","\x01b")`. The tag and length replace `first-draft.md`'s
+    `\x00NULL\x00` marker, which a string value could contain.
 3.  Hashes each row's bytes with SHA-256, sorts the row hashes, and returns
     SHA-256 of the schema header followed by the sorted row hashes. Duplicate
     rows stay in the list, so the fingerprint counts them.
@@ -1800,16 +1805,24 @@ closed" rule requires.
 *   **Type / Scope**: Table fingerprints.
 *   **Proposed Changes**: `read_parquet(path) -> pa.Table` is the one Parquet
     reader: `pyarrow.parquet.read_table(path, use_threads=False, use_pandas_metadata=False)`.
+    It turns `OSError` and `ArrowException` into `VerieltError`.
     `table_digest(table) -> tuple[int, str]` implements Layer 3b's type
     folding, cell encoding and sorted row hashes, with these byte-level
     choices. Every length and count is 8-byte big-endian. The schema header
     is the column count, then, for each column sorted by name, its name and
-    its folded type string, each as a length followed by UTF-8 bytes. Floats
-    keep their width (4 or 8 bytes); NaN is written as `0x7FC00000` or
+    its folded type string, each as a length followed by UTF-8 bytes. The
+    type string is pyarrow's `str()` of the folded type, except that lists
+    are written `list<inner>`. A pyarrow release that changed that text would
+    change every fingerprint. `test_fingerprint_format_is_stable` pins one.
+    Floats keep their width (4 or 8 bytes); NaN is written as `0x7FC00000` or
     `0x7FF8000000000000`. Timestamps carry as many fraction digits as their
-    unit (0, 3, 6 or 9); zoned ones are converted to UTC and end in `Z`. The
-    result is SHA-256 of the header followed by the sorted 32-byte raw row
-    hashes.
+    unit (0, 3, 6 or 9); zoned ones are converted to UTC and end in `Z`.
+    DuckDB writes `TIMESTAMP_S` to Parquet in microseconds, so timestamps in
+    seconds written by DuckDB and by pyarrow get different headers. Any other type,
+    such as time, duration, half float, struct or map, and any date or
+    timestamp outside years 1 to 9999, raises `VerieltError`, so the
+    fingerprint fails closed. The result is SHA-256 of the header followed by
+    the sorted 32-byte raw row hashes.
     `compute_table_digest(path)` reads then hashes. The runner hashes inputs
     with `table_digest(read_parquet(path))` and loads that same Arrow table
     into DuckDB.
@@ -1857,14 +1870,21 @@ closed" rule requires.
 *   **Proposed Changes**: The Layer 3c layout:
     `product_dir(publish_dir, product) -> Path`;
     `new_staging_dir(product_dir) -> tuple[str, Path]`;
-    `promote(product_dir, run_id)`: a folder rename, then `CURRENT.tmp` is
-    written, passed to `os.fsync`, and moved onto `CURRENT` with
-    `os.replace`; `resolve_current(product_dir) -> Path`, which raises
-    `VerieltError` when `CURRENT` is missing or empty or names a missing run
-    folder; and
+    `promote(product_dir, run_id) -> Path`: a folder rename, then
+    `CURRENT.tmp` is written with the run ID and a newline, passed to
+    `os.fsync`, and moved onto `CURRENT` with `os.replace`. It returns the
+    run folder. `resolve_current(product_dir) -> Path` raises `VerieltError`
+    when `CURRENT` is missing or empty, names something other than a UUIDv4,
+    or names a missing run folder. Without the UUIDv4 check,
+    `../.staging/<run_id>` would resolve to an unpublished run.
+    `run_artifacts(run_dir, product) -> ArtifactPaths` gives the three file
+    paths in a run folder, for `resolve_target` and the runner (#30).
     `resolve_target(target, evidence_path) -> ArtifactPaths(data, provenance, evidence)`.
-    For an explicit data file `X.parquet`, the sidecar is
-    `X.provenance.parquet` in the same folder. Run IDs are UUIDv4 strings.
+    A folder target is a product folder named after the product. An explicit
+    `evidence_path` replaces the run's evidence file.
+    Any other target is a data file and needs `evidence_path`. For a data file
+    `X.parquet`, the sidecar is `X.provenance.parquet` in the same folder. Run
+    IDs are UUIDv4 strings.
 
 #### 30. `./src/verielt/runtime/wap_runner.py` (Create)
 
@@ -2385,7 +2405,8 @@ closed" rule requires.
     `-0.0` versus `0.0`, different NaN bit patterns, `string` versus
     `large_string`, and the same data written by DuckDB and by pyarrow.
     Different fingerprint for a change of 0.0001, a flipped NULL, `("ab","c")`
-    versus `("a","bc")`, a string equal to the old NULL marker versus NULL,
+    versus `("a","bc")`, `("a\x01","b")` versus `("a","\x01b")`, a string
+    equal to the old NULL marker versus NULL,
     and a removed duplicate row. Keys: files are created, the private key has
     mode 0600, overwriting is refused, and `key_id` is stable when the PEM has
     CRLF line endings. Signing: a valid bundle verifies; changing any payload
