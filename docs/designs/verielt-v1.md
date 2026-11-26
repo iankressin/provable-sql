@@ -917,12 +917,15 @@ NULL with an error message. `payload` keeps `first-draft.md`'s fields and adds:
     `examples_run`, `discarded`, `checked`, `max_shrink_runs`, `shrink_runs`.
 *   `provenance.fallback_reason` when the mode is `table_level_fallback`.
 *   `execution_env`: `verielt_version`, `duckdb_version`, `sqlglot_version`,
-    `python_version`, `threads: 1`, `git_commit` and `git_dirty`; the git
-    fields are `null` when the SQL file is outside a git work tree. `git_dirty` is true if the SQL file,
-    the contract or any file the contract references has uncommitted changes.
-    Both are information only, since `sql_raw_sha256` already fixes the SQL:
-    they help a reader find the SQL in history, and `verify` does not check
-    them.
+    `python_version`, `threads: 1`, `git_commit` and `git_dirty`.
+    `verielt_version` comes from the package metadata, since no module inside
+    the package imports the root `verielt` namespace ("Import rules"). The
+    git fields are both `null` when the SQL file is outside a git work tree
+    or git cannot answer (#30). `git_dirty` is true if the SQL file, the
+    contract or any file the contract references is missing from `HEAD` or
+    holds other bytes there. Both are information only, since
+    `sql_raw_sha256` already fixes the SQL: they help a reader find the SQL
+    in history, and `verify` does not check them.
 *   `proofs: []`, reserved for a later `ProofBackend`.
 
 `verify_bundle_signature(bundle, public_key, raw_payload) -> bool` takes the
@@ -2138,14 +2141,26 @@ the "Fail closed" rule requires.
     message in `error`, and returned as `audit_failed`. An error inside
     `promote` raises instead, since the audit has passed by then and nothing
     that failed can reach `CURRENT`.
-    Before signing, it records `git_commit` (`git rev-parse HEAD` in the SQL
-    file's folder) and `git_dirty`: true if
-    `git status --porcelain --untracked-files=all -- <files>`, run in that
-    folder, prints anything for the SQL file, the contract or any file the
-    contract references (reference SQL and ODCS files, not input data). Each
-    git call has a 5-second timeout. If git is missing, the folder is outside
-    a work tree, or a call fails, both fields are `null`. They never fail a
-    run.
+    Before signing, `git_state(loaded, contract_path)` records `git_commit`
+    (`git rev-parse --verify HEAD` in the SQL file's folder) and `git_dirty`
+    for the SQL file, the contract and every file the contract references
+    (reference SQL and ODCS files, not input data). A file is dirty when the
+    object ID from `git ls-tree --format=%(objectname) HEAD -- <file>`
+    differs from `git hash-object --no-filters -- <file>`, so an untracked or
+    ignored file, which `HEAD` lacks, is dirty. The SQL's folder may hold a
+    `.git` that someone else made, and its config can name commands that
+    `git status` runs. So `git_state` never runs `git status`, only commands
+    that read objects. Every call passes
+    `--no-lazy-fetch -c core.fsmonitor=false`, adds `GIT_NO_LAZY_FETCH=1`,
+    `GIT_ALLOW_PROTOCOL=none`, `GIT_TERMINAL_PROMPT=0` and
+    `GIT_OPTIONAL_LOCKS=0` to the environment, runs without a shell, and has
+    a 5-second timeout. Hashing without filters errs toward dirty. A file
+    that only line-ending conversion changes, such as one checked out with
+    `core.autocrlf=true`, is dirty even when `git status` shows it clean.
+    Both fields are `null` if git is missing or older than 2.45 (the first
+    release with `--no-lazy-fetch`), if the folder is outside a work tree or
+    has no commit, if one of those files is outside that work tree, or if any
+    call fails or times out. They never fail a run.
 
 #### 31. `./src/verielt/consumer/__init__.py` (Create)
 
