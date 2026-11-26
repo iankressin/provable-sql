@@ -44,22 +44,43 @@ def new_staging_dir(product_dir: Path) -> tuple[str, Path]:
 
 
 def promote(product_dir: Path, run_id: str) -> Path:
+    """Moves a staged run into runs/ and points CURRENT at it.
+
+    Each step reaches the disk before the next starts, so after a crash CURRENT never names a
+    run whose files are not there.
+    """
     product_dir = Path(product_dir)
+    staging = product_dir / STAGING / run_id
     run_dir = product_dir / RUNS / run_id
+    for path in sorted(staging.rglob("*")):
+        _fsync(path)
+    _fsync(staging)
     run_dir.parent.mkdir(exist_ok=True)
-    (product_dir / STAGING / run_id).rename(run_dir)
+    staging.rename(run_dir)
+    _fsync(run_dir.parent)
+    _fsync(product_dir)
     # One pointer file per run, so two runs promoting at once cannot write the same file.
     pointer = product_dir / f"{CURRENT}.{run_id}.tmp"
     try:
-        with pointer.open("w", encoding="ascii") as handle:
+        fd = os.open(pointer, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o666)
+        with os.fdopen(fd, "w", encoding="ascii") as handle:
             handle.write(run_id + "\n")
             handle.flush()
-            os.fsync(handle.fileno())
+            os.fsync(fd)
         os.replace(pointer, product_dir / CURRENT)
     except OSError:
         pointer.unlink(missing_ok=True)
         raise
+    _fsync(product_dir)
     return run_dir
+
+
+def _fsync(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def resolve_current(product_dir: Path) -> Path:

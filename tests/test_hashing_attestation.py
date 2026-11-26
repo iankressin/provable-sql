@@ -736,3 +736,54 @@ def test_failed_current_swap_removes_its_pointer_file_and_keeps_current(
     assert resolve_current(folder).name == first_id
     # The rename came first, so the new run stays in runs/ with no CURRENT naming it.
     assert (folder / "runs" / second_id).is_dir()
+
+
+def test_promote_flushes_the_run_before_the_rename_and_current_after_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = product_dir(tmp_path, "mart")
+    run_id, staging = new_staging_dir(folder)
+    (staging / "mart.parquet").write_bytes(b"data")
+    (staging / "mart.evidence.json").write_bytes(b"{}")
+    opened: dict[int, Path] = {}
+    events: list[tuple[str, ...]] = []
+    real_open, real_fsync, real_rename, real_replace = os.open, os.fsync, os.rename, os.replace
+
+    def where(path: Any) -> str:
+        return str(Path(path).relative_to(folder))
+
+    def recording_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        fd = real_open(path, flags, *args, **kwargs)
+        opened[fd] = Path(path)
+        return fd
+
+    def recording_fsync(fd: int) -> None:
+        events.append(("fsync", where(opened[fd]) if fd in opened else "a file opened elsewhere"))
+        real_fsync(fd)
+
+    def recording_rename(source: Any, target: Any) -> None:
+        events.append(("rename", where(source), where(target)))
+        real_rename(source, target)
+
+    def recording_replace(source: Any, target: Any) -> None:
+        events.append(("replace", where(source), where(target)))
+        real_replace(source, target)
+
+    monkeypatch.setattr(os, "open", recording_open)
+    monkeypatch.setattr(os, "fsync", recording_fsync)
+    monkeypatch.setattr(os, "rename", recording_rename)
+    monkeypatch.setattr(os, "replace", recording_replace)
+
+    promote(folder, run_id)
+
+    assert events == [
+        ("fsync", f".staging/{run_id}/mart.evidence.json"),
+        ("fsync", f".staging/{run_id}/mart.parquet"),
+        ("fsync", f".staging/{run_id}"),
+        ("rename", f".staging/{run_id}", f"runs/{run_id}"),
+        ("fsync", "runs"),
+        ("fsync", "."),
+        ("fsync", f"CURRENT.{run_id}.tmp"),
+        ("replace", f"CURRENT.{run_id}.tmp", "CURRENT"),
+        ("fsync", "."),
+    ]
