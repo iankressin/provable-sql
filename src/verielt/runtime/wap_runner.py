@@ -1,4 +1,5 @@
 import platform
+import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -11,7 +12,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from verielt.contracts import LoadedContract, load_contract
+from verielt.contracts import LoadedContract, ReferenceEquivalenceSpec, load_contract
 from verielt.errors import ContractError, VerieltError
 from verielt.evidence import (
     Artifacts,
@@ -45,6 +46,7 @@ AuditStage = Literal["input_checks", "transformation", "invariants", "provenance
 FailedStage = AuditStage | Literal["exception"]
 
 FAILED_EVIDENCE = "failed_evidence.json"
+GIT_TIMEOUT_SECONDS = 5.0
 _UTC_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 
@@ -98,7 +100,7 @@ def run_pipeline(
 
     target = product_dir(Path(publish_dir), loaded.spec.metadata.name)
     run_id, staging = new_staging_dir(target)
-    run = _StagedRun(loaded, static, fuzz_result, run_id, staging, timestamp)
+    run = _StagedRun(loaded, Path(contract_path), static, fuzz_result, run_id, staging, timestamp)
     try:
         tables, inputs = read_inputs(loaded)
         outcome = audit(loaded, tables, staging)
@@ -114,6 +116,7 @@ def run_pipeline(
 @dataclass(frozen=True)
 class _StagedRun:
     loaded: LoadedContract
+    contract_path: Path
     static: StaticCheckResult
     fuzz: FuzzResult | None
     run_id: str
@@ -150,7 +153,7 @@ class _StagedRun:
             fuzz_checks=_fuzz_summary(self.fuzz),
             input_checks=outcome.input_checks,
             runtime_invariants=outcome.invariants,
-            execution_env=_execution_env(),
+            execution_env=_execution_env(*git_state(self.loaded, self.contract_path)),
             proofs=[],
         )
         bundle = sign_payload(payload, private_key)
@@ -271,16 +274,65 @@ def _fuzz_summary(result: FuzzResult | None) -> FuzzSummary | None:
     return FuzzSummary.model_validate(result.model_dump(exclude={"witness"}))
 
 
-def _execution_env() -> ExecutionEnv:
+def _execution_env(git_commit: str | None, git_dirty: bool | None) -> ExecutionEnv:
     return ExecutionEnv(
         verielt_version=version("verielt"),
         duckdb_version=duckdb.__version__,
         sqlglot_version=version("sqlglot"),
         python_version=platform.python_version(),
         threads=1,
-        git_commit=None,
-        git_dirty=None,
+        git_commit=git_commit,
+        git_dirty=git_dirty,
     )
+
+
+def git_state(loaded: LoadedContract, contract_path: Path) -> tuple[str | None, bool | None]:
+    """HEAD of the SQL file's work tree, and whether the SQL or a contract file differs from it.
+
+    Information only, so any git problem gives (None, None) and never fails a run.
+    """
+    spec = loaded.spec
+    tables = [*spec.inputs.values(), spec.output]
+    referenced = [
+        *(table.odcs.path for table in tables if table.odcs is not None),
+        *(
+            invariant.reference_sql_path
+            for invariant in spec.invariants
+            if isinstance(invariant, ReferenceEquivalenceSpec)
+        ),
+    ]
+    files = [
+        loaded.sql_path,
+        Path(contract_path).resolve(),
+        *((loaded.base_dir / path).resolve() for path in referenced),
+    ]
+    folder = loaded.sql_path.parent
+    try:
+        commit = _git(folder, "rev-parse", "--verify", "HEAD").decode("ascii").strip()
+        # --ignored: an ignored file is in no commit, so HEAD cannot find it either.
+        changes = _git(
+            folder,
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignored",
+            "--",
+            *map(str, files),
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None, None
+    return commit, bool(changes.strip())
+
+
+def _git(folder: Path, *args: str) -> bytes:
+    completed = subprocess.run(
+        ["git", *args],
+        cwd=folder,
+        capture_output=True,
+        check=True,
+        timeout=GIT_TIMEOUT_SECONDS,
+    )
+    return completed.stdout
 
 
 def _utc_timestamp(now: datetime | None) -> str:

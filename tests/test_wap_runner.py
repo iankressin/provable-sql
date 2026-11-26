@@ -1,5 +1,8 @@
 import hashlib
+import os
 import platform
+import subprocess
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -509,3 +512,132 @@ def test_table_level_provenance_publishes_and_records_its_reason(
     assert provenance.fallback_reason is not None and "UNION" in provenance.fallback_reason
     sidecar = pq.read_table(run_artifacts(result.run_dir, "event_times").provenance)
     assert sidecar.to_pylist() == [{"input": "events"}]
+
+
+def git(repo: Path, *args: str) -> str:
+    completed = subprocess.run(
+        ["git", *args], cwd=repo, check=True, capture_output=True, text=True, timeout=5
+    )
+    return completed.stdout.strip()
+
+
+@pytest.fixture
+def no_outer_git(example_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keeps git from reading the user's config or finding a repository above the test's."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(example_dir.parent))
+
+
+@pytest.fixture
+def repo(example_dir: Path, no_outer_git: None) -> Path:
+    git(example_dir, "init", "-q")
+    git(example_dir, "config", "user.name", "verielt tests")
+    git(example_dir, "config", "user.email", "tests@example.invalid")
+    git(example_dir, "add", "contract.yaml", "make_data.py", "models", "odcs")
+    git(example_dir, "commit", "-q", "-m", "example")
+    return example_dir
+
+
+def run_env(contract_path: Path, keys: KeyInfo, **options: Any) -> Any:
+    result = run_pipeline(
+        contract_path,
+        contract_path.parent.parent / "published",
+        keys.private_path,
+        run_fuzzer=False,
+        **options,
+    )
+    assert result.status == "published" and result.evidence_path is not None
+    return load_evidence(result.evidence_path)[0].payload.execution_env
+
+
+def test_evidence_records_the_commit_of_a_clean_repository(repo: Path, keys: KeyInfo) -> None:
+    env = run_env(repo / "contract.yaml", keys)
+
+    # The generated input data is untracked, and git_dirty does not look at it.
+    assert git(repo, "status", "--porcelain")
+    assert (env.git_commit, env.git_dirty) == (git(repo, "rev-parse", "HEAD"), False)
+
+
+@pytest.mark.parametrize(
+    "edited",
+    [
+        "models/mart_daily_revenue.sql",
+        "contract.yaml",
+        "models/ref_daily_revenue.sql",
+        "odcs/refunds.yaml",
+    ],
+)
+def test_git_dirty_turns_true_after_an_uncommitted_edit(
+    repo: Path, keys: KeyInfo, edited: str
+) -> None:
+    with (repo / edited).open("a", encoding="utf-8") as handle:
+        handle.write("\n-- edited\n" if edited.endswith(".sql") else "\n# edited\n")
+
+    env = run_env(repo / "contract.yaml", keys)
+
+    assert (env.git_commit, env.git_dirty) == (git(repo, "rev-parse", "HEAD"), True)
+
+
+@pytest.mark.parametrize("ignored", [False, True], ids=["untracked", "ignored"])
+def test_git_dirty_is_true_for_sql_that_no_commit_holds(
+    repo: Path, keys: KeyInfo, ignored: bool
+) -> None:
+    sql_path = filtered_sql(repo, "uncommitted.sql", "TRUE")
+    if ignored:
+        (repo / ".gitignore").write_text("uncommitted.sql\n", encoding="utf-8")
+        git(repo, "add", ".gitignore")
+        git(repo, "commit", "-q", "-m", "ignore")
+
+    env = run_env(repo / "contract.yaml", keys, sql_path=sql_path)
+
+    assert (env.git_commit, env.git_dirty) == (git(repo, "rev-parse", "HEAD"), True)
+
+
+def test_git_fields_are_null_outside_a_work_tree(
+    contract_path: Path, keys: KeyInfo, no_outer_git: None
+) -> None:
+    env = run_env(contract_path, keys)
+
+    assert (env.git_commit, env.git_dirty) == (None, None)
+
+
+def test_git_fields_are_null_in_a_repository_without_commits(
+    example_dir: Path, keys: KeyInfo, no_outer_git: None
+) -> None:
+    git(example_dir, "init", "-q")
+
+    env = run_env(example_dir / "contract.yaml", keys)
+
+    assert (env.git_commit, env.git_dirty) == (None, None)
+
+
+def test_git_fields_are_null_when_git_is_missing(
+    repo: Path, keys: KeyInfo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    empty = tmp_path / "empty_bin"
+    empty.mkdir()
+    monkeypatch.setenv("PATH", str(empty))
+
+    env = run_env(repo / "contract.yaml", keys)
+
+    assert (env.git_commit, env.git_dirty) == (None, None)
+
+
+@pytest.mark.parametrize("script", ["exit 1", "exec sleep 5"], ids=["fails", "hangs"])
+def test_git_fields_are_null_when_git_fails_or_hangs(
+    repo: Path, keys: KeyInfo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str
+) -> None:
+    fake_bin = tmp_path / "fake_bin"
+    fake_bin.mkdir()
+    fake_git = fake_bin / "git"
+    fake_git.write_text(f"#!/bin/sh\n{script}\n", encoding="utf-8")
+    fake_git.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(wap_runner, "GIT_TIMEOUT_SECONDS", 0.5)
+
+    started = time.monotonic()
+    env = run_env(repo / "contract.yaml", keys)
+
+    assert (env.git_commit, env.git_dirty) == (None, None)
+    assert time.monotonic() - started < 4
