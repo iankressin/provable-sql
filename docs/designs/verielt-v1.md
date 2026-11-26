@@ -942,22 +942,29 @@ key as an argument; it never reads `signature.public_key_pem` from the bundle.
   .staging/<run_id>/                   # runs in progress, and failed runs
 ```
 
-**`run_pipeline(contract_path, publish_dir, private_key_path, run_fuzzer=True,
-fuzz_cases=50, now=None) -> RunResult`.**
+**`run_pipeline(contract_path, publish_dir, private_key_path, *, sql_path=None,
+run_fuzzer=True, fuzz_cases=50, seed=42, now=None) -> RunResult`.**
 
-1.  Load the contract and SQL; run the static checks. Stop on failure;
-    nothing is written.
-2.  If `run_fuzzer`, run the fuzzer. Stop on a counterexample; nothing is
-    written.
+1.  Load the contract, the SQL and the key, and take the run's timestamp
+    from `now` or the clock. A `now` without a time zone raises
+    `VerieltError`. Run the static checks. Stop on failure
+    (`blocked_static`); nothing is written.
+2.  If `run_fuzzer`, run the fuzzer. Stop on a counterexample
+    (`blocked_fuzz`); nothing is written.
 3.  Create `.staging/<run_id>/`. Read each input once with pyarrow,
     fingerprint it, and register the same Arrow table in DuckDB, so the data
     hashed is the data queried.
-4.  Run the input checks. Run the SQL into `__output__`, write
-    `<product>.parquet` to staging, and fingerprint it by reading it back.
+4.  Run the input checks, and stop after a failed one without running the
+    SQL. Run the SQL into `__output__`. If the SQL errors, every invariant
+    and output check fails with the SQL's error (stage `transformation`). Write
+    `<product>.parquet` to staging, read it back, and register the table
+    read back as `__output__`, so the output checks, the provenance
+    comparison and the fingerprint all see the file.
 5.  Run every invariant on the real data. Run the provenance query, write the
     sidecar, and fingerprint it.
 6.  If anything failed, write an unsigned `failed_evidence.json` to staging
-    and return `AuditFailedResult`. `CURRENT` and `runs/` are not touched.
+    and return a `RunResult` with status `audit_failed` and the failed
+    `stage`. `CURRENT` and `runs/` are not touched.
 7.  Otherwise sign `<product>.evidence.json` into staging, rename
     `.staging/<run_id>/` to `runs/<run_id>/` (one atomic directory rename on
     the same filesystem), write the run ID to `CURRENT.tmp`, flush it to
@@ -1523,12 +1530,10 @@ submodule also loads the rest of the package; that costs load time, not
 correctness.
 
 **Where this plan departs from the Technical Plan.** The plan wins in these
-places: `run_pipeline` also takes `sql_path` and `seed`, and returns
-`RunResult` with a `status` field instead of `AuditFailedResult`; every
-evidence field is always present, with `null` where a value does not apply,
-so `fallback_reason` is `null` for a tuple-level run instead of left out; an
-error while running the provenance query fails the audit, as the "Fail
-closed" rule requires.
+places: every evidence field is always present, with `null` where a value
+does not apply, so `fallback_reason` is `null` for a tuple-level run instead
+of left out; an error while running the provenance query fails the audit, as
+the "Fail closed" rule requires.
 
 ### Target Files to Create/Modify
 
@@ -2104,20 +2109,35 @@ closed" rule requires.
 
 *   **Type / Scope**: Write-audit-publish orchestration.
 *   **Proposed Changes**:
-    `run_pipeline(contract_path, publish_dir, private_key_path, *, sql_path=None, run_fuzzer=True, fuzz_cases=50, seed=42, now=None) -> RunResult(status, run_id, run_dir, staging_dir, static, fuzz, input_checks, invariants, provenance_mode, evidence_path)`,
+    `run_pipeline(contract_path, publish_dir, private_key_path, *, sql_path=None, run_fuzzer=True, fuzz_cases=50, seed=42, now=None) -> RunResult(status, static, fuzz, run_id, run_dir, staging_dir, input_checks, invariants, provenance_mode, evidence_path, stage, error)`,
     where `status` is `published`, `blocked_static`, `blocked_fuzz` or
-    `audit_failed`. Before step 1 it loads the contract, the SQL and the
-    private key; a problem there raises `VerieltError`, and nothing is
-    written.
-    `audit(loaded, input_tables: Mapping[str, pa.Table], out_dir: Path) -> AuditOutcome(passed, stage, input_checks, output_row_count, output_digest, invariants, provenance: ProvenanceResult, provenance_row_count, provenance_digest)`
+    `audit_failed`. For a failed audit, `stage` and `error` repeat
+    `failed_evidence.json`, so a caller can say why without reading the
+    file. `run_dir` is set only for a published run and `staging_dir` only
+    for a failed audit, since a published run's staging folder has moved.
+    `evidence_path` names the signed evidence or `failed_evidence.json`.
+    Before step 1 it loads the contract, the SQL and the private key and
+    takes the timestamp; a problem there, such as a `now` without a time
+    zone, raises `VerieltError`, and nothing is written.
+    `read_inputs(loaded) -> tuple[dict[str, pa.Table], dict[str, InputArtifact]]`
+    performs step 3's reads and fingerprints.
+    `audit(loaded, input_tables: Mapping[str, pa.Table], out_dir: Path) -> AuditOutcome(stage, input_checks, invariants, output: OutputArtifact | None, provenance: ProvenanceResult | None, sidecar: ProvenanceArtifact | None)`
     performs steps 4 and 5 of Layer 3c on its own connection (`connect`,
     `load_tables`, `lock_down`) and writes `<product>.parquet` and
     `<product>.provenance.parquet` into `out_dir`. It stops after a failed
     input check without running the SQL; `stage` names the step that failed,
-    or is `None`. `run` passes the staging folder and `replay` a temporary
-    folder, so both share the audit code. Any unexpected exception after
-    staging starts is recorded in `failed_evidence.json` (`FailedRun`, #8)
-    with stage `exception`, and returned as `audit_failed`.
+    or is `None` when the audit passed, so there is no `passed` field.
+    `output` and `sidecar` are the evidence's own models (#8), built from the
+    files read back, so replay compares `output.logical_digest_sha256` and
+    `sidecar.logical_digest_sha256`. `run` passes the staging folder and
+    `replay` a temporary folder, so both share the audit code. A SQL error
+    gives stage `transformation` and leaves `error` as `null`. Each failed
+    check holds `transformation SQL failed: <message>`. Any other unexpected
+    exception after staging starts is recorded in `failed_evidence.json`
+    (`FailedRun`, #8) with stage `exception` and the exception's type and
+    message in `error`, and returned as `audit_failed`. An error inside
+    `promote` raises instead, since the audit has passed by then and nothing
+    that failed can reach `CURRENT`.
     Before signing, it records `git_commit` (`git rev-parse HEAD` in the SQL
     file's folder) and `git_dirty`: true if
     `git status --porcelain --untracked-files=all -- <files>`, run in that
