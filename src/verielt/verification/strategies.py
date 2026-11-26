@@ -159,28 +159,37 @@ DOMAINS: Mapping[tuple[str, Role], Callable[..., Domain]] = {
 
 def database_strategy(contract: LoadedContract) -> st.SearchStrategy[Database]:
     inputs = contract.spec.inputs
-    domains = input_domains(contract)
     order = relationship_order(contract.spec)
+    free = {
+        name: _free_columns(inputs[name], domains)
+        for name, domains in input_domains(contract).items()
+    }
 
     @st.composite
     def databases(draw: st.DrawFn) -> Database:
         slots: dict[str, Slots] = {}
         for name in order:
-            slots[name] = draw(_slots(inputs[name], domains[name], slots))
+            table = inputs[name]
+            parents = [
+                st.sampled_from(_parent_candidates(draw, slots[relationship.references.input]))
+                for relationship in table.relationships
+            ]
+            slot = _slot(table, free[name], parents)
+            slots[name] = _without_repeated_keys(table, [draw(slot) for _ in range(MAX_ROWS)])
         return {name: [row for row in slots[name] if row is not None] for name in inputs}
 
     return databases()
 
 
 def input_domains(contract: LoadedContract) -> dict[str, dict[str, Domain]]:
-    return {
-        name: {
+    domains = {}
+    for name, table in contract.spec.inputs.items():
+        checked = _checked_intervals(name, table)
+        domains[name] = {
             column: _domain(name, table, column, checked.get(column, EVERY_NUMBER))
             for column in table.columns
         }
-        for name, table in contract.spec.inputs.items()
-        for checked in [_checked_intervals(name, table)]
-    }
+    return domains
 
 
 def _domain(input_name: str, table: TableSpec, column: str, checked: Interval) -> Domain:
@@ -255,37 +264,42 @@ def with_parent_keys(table: TableSpec, row: Row, parents: Sequence[Row]) -> Row:
     return keyed
 
 
-@st.composite
-def _slots(
-    draw: st.DrawFn, table: TableSpec, domains: Mapping[str, Domain], slots: Mapping[str, Slots]
-) -> Slots:
-    parents = [
-        draw(_parent_candidates(slots[relationship.references.input]))
-        for relationship in table.relationships
-    ]
+def _free_columns(
+    table: TableSpec, domains: Mapping[str, Domain]
+) -> dict[str, st.SearchStrategy[Any]]:
     child_keys = {column for relationship in table.relationships for column in relationship.columns}
-    free = {
+    return {
         column: st.none() | domains[column].values if spec.nullable else domains[column].values
         for column, spec in table.columns.items()
         if column not in child_keys
     }
 
-    @st.composite
-    def one_row(draw: st.DrawFn) -> Row | None:
-        chosen = [draw(st.sampled_from(candidates)) for candidates in parents]
-        row = {column: draw(free[column]) if column in free else None for column in table.columns}
-        present = [parent for parent in chosen if parent is not None]
-        return with_parent_keys(table, row, present) if len(present) == len(chosen) else None
 
-    rows = draw(st.lists(st.none() | one_row(), min_size=MAX_ROWS, max_size=MAX_ROWS))
-    return _without_repeated_keys(table, rows)
+@st.composite
+def _slot(
+    draw: st.DrawFn,
+    table: TableSpec,
+    free: Mapping[str, st.SearchStrategy[Any]],
+    parents: Sequence[st.SearchStrategy[Row | None]],
+) -> Row | None:
+    if not draw(st.booleans()):
+        return None
+    chosen = [draw(parent) for parent in parents]
+    # The columns are drawn even under an empty parent slot, so emptying a parent does not
+    # shift the choices of the slots after this one.
+    row = {column: draw(free[column]) if column in free else None for column in table.columns}
+    parent_rows = [parent for parent in chosen if parent is not None]
+    if len(parent_rows) < len(chosen):
+        return None
+    return with_parent_keys(table, row, parent_rows)
 
 
-def _parent_candidates(parent: Slots) -> st.SearchStrategy[Slots]:
+def _parent_candidates(draw: st.DrawFn, parent: Slots) -> Slots:
     # One shared parent gives the repeated keys a fan-out needs and leaves the others
     # childless; any slot spreads the children out.
-    first_row = next((row for row in parent if row is not None), None)
-    return st.sampled_from([[first_row], parent])
+    if draw(st.booleans()):
+        return parent
+    return [next((row for row in parent if row is not None), None)]
 
 
 def _without_repeated_keys(table: TableSpec, slots: Slots) -> Slots:
