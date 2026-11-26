@@ -36,7 +36,18 @@ def lock_down(conn: duckdb.DuckDBPyConnection) -> None:
 
 def load_tables(conn: duckdb.DuckDBPyConnection, tables: Mapping[str, pa.Table]) -> None:
     for name, table in tables.items():
-        conn.from_arrow(table).create(name)
+        conn.register(name, table)
+
+
+def build_tables(
+    contract: DataProductContract, rows: Mapping[str, Sequence[Mapping[str, Any]]]
+) -> dict[str, pa.Table]:
+    with connect() as conn:
+        lock_down(conn)
+        create_tables(conn, contract)
+        for name in contract.inputs:
+            insert_rows(conn, name, rows.get(name, ()))
+        return {name: fetch_arrow(conn, name) for name in contract.inputs}
 
 
 def create_tables(conn: duckdb.DuckDBPyConnection, contract: DataProductContract) -> None:
@@ -78,7 +89,13 @@ def require_single_select(conn: duckdb.DuckDBPyConnection, sql: str) -> None:
 
 def run_into(conn: duckdb.DuckDBPyConnection, sql: str, table: str) -> None:
     require_single_select(conn, sql)
-    conn.execute(f"CREATE OR REPLACE TABLE {quote_identifier(table)} AS {sql}")
+    # DuckDB 2.0 runs DELETE, INSERT and UPDATE inside a CTE of a SELECT; only
+    # Arrow views refuse those writes, so no base table may be in reach.
+    base_tables = conn.execute("SELECT table_name FROM duckdb_tables()").fetchall()
+    if base_tables:
+        names = ", ".join(str(row[0]) for row in base_tables)
+        raise RuntimeError(f"contract SQL must not run on a connection with base tables: {names}")
+    conn.register(table, conn.sql(sql).to_arrow_table())
 
 
 def fetch_arrow(conn: duckdb.DuckDBPyConnection, table: str) -> pa.Table:

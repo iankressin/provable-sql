@@ -361,8 +361,12 @@ in-memory database.
     auto-install and auto-load, and sets `lock_configuration = true` before
     any contract SQL runs. Results leave DuckDB as Arrow tables, and pyarrow
     writes the Parquet files. Locking down blocks file and network access but
-    not writes inside the connection, so contract SQL must also be exactly one
-    `SELECT` statement, checked with DuckDB's own parser before it runs.
+    not writes inside the connection. So contract SQL must be exactly one
+    `SELECT` statement, checked with DuckDB's own parser, and the connection
+    that runs it holds no base tables: inputs and results are registered Arrow
+    views, which DuckDB refuses to write to. The second rule is needed because
+    DuckDB 2.0 accepts `DELETE`, `INSERT` and `UPDATE` inside a CTE of a
+    statement that parses as a `SELECT`.
 
 ### Layer 1: Contract (`contracts/`)
 
@@ -1599,8 +1603,10 @@ closed" rule requires.
     not run and are recorded as failed with the error "input schema check
     failed". A relationship check ignores child rows whose key holds a NULL,
     as SQL foreign keys do. For the fuzzer:
-    `drop_rows_failing_row_checks(conn, contract) -> None` (per-row deletions,
-    then child cascade in relationship order) and
+    `drop_rows_failing_row_checks(conn, contract) -> None` (re-registers each
+    input as the rows that pass every per-row check, then drops child rows whose
+    parent is gone, in relationship order, all through `run_into`, since the
+    connection has no base tables to delete from) and
     `assumptions_hold(conn, contract) -> bool`. Every query error becomes a
     failed `CheckResult` with the error text.
 
@@ -1649,10 +1655,10 @@ closed" rule requires.
 *   **Type / Scope**: Fuzzer.
 *   **Proposed Changes**:
     `fuzz(contract, sql, num_cases=50, seed=42, max_shrink_runs=500) -> FuzzResult`.
-    Opens one connection, creates typed empty tables and locks it down.
-    `evaluate(example) -> bool` replaces table contents with parameter-bound
-    inserts (allowed after lock-down), applies per-row deletions, discards on
-    broken assumptions, and runs the SQL and the checks.
+    Opens one connection and locks it down. `evaluate(example) -> bool` builds
+    the example's typed tables with `build_tables`, registers them with
+    `load_tables`, applies per-row deletions, discards on broken assumptions,
+    and runs the SQL and the checks.
     *   **Forced cases** run first, through `evaluate`: every input empty;
         then, for each input in relationship order, that input empty, every
         input that references it (directly or through others) empty, and
@@ -1697,13 +1703,16 @@ closed" rule requires.
 *   **Type / Scope**: The only module that opens DuckDB.
 *   **Proposed Changes**: `connect() -> DuckDBPyConnection` (in-memory,
     `threads = 1`, extension auto-install and auto-load off).
-    `load_tables(conn, tables: Mapping[str, pa.Table])` copies each Arrow table
-    into a DuckDB table named after its input. `create_tables(conn, contract)`
-    and `insert_rows(conn, name, rows)` build typed tables and fill them with
-    parameter-bound inserts, for the fuzzer. `lock_down(conn)` turns external
+    `load_tables(conn, tables: Mapping[str, pa.Table])` registers each Arrow
+    table as a view named after its input.
+    `build_tables(contract, rows) -> dict[str, pa.Table]` builds typed Arrow
+    tables for the fuzzer on its own connection, where `create_tables` and
+    `insert_rows` create typed tables and fill them with parameter-bound
+    inserts. `lock_down(conn)` turns external
     access off and locks the configuration; every caller runs it after loading
-    inputs and before any contract SQL. `run_into(conn, sql, table)` creates a
-    table from a query. `require_single_select(conn, sql)` raises
+    inputs and before any contract SQL. `run_into(conn, sql, table)` runs a
+    query and registers its Arrow result as a view named `table`; it raises if
+    the connection holds a base table. `require_single_select(conn, sql)` raises
     `ContractError` unless DuckDB's parser (`conn.extract_statements`) finds
     exactly one `SELECT` statement. `run_into` calls it, and so must every
     later function that runs contract SQL (checks, assumptions, invariants,
