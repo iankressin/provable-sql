@@ -1,3 +1,4 @@
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache
@@ -12,6 +13,7 @@ from verielt.contracts import LoadedContract, TableSpec
 from verielt.errors import ContractError
 from verielt.results import CheckResult
 from verielt.runtime.engine import (
+    column_types,
     connect,
     fetch_arrow,
     quote_identifier,
@@ -27,6 +29,9 @@ CHECK_ID: Final = "provenance"
 PROV_TABLE = "__prov__"
 SOURCE_ALIAS = "__src"
 EMPTY_LIST = "CAST([] AS VARCHAR[])"
+# The lists are read back by name, and DuckDB binds a repeated name to its first column,
+# so a user column of the same name would replace them.
+RESERVED_NAME = re.compile(r"(?<![A-Za-z0-9_])_prov_", re.IGNORECASE)
 
 
 class Unsupported(Exception):
@@ -47,6 +52,14 @@ def _is_scalar_subquery(node: exp.Expr) -> bool:
     )
 
 
+def _uses_reserved_name(node: exp.Expr) -> bool:
+    if isinstance(node, exp.Identifier):
+        return RESERVED_NAME.search(node.name) is not None
+    if isinstance(node, exp.Literal) and node.is_string:
+        return RESERVED_NAME.search(node.name) is not None
+    return False
+
+
 UNSUPPORTED: tuple[tuple[str, Callable[[exp.Expr], bool]], ...] = (
     ("recursive CTE", lambda node: isinstance(node, exp.With) and bool(node.args.get("recursive"))),
     ("UNION", lambda node: isinstance(node, exp.Union)),
@@ -59,6 +72,7 @@ UNSUPPORTED: tuple[tuple[str, Callable[[exp.Expr], bool]], ...] = (
     ("a scalar subquery", _is_scalar_subquery),
     ("LATERAL", lambda node: isinstance(node, exp.Lateral)),
     ("COLUMNS(...)", lambda node: isinstance(node, exp.Columns)),
+    ("a name starting with _prov_, which provenance reserves", _uses_reserved_name),
 )
 
 
@@ -103,6 +117,8 @@ def capture_provenance(
 ) -> ProvenanceResult:
     inputs = tuple(contract.spec.inputs)
     rewritten = rewrite_for_provenance(sql, contract)
+    if isinstance(rewritten, Rewritten):
+        rewritten = _reserved_input_column(conn, inputs) or rewritten
     if isinstance(rewritten, Fallback):
         table = pa.table({"input": pa.array(inputs, pa.string())})
         return ProvenanceResult(rewritten.reason, table, inputs, _fallback_check(conn))
@@ -178,6 +194,20 @@ def _instrument(
         value = _merge(lists[name], aggregated)
         select.select(exp.alias_(value, prov_column(name), quoted=True), append=True, copy=False)
     return traced
+
+
+def _reserved_input_column(
+    conn: duckdb.DuckDBPyConnection, inputs: Sequence[str]
+) -> Fallback | None:
+    # Undeclared input columns pass the schema check, and SELECT * in a scan carries them.
+    for name in inputs:
+        for column, type_name in column_types(conn, name).items():
+            if RESERVED_NAME.search(column) or RESERVED_NAME.search(type_name):
+                return Fallback(
+                    f"input {name} has column {column} of type {type_name}; "
+                    "provenance reserves names starting with _prov_"
+                )
+    return None
 
 
 def _source_inputs(

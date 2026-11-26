@@ -483,6 +483,22 @@ FALLBACKS = [
         "SELECT DISTINCT order_date FROM orders GROUP BY order_date, currency",
         id="distinct-group-by",
     ),
+    pytest.param(
+        "_prov_",
+        "WITH c AS (SELECT order_date, ['fake'] AS _prov_orders FROM orders) "
+        "SELECT order_date, count(*) AS n FROM c GROUP BY order_date",
+        id="reserved-name-in-cte",
+    ),
+    pytest.param(
+        "_prov_",
+        "SELECT order_date, ['fake'] AS _prov_orders FROM orders GROUP BY order_date",
+        id="reserved-name-in-output",
+    ),
+    pytest.param(
+        "_prov_",
+        "SELECT order_id, s.* FROM (SELECT order_id, {'_prov_orders': ['fake']} AS s FROM orders)",
+        id="reserved-name-in-struct-literal",
+    ),
 ]
 
 
@@ -511,3 +527,53 @@ def test_exception_while_rewriting_falls_back_with_its_text() -> None:
     assert result.mode == "table_level_fallback"
     assert result.fallback_reason == "ValueError: expected one SQL statement, found 2"
     assert result.check.passed, result.check
+
+
+def inputs_with(contract: LoadedContract, column: str, values: pa.Array) -> dict[str, pa.Table]:
+    tables = build_tables(contract.spec, ROWS)
+    return {**tables, "orders": tables["orders"].append_column(column, values)}
+
+
+@pytest.mark.parametrize(
+    ("column", "values", "projection"),
+    [
+        pytest.param("_prov_orders", pa.array([["fake"]] * 3), "", id="input-column"),
+        pytest.param(
+            "meta",
+            pa.array([{"_prov_orders": ["fake"]}] * 3),
+            ", meta.*",
+            id="input-struct-field",
+        ),
+    ],
+)
+def test_input_column_with_a_reserved_name_falls_back(
+    tmp_path: Path, column: str, values: pa.Array, projection: str
+) -> None:
+    sql = f"SELECT order_id{projection} FROM orders"
+    contract = contract_for(tmp_path, sql, {"order_id": "VARCHAR"})
+    with connect() as conn:
+        load_tables(conn, inputs_with(contract, column, values))
+        lock_down(conn)
+        run_into(conn, sql, OUTPUT_TABLE)
+        result = capture_provenance(conn, sql, contract)
+
+    assert result.mode == "table_level_fallback"
+    assert result.fallback_reason is not None
+    assert "_prov_orders" in result.fallback_reason
+
+
+def test_input_column_named_src_rid_does_not_change_ids(tmp_path: Path) -> None:
+    sql = "SELECT order_id, _src_rid FROM orders"
+    contract = contract_for(tmp_path, sql, {"order_id": "VARCHAR"})
+    with connect() as conn:
+        load_tables(conn, inputs_with(contract, "_src_rid", pa.array(["fake"] * 3)))
+        lock_down(conn)
+        run_into(conn, sql, OUTPUT_TABLE)
+        result = capture_provenance(conn, sql, contract)
+
+    assert result.check.passed, result.check
+    assert {k: row["_prov_orders"] for k, row in sidecar(result, "order_id").items()} == {
+        "o1": ["o1"],
+        "o2": ["o2"],
+        "o3": ["o3"],
+    }
