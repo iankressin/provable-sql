@@ -298,6 +298,18 @@ def test_odcs_grain_column_that_is_not_required_fails(
     )
 
 
+def test_odcs_key_that_leaves_required_out_imports_as_not_null(
+    example_dir: Path, contract_path: Path
+) -> None:
+    odcs_path = example_dir / "odcs" / "refunds.yaml"
+    edit_yaml(odcs_path, lambda o: o["schema"][0]["properties"][0].pop("required"))
+
+    refunds = load_contract(contract_path).spec.inputs["refunds"]
+
+    assert refunds.grain == ["refund_id"]
+    assert refunds.columns["refund_id"].nullable is False
+
+
 def test_odcs_type_conflict_fails(contract_path: Path) -> None:
     edit_yaml(contract_path, lambda c: column(c, "refunds", "refund_amount").update(type="FLOAT8"))
     load_contract(contract_path)

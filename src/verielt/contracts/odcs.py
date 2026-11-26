@@ -33,7 +33,7 @@ class _Property(_OdcsModel):
     name: str
     logicalType: str | None = None
     physicalType: str | None = None
-    required: bool = False
+    required: bool | None = None
     primaryKey: bool = False
     primaryKeyPosition: int | None = None
 
@@ -60,9 +60,9 @@ def load_odcs_table(path: Path, schema_name: str | None) -> ImportedTable:
     columns: dict[str, ColumnSpec] = {}
     for prop in schema.properties:
         field = f"schema[{schema.name}].properties[{prop.name}]"
-        columns[prop.name] = ColumnSpec(
-            type=_column_type(prop, path, field), nullable=not prop.required
-        )
+        # A primary key that leaves `required` out cannot hold NULL, as in SQL.
+        required = prop.primaryKey if prop.required is None else prop.required
+        columns[prop.name] = ColumnSpec(type=_column_type(prop, path, field), nullable=not required)
     keyed = sorted(
         (prop for prop in schema.properties if prop.primaryKey),
         key=lambda prop: (prop.primaryKeyPosition is None, prop.primaryKeyPosition or 0),
