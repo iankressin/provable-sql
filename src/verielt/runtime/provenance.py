@@ -109,7 +109,8 @@ def _is_star_modifier(node: exp.Expr) -> bool:
     if not isinstance(node, exp.Star):
         return False
     pattern = isinstance(node.parent, exp.Like | exp.ILike | exp.Glob | exp.RegexpFullMatch)
-    return pattern or any(node.args.get(key) for key in ("except_", "replace", "rename"))
+    # Any argument narrows or changes the star, so a modifier sqlglot adds later falls back too.
+    return pattern or any(node.args.get(key) for key in exp.Star.arg_types)
 
 
 # Checked over every statement before any rewrite. A set operation and PIVOT need no entry:

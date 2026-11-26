@@ -769,6 +769,8 @@ FALLBACKS = [
             ("replace", "* REPLACE (upper(currency) AS currency)"),
             ("rename", "* RENAME (currency AS cur)"),
             ("like", "* LIKE 'order%'"),
+            ("ilike", "* ILIKE 'ORDER%'"),
+            ("not-ilike", "* NOT ILIKE 'ORDER%'"),
             ("similar-to", "* SIMILAR TO 'order.*'"),
             ("glob", "* GLOB 'order*'"),
         ]
