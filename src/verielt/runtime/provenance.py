@@ -2,7 +2,7 @@ import re
 import secrets
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from functools import cache
+from functools import cache, partial
 from typing import Final, Literal
 
 import duckdb
@@ -11,13 +11,13 @@ import sqlglot
 from sqlglot import exp
 from sqlglot.optimizer.scope import Scope
 
-from verielt.contracts import LoadedContract, TableSpec
+from verielt.contracts import ConservationSpec, LoadedContract, ReferenceEquivalenceSpec, TableSpec
 from verielt.errors import ContractError
 from verielt.results import CheckResult
 from verielt.runtime.engine import column_types, connect, fetch_arrow, quote_identifier, run_into
 from verielt.static_analysis.lineage import DIALECT, ScopeView, parse, scope_views
-from verielt.verification.input_checks import Check, CheckError, Outcome, count_check, one_value
-from verielt.verification.invariants import OUTPUT_TABLE
+from verielt.verification.input_checks import Check, CheckError, Outcome, one_value
+from verielt.verification.invariants import FLOAT_TYPES, OUTPUT_TABLE
 
 ProvenanceMode = Literal["tuple_level", "table_level_fallback"]
 
@@ -184,21 +184,25 @@ def capture_provenance(
         table = pa.table({"input": pa.array(inputs, pa.string())})
         return ProvenanceResult(rewritten.reason, table, inputs, _fallback_check(conn))
     grain = contract.spec.output.grain or []
-    check = count_check(
+    tolerance = _float_tolerance(contract)
+    check = Check(
         CHECK_ID,
         CHECK_ID,
-        "the provenance sidecar has the same grain keys as the output",
-        _unmatched_keys_sql(grain),
+        "the provenance query gives the output's rows, with DOUBLE cells within the tolerance",
+        partial(_rows_match, grain, tolerance),
     )
     try:
         _require_grain_values(conn, contract, rewritten.columns)
         run_into(conn, rewritten.sql, PROV_TABLE)
         _require_list_columns_last(conn, list(rewritten.columns.values()))
+        # The provenance query is sqlglot's copy of the SQL, run a second time, so any change
+        # between the two runs must show in the rows, not only in the grain keys.
+        result = check.run(conn)
         run_into(conn, _sidecar_sql(grain, inputs, rewritten.columns), PROV_TABLE)
         _require_list_columns_last(conn, [prov_column(name) for name in inputs])
     except (duckdb.Error, ContractError, CheckError) as exc:
         return ProvenanceResult(None, None, inputs, check.fail(str(exc)))
-    return ProvenanceResult(None, fetch_arrow(conn, PROV_TABLE), inputs, check.run(conn))
+    return ProvenanceResult(None, fetch_arrow(conn, PROV_TABLE), inputs, result)
 
 
 def rewrite_for_provenance(
@@ -552,10 +556,7 @@ def _require_grain_values(
 def _require_list_columns_last(conn: duckdb.DuckDBPyConnection, names: Sequence[str]) -> None:
     # A view renames a repeated column (p, p_1) while SELECT p still reads the first copy,
     # so a copy of a list column shows up as a renamed column in the last places.
-    described = [
-        (str(row[0]), str(row[1]))
-        for row in conn.execute(f"DESCRIBE {quote_identifier(PROV_TABLE)}").fetchall()
-    ]
+    described = _described(conn, PROV_TABLE)
     found = described[len(described) - len(names) :]
     seen = [name.lower() for name, _ in described]
     if found != [(name, LIST_TYPE) for name in names] or any(
@@ -580,15 +581,81 @@ def _sidecar_sql(grain: Sequence[str], inputs: Sequence[str], columns: Mapping[s
     return f"SELECT {', '.join(selected)} FROM {quote_identifier(PROV_TABLE)} ORDER BY {keys}"
 
 
-def _unmatched_keys_sql(grain: Sequence[str]) -> str:
-    keys = ", ".join(quote_identifier(column) for column in grain)
-    prov = f"SELECT {keys} FROM {quote_identifier(PROV_TABLE)}"
-    output = f"SELECT {keys} FROM {quote_identifier(OUTPUT_TABLE)}"
-    # EXCEPT ALL also counts a grain key that the provenance query repeats.
+def _float_tolerance(contract: LoadedContract) -> float:
+    """The smallest tolerance the contract declares; with none, DOUBLE cells must be equal."""
+    tolerances = [
+        invariant.tolerance
+        for invariant in contract.spec.invariants
+        if isinstance(invariant, ConservationSpec | ReferenceEquivalenceSpec)
+    ]
+    return min(tolerances, default=0.0)
+
+
+def _rows_match(grain: Sequence[str], tolerance: float, conn: duckdb.DuckDBPyConnection) -> Outcome:
+    unmatched = one_value(conn, _unmatched_rows_sql(conn, grain, tolerance))
+    return Outcome(passed=unmatched == 0, observed=unmatched, expected=0, tolerance=tolerance)
+
+
+def _unmatched_rows_sql(
+    conn: duckdb.DuckDBPyConnection, grain: Sequence[str], tolerance: float
+) -> str:
+    """Count output and provenance rows with no equal row on the other side.
+
+    A row pairs with one that has the same grain key and the same number within that key,
+    so a key repeated on one side leaves a row unmatched, as a multiset comparison would.
+    DOUBLE runs can differ in the last bits because the rewritten plan sums in another order.
+    """
+    output = _described(conn, OUTPUT_TABLE)
+    prov = _described(conn, PROV_TABLE)[: len(output)]
+    if [kind for _, kind in prov] != [kind for _, kind in output]:
+        raise CheckError(f"the provenance query gives columns {prov}, the output {output}")
+    names = [name.lower() for name, _ in output]
+    missing = [column for column in grain if column.lower() not in names]
+    if missing:
+        raise CheckError(f"the output has no grain column {', '.join(missing)}")
+    keys = [names.index(column.lower()) for column in grain]
+    cells = [f"c{index}" for index in range(len(output))]
+
+    def numbered(table: str, columns: list[tuple[str, str]]) -> str:
+        renamed = ", ".join(
+            f"{quote_identifier(name)} AS {cell}"
+            for (name, _), cell in zip(columns, cells, strict=True)
+        )
+        partition = ", ".join(cells[index] for index in keys)
+        return (
+            f"SELECT *, row_number() OVER (PARTITION BY {partition} ORDER BY {', '.join(cells)}) "
+            f"AS __row__ FROM (SELECT {renamed} FROM {quote_identifier(table)})"
+        )
+
+    same = [f"o.{cells[index]} IS NOT DISTINCT FROM p.{cells[index]}" for index in keys]
+    same.append("o.__row__ = p.__row__")
+    differs = [
+        "o.__row__ IS NULL",
+        "p.__row__ IS NULL",
+        *(
+            _cell_differs(cell, kind, tolerance)
+            for index, (cell, (_, kind)) in enumerate(zip(cells, output, strict=True))
+            if index not in keys
+        ),
+    ]
     return (
-        f"SELECT COUNT(*) FROM (({prov} EXCEPT ALL {output}) "
-        f"UNION ALL ({output} EXCEPT ALL {prov}))"
+        f"WITH o AS ({numbered(OUTPUT_TABLE, output)}), p AS ({numbered(PROV_TABLE, prov)}) "
+        f"SELECT COUNT(*) FROM o FULL OUTER JOIN p ON {' AND '.join(same)} "
+        f"WHERE {' OR '.join(differs)}"
     )
+
+
+def _cell_differs(cell: str, kind: str, tolerance: float) -> str:
+    differs = f"o.{cell} IS DISTINCT FROM p.{cell}"
+    if kind not in FLOAT_TYPES:
+        return differs
+    within = f"COALESCE(abs(o.{cell} - p.{cell}) <= {tolerance!r}, FALSE)"
+    return f"({differs} AND NOT {within})"
+
+
+def _described(conn: duckdb.DuckDBPyConnection, table: str) -> list[tuple[str, str]]:
+    rows = conn.execute(f"DESCRIBE {quote_identifier(table)}").fetchall()
+    return [(str(row[0]), str(row[1])) for row in rows]
 
 
 def _call(name: str, *args: exp.Expr) -> exp.Expr:

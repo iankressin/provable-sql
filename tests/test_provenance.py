@@ -313,34 +313,89 @@ def test_multi_column_grain_contract_traces_each_line(tmp_path: Path) -> None:
     ]
 
 
-@pytest.mark.parametrize(
-    "forced_output",
-    [
-        pytest.param(
-            f"SELECT * FROM {OUTPUT_TABLE} WHERE order_date = DATE '2026-10-01'", id="missing-key"
-        ),
-        pytest.param(
-            f"SELECT * FROM {OUTPUT_TABLE} UNION ALL "
-            f"SELECT * FROM {OUTPUT_TABLE} WHERE order_date = DATE '2026-10-01'",
-            id="repeated-key",
-        ),
-    ],
-)
-def test_grain_key_mismatch_fails_the_check(forced_output: str) -> None:
-    contract = example_contract()
+def capture_against(contract: LoadedContract, forced_output: str) -> ProvenanceResult:
+    """Capture after replacing the output, as if the output run had given other rows."""
     with connect() as conn:
         load_tables(conn, build_tables(contract.spec, ROWS))
         lock_down(conn)
         run_into(conn, contract.sql_text, OUTPUT_TABLE)
         run_into(conn, forced_output, OUTPUT_TABLE)
-        result = capture_provenance(conn, contract.sql_text, contract)
+        return capture_provenance(conn, contract.sql_text, contract)
+
+
+@pytest.mark.parametrize(
+    ("forced_output", "unmatched"),
+    [
+        pytest.param(
+            f"SELECT * FROM {OUTPUT_TABLE} WHERE order_date = DATE '2026-10-01'",
+            1,
+            id="missing-key",
+        ),
+        pytest.param(
+            f"SELECT * FROM {OUTPUT_TABLE} UNION ALL "
+            f"SELECT * FROM {OUTPUT_TABLE} WHERE order_date = DATE '2026-10-01'",
+            1,
+            id="repeated-key",
+        ),
+        pytest.param(
+            f"SELECT order_date, gross_revenue + 0.02 AS gross_revenue, total_refunds, "
+            f"net_revenue FROM {OUTPUT_TABLE}",
+            2,
+            id="double-beyond-tolerance",
+        ),
+    ],
+)
+def test_output_rows_the_provenance_query_does_not_give_fail_the_check(
+    forced_output: str, unmatched: int
+) -> None:
+    result = capture_against(example_contract(), forced_output)
 
     assert result.mode == "tuple_level"
     assert result.check.id == "provenance"
     assert result.check.kind == "provenance"
     assert not result.check.passed
-    assert result.check.observed == 1
+    assert result.check.observed == unmatched
     assert result.check.expected == 0
+
+
+def test_double_cells_within_the_contract_tolerance_pass() -> None:
+    forced = (
+        f"SELECT order_date, gross_revenue + 1e-12 AS gross_revenue, total_refunds, "
+        f"net_revenue FROM {OUTPUT_TABLE}"
+    )
+    result = capture_against(example_contract(), forced)
+
+    assert result.check.passed, result.check
+    assert result.check.tolerance == 0.01
+
+
+def test_double_cells_compare_exactly_when_the_contract_has_no_tolerance(tmp_path: Path) -> None:
+    sql = "SELECT order_date, sum(gross_amount) AS g FROM orders GROUP BY order_date"
+    contract = contract_for(tmp_path, sql, {"order_date": "DATE"})
+    result = capture_against(contract, f"SELECT order_date, g + 1e-12 AS g FROM {OUTPUT_TABLE}")
+
+    assert not result.check.passed
+    assert result.check.observed == 2
+    assert result.check.tolerance == 0.0
+
+
+def test_a_changed_integer_cell_fails_the_check(tmp_path: Path) -> None:
+    sql = "SELECT order_date, count(*) AS n FROM orders GROUP BY order_date"
+    contract = contract_for(tmp_path, sql, {"order_date": "DATE"})
+    forced = f"SELECT order_date, CASE WHEN n = 1 THEN 5 ELSE n END AS n FROM {OUTPUT_TABLE}"
+    result = capture_against(contract, forced)
+
+    assert not result.check.passed
+    assert result.check.observed == 1
+
+
+def test_output_columns_the_provenance_query_does_not_give_fail_the_check() -> None:
+    forced = f"SELECT *, 1 AS extra FROM {OUTPUT_TABLE}"
+    result = capture_against(example_contract(), forced)
+
+    assert not result.check.passed
+    assert result.check.error is not None
+    assert "extra" in result.check.error
 
 
 def test_rewritten_query_that_errors_fails_the_check() -> None:
