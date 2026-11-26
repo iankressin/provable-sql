@@ -26,7 +26,14 @@ class ArtifactPaths:
 
 
 def product_dir(publish_dir: Path, product: str) -> Path:
-    return Path(publish_dir) / product
+    """The product's folder, which must sit directly under the publish folder."""
+    if not is_product_name(product):
+        raise VerieltError(f"product name {product!r} must be {PRODUCT_NAME_RULE}")
+    publish_dir = Path(publish_dir)
+    folder = publish_dir / product
+    if folder.resolve().parent != publish_dir.resolve():
+        raise VerieltError(f"{folder}: resolves to {folder.resolve()}, outside {publish_dir}")
+    return folder
 
 
 def new_staging_dir(product_dir: Path) -> tuple[str, Path]:

@@ -15,6 +15,7 @@ import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from conftest import BAD_PRODUCT_NAMES
 from pydantic import ValidationError
 
 from verielt.errors import KeyFileError, VerieltError
@@ -652,3 +653,29 @@ def test_evidence_round_trips_through_a_file(
     assert raw["runtime_invariants"][0]["rhs"] is None
     assert loaded == bundle
     assert verify_bundle_signature(loaded, load_public_key(keys.public_path), raw)
+
+
+@pytest.mark.parametrize("name", BAD_PRODUCT_NAMES)
+def test_product_dir_rejects_a_name_that_is_not_a_plain_folder_name(
+    tmp_path: Path, name: str
+) -> None:
+    with pytest.raises(VerieltError, match="letters, digits"):
+        product_dir(tmp_path / "publish", name)
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_product_dir_rejects_a_folder_that_resolves_outside_the_publish_folder(
+    tmp_path: Path,
+) -> None:
+    publish = tmp_path / "publish"
+    publish.mkdir()
+    (tmp_path / "elsewhere").mkdir()
+    (publish / "mart").symlink_to(tmp_path / "elsewhere", target_is_directory=True)
+
+    with pytest.raises(VerieltError, match="outside"):
+        product_dir(publish, "mart")
+
+
+def test_product_dir_names_a_folder_directly_under_the_publish_folder(tmp_path: Path) -> None:
+    assert product_dir(tmp_path, "mart_daily-revenue.v2") == tmp_path / "mart_daily-revenue.v2"
