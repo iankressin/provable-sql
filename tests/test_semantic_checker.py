@@ -21,7 +21,7 @@ REFUND_TOTALS = (
     "WITH refund_totals AS ("
     "SELECT order_id, SUM(refund_amount) AS refund_total FROM refunds GROUP BY order_id) "
 )
-DAILY = "SELECT o.order_date, {amount} AS amount FROM orders o {rest} GROUP BY o.order_date"
+DAILY = "SELECT o.order_date, {amount} AS amount FROM {source} o {rest} GROUP BY o.order_date"
 FANOUT = "JOIN refunds r ON r.order_id = o.order_id"
 REVERSED = "FROM refunds r JOIN orders o ON o.order_id = r.order_id"
 TO_CUSTOMERS = "JOIN customers c ON c.customer_id = o.customer_id"
@@ -78,8 +78,8 @@ def with_customers(contract: DataProductContract) -> DataProductContract:
     return contract.model_copy(update={"inputs": inputs})
 
 
-def daily(amount: str, rest: str = "") -> str:
-    return DAILY.format(amount=amount, rest=rest)
+def daily(amount: str, rest: str = "", source: str = "orders") -> str:
+    return DAILY.format(amount=amount, rest=rest, source=source)
 
 
 def rule_ids(contract: DataProductContract, sql: str) -> list[str]:
@@ -257,6 +257,81 @@ def test_sem003_off_when_fanout_allowed(contract: DataProductContract) -> None:
     sql = daily("SUM(o.gross_amount * o.fx_rate)", FANOUT)
 
     assert rule_ids(with_flags(contract, allow_fanout=True), sql) == []
+
+
+USD = "WITH usd AS (SELECT * FROM orders WHERE currency = 'USD')"
+STAGED_NET_REVENUE = (
+    "SELECT o.order_date, MIN(o.gross_amount) AS gross_revenue, "
+    "SUM(r.refund_amount) AS total_refunds, 0.0 AS net_revenue {joined} GROUP BY o.order_date"
+)
+
+
+@pytest.mark.parametrize(
+    "joined",
+    [
+        "FROM usd o JOIN refunds r ON r.order_id = o.order_id",
+        "FROM refunds r JOIN usd o ON o.order_id = r.order_id",
+    ],
+    ids=["staging-first", "staging-second"],
+)
+def test_sem003_staging_cte_keeps_the_grain_of_its_source(
+    example: DataProductContract, joined: str
+) -> None:
+    sql = f"{USD} {STAGED_NET_REVENUE.format(joined=joined)}"
+
+    assert rule_ids(example, sql) == []
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        (
+            daily("SUM(r.refund_amount)", FANOUT, "(SELECT * FROM orders WHERE currency = 'USD')"),
+            [],
+        ),
+        (
+            f"{USD}, busy AS (SELECT order_id, order_date FROM usd "
+            "QUALIFY COUNT(*) OVER (PARTITION BY order_date) > 1) "
+            + daily("SUM(r.refund_amount)", FANOUT, "busy"),
+            [],
+        ),
+        (
+            "WITH usd AS (SELECT order_id AS id, order_date FROM orders WHERE currency = 'USD') "
+            + daily("SUM(r.refund_amount)", "JOIN refunds r ON r.order_id = o.id", "usd"),
+            [],
+        ),
+        (
+            "WITH dated AS (SELECT customer_id, order_date FROM orders) "
+            + daily("SUM(c.credit_limit)", TO_CUSTOMERS, "dated"),
+            [SEM003],
+        ),
+        (f"{USD} " + daily("SUM(o.gross_amount * o.fx_rate)", FANOUT, "usd"), [SEM003]),
+        (
+            "WITH twice AS (SELECT o.*, UNNEST([1, 2]) AS copy FROM orders o) "
+            + daily("SUM(r.refund_amount)", FANOUT, "twice"),
+            [SEM003],
+        ),
+        (
+            "WITH long AS (SELECT * FROM orders "
+            "UNPIVOT (figure FOR measure IN (gross_amount, fx_rate))) "
+            + daily("SUM(r.refund_amount)", FANOUT, "long"),
+            [SEM003],
+        ),
+    ],
+    ids=[
+        "subquery",
+        "two-levels",
+        "renamed-grain-column",
+        "dropped-grain-column",
+        "sums-the-staged-side",
+        "unnest-in-projection",
+        "unpivot",
+    ],
+)
+def test_sem003_staging_scope_grain(
+    contract: DataProductContract, sql: str, expected: list[str]
+) -> None:
+    assert rule_ids(with_customers(contract), sql) == expected
 
 
 JOINED = (
@@ -450,6 +525,12 @@ def test_sem006_names_the_table(contract: DataProductContract) -> None:
             "GROUP BY t.order_date, t.currency",
             [],
         ),
+        (
+            "WITH t AS (SELECT o.order_date, o.currency AS cur, o.gross_amount FROM orders o) "
+            "SELECT t.order_date, SUM(t.gross_amount) AS amount FROM t "
+            "GROUP BY t.order_date, t.cur",
+            [],
+        ),
     ],
     ids=[
         "sum-unconverted",
@@ -459,6 +540,7 @@ def test_sem006_names_the_table(contract: DataProductContract) -> None:
         "converted",
         "through-cte",
         "through-cte-grouped",
+        "through-cte-grouped-by-renamed-currency",
     ],
 )
 def test_sem007_mixed_unit_aggregate(
