@@ -19,14 +19,18 @@ def quote_identifier(name: str) -> str:
 
 
 def connect() -> duckdb.DuckDBPyConnection:
-    return duckdb.connect(
+    conn = duckdb.connect(
         ":memory:",
         config={
             "threads": 1,
             "autoinstall_known_extensions": False,
             "autoload_known_extensions": False,
+            "python_enable_replacements": False,
         },
     )
+    # DuckDB 2.0.1 rejects TimeZone in the connect config once autoload is off.
+    conn.execute("SET TimeZone = 'UTC'")
+    return conn
 
 
 def lock_down(conn: duckdb.DuckDBPyConnection) -> None:
@@ -73,7 +77,18 @@ def insert_rows(
     )
 
 
-def require_single_select(conn: duckdb.DuckDBPyConnection, sql: str) -> None:
+def check_contract_sql(conn: duckdb.DuckDBPyConnection, sql: str) -> None:
+    settings = conn.execute(
+        "SELECT current_setting('enable_external_access'), current_setting('lock_configuration')"
+    ).fetchall()
+    if settings != [(False, True)]:
+        raise RuntimeError("contract SQL must run on a locked-down connection")
+    # DuckDB 2.0 runs DELETE, INSERT and UPDATE inside a CTE of a SELECT; only
+    # Arrow views refuse those writes, so no base table may be in reach.
+    base_tables = conn.execute("SELECT table_name FROM duckdb_tables()").fetchall()
+    if base_tables:
+        names = ", ".join(str(row[0]) for row in base_tables)
+        raise RuntimeError(f"contract SQL must not run on a connection with base tables: {names}")
     try:
         statements = conn.extract_statements(sql)
     except duckdb.Error as exc:
@@ -88,13 +103,7 @@ def require_single_select(conn: duckdb.DuckDBPyConnection, sql: str) -> None:
 
 
 def run_into(conn: duckdb.DuckDBPyConnection, sql: str, table: str) -> None:
-    require_single_select(conn, sql)
-    # DuckDB 2.0 runs DELETE, INSERT and UPDATE inside a CTE of a SELECT; only
-    # Arrow views refuse those writes, so no base table may be in reach.
-    base_tables = conn.execute("SELECT table_name FROM duckdb_tables()").fetchall()
-    if base_tables:
-        names = ", ".join(str(row[0]) for row in base_tables)
-        raise RuntimeError(f"contract SQL must not run on a connection with base tables: {names}")
+    check_contract_sql(conn, sql)
     conn.register(table, conn.sql(sql).to_arrow_table())
 
 
@@ -113,12 +122,11 @@ def normalize_type(name: str) -> str:
         raise ContractError(
             f"unsupported type {name!r}; expected a name like VARCHAR, DECIMAL(18, 3) or INTEGER[]"
         )
-    conn = connect()
-    try:
+    with connect() as conn:
         lock_down(conn)
-        rows = conn.execute(f"SELECT typeof(CAST(NULL AS {name}))").fetchall()
-    except duckdb.Error as exc:
-        raise ContractError(f"unknown type {name!r}: {str(exc).splitlines()[0]}") from exc
-    finally:
-        conn.close()
-    return str(rows[0][0])
+        try:
+            null = conn.sql(f"SELECT CAST(NULL AS {name}) AS v").to_arrow_table()
+        except duckdb.Error as exc:
+            raise ContractError(f"unknown type {name!r}: {str(exc).splitlines()[0]}") from exc
+        conn.register("t", null)
+        return column_types(conn, "t")["v"]

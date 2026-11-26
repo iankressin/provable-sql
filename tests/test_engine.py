@@ -1,3 +1,4 @@
+import time
 from collections.abc import Iterator
 from datetime import date
 from pathlib import Path
@@ -11,11 +12,13 @@ from verielt.errors import ContractError
 from verielt.runtime import engine
 from verielt.runtime.engine import (
     build_tables,
+    check_contract_sql,
     column_types,
     connect,
     fetch_arrow,
     load_tables,
     lock_down,
+    normalize_type,
     run_into,
 )
 
@@ -94,6 +97,61 @@ def test_connection_with_base_table_is_refused() -> None:
         assert order_ids(conn) == ORDER_IDS
     finally:
         conn.close()
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [[], ["SET enable_external_access = false"], ["SET lock_configuration = true"]],
+)
+def test_connection_not_locked_down_is_refused(settings: list[str]) -> None:
+    with connect() as conn:
+        for setting in settings:
+            conn.execute(setting)
+
+        with pytest.raises(RuntimeError, match="locked-down"):
+            check_contract_sql(conn, "SELECT 1")
+
+
+def test_copy_inside_cte_writes_no_file(conn: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+    target = tmp_path / "out.csv"
+
+    with pytest.raises(duckdb.PermissionException):
+        run_into(conn, f"WITH c AS (COPY (SELECT 1) TO '{target}') SELECT * FROM c", "__output__")
+
+    assert not target.exists()
+
+
+def test_python_variables_are_not_readable_by_name() -> None:
+    leak = ORDERS  # noqa: F841  read only by name, through DuckDB's replacement scan
+
+    with connect() as conn, pytest.raises(duckdb.CatalogException):
+        conn.execute("SELECT * FROM leak")
+
+
+@pytest.fixture
+def tokyo_local_zone(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    # On a machine already in UTC the test would pass even without TimeZone = 'UTC'.
+    monkeypatch.setenv("TZ", "Asia/Tokyo")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
+
+
+@pytest.mark.usefixtures("tokyo_local_zone")
+def test_zoned_timestamps_leave_in_utc() -> None:
+    with connect() as conn:
+        lock_down(conn)
+        run_into(conn, "SELECT TIMESTAMPTZ '2026-10-01 12:00:00+02' AS t", "__output__")
+
+        assert fetch_arrow(conn, "__output__").schema.field("t").type.tz == "UTC"
+
+
+@pytest.mark.parametrize(
+    ("name", "normalized"), [("HUGEINT", "DECIMAL(38,0)"), ("FLOAT8", "DOUBLE")]
+)
+def test_normalize_type_gives_arrow_round_trip_type(name: str, normalized: str) -> None:
+    assert normalize_type(name) == normalized
 
 
 @pytest.mark.parametrize(
