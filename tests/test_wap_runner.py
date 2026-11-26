@@ -5,9 +5,11 @@ from pathlib import Path
 from typing import Any
 
 import duckdb
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import sqlglot
+import yaml
 from conftest import FIXED_NOW, PRODUCT, PublishedProduct, make_data
 
 import verielt
@@ -18,7 +20,8 @@ from verielt.evidence import EvidencePayload, FailedRun, Product, load_evidence
 from verielt.runtime import compute_table_digest, wap_runner
 from verielt.runtime.attestation import KeyInfo, load_public_key, verify_bundle_signature
 from verielt.runtime.engine import connect, load_tables, lock_down
-from verielt.runtime.layout import resolve_current
+from verielt.runtime.hashing import table_digest
+from verielt.runtime.layout import resolve_current, run_artifacts
 from verielt.runtime.provenance import ProvenanceResult, capture_provenance
 from verielt.runtime.wap_runner import RunResult, run_pipeline
 
@@ -417,3 +420,92 @@ def test_two_runs_on_the_same_inputs_give_identical_fingerprints(
     assert second.artifacts.output == first.artifacts.output
     assert second.artifacts.provenance == first.artifacts.provenance
     assert second.model_dump(exclude={"run_id"}) == first.model_dump(exclude={"run_id"})
+
+
+EVENTS = pa.table(
+    {
+        "event_id": ["e1", "e2"],
+        "seen_at": pa.array(
+            [datetime(2026, 10, 1, 1, 2, 3), datetime(2026, 10, 1, 4, 5, 6)], pa.timestamp("us")
+        ),
+    }
+)
+SECONDS_SQL = "SELECT CAST(seen_at AS TIMESTAMP_S) AS at_s, event_id FROM events"
+
+
+def event_contract(folder: Path, sql: str) -> Path:
+    """A one-input product whose grain is a TIMESTAMP_S column."""
+    folder.mkdir()
+    pq.write_table(EVENTS, folder / "events.parquet")
+    (folder / "model.sql").write_text(sql, encoding="utf-8")
+    contract = {
+        "apiVersion": "verielt/v1",
+        "kind": "DataProductContract",
+        "metadata": {"name": "event_times", "version": "1", "owner": "tests"},
+        "inputs": {
+            "events": {
+                "path": "events.parquet",
+                "grain": ["event_id"],
+                "columns": {
+                    "event_id": {"type": "VARCHAR", "nullable": False},
+                    "seen_at": {"type": "TIMESTAMP", "nullable": False},
+                },
+            }
+        },
+        "transformation": {"dialect": "duckdb", "sql_path": "model.sql"},
+        "output": {
+            "grain": ["at_s"],
+            "columns": {
+                "at_s": {"type": "TIMESTAMP_S", "nullable": False},
+                "event_id": {"type": "VARCHAR", "nullable": False},
+            },
+        },
+        "invariants": [],
+    }
+    path = folder / "contract.yaml"
+    path.write_text(yaml.safe_dump(contract, sort_keys=False), encoding="utf-8")
+    return path
+
+
+def test_fingerprints_describe_the_files_when_parquet_changes_a_type(
+    tmp_path: Path, keys: KeyInfo
+) -> None:
+    contract_path = event_contract(tmp_path / "events", SECONDS_SQL)
+
+    result = run_pipeline(
+        contract_path, tmp_path / "published", keys.private_path, run_fuzzer=False
+    )
+
+    assert result.status == "published" and result.run_dir is not None
+    assert result.evidence_path is not None
+    artifacts = load_evidence(result.evidence_path)[0].payload.artifacts
+    paths = run_artifacts(result.run_dir, "event_times")
+    # Parquet has no seconds unit, so the files hold milliseconds.
+    assert pq.read_schema(paths.data).field("at_s").type == pa.timestamp("ms")
+    assert artifacts.output.logical_digest_sha256 == compute_table_digest(paths.data)[1]
+    assert artifacts.provenance.logical_digest_sha256 == compute_table_digest(paths.provenance)[1]
+    with connect() as conn:
+        lock_down(conn)
+        load_tables(conn, {"events": EVENTS})
+        in_memory = conn.sql(SECONDS_SQL).to_arrow_table()
+    assert table_digest(in_memory)[1] != artifacts.output.logical_digest_sha256
+
+
+def test_table_level_provenance_publishes_and_records_its_reason(
+    tmp_path: Path, keys: KeyInfo
+) -> None:
+    union = f"{SECONDS_SQL} WHERE event_id = 'e1' UNION ALL {SECONDS_SQL} WHERE event_id <> 'e1'"
+    contract_path = event_contract(tmp_path / "events", union)
+
+    result = run_pipeline(
+        contract_path, tmp_path / "published", keys.private_path, run_fuzzer=False
+    )
+
+    assert result.status == "published" and result.run_dir is not None
+    assert result.provenance_mode == "table_level_fallback"
+    assert result.evidence_path is not None
+    provenance = load_evidence(result.evidence_path)[0].payload.artifacts.provenance
+    assert provenance.mode == "table_level_fallback"
+    assert provenance.fallback_reason is not None and "UNION" in provenance.fallback_reason
+    sidecar = pq.read_table(run_artifacts(result.run_dir, "event_times").provenance)
+    assert sidecar.to_pylist() == [{"input": "events"}]
