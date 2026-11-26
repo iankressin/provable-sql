@@ -22,6 +22,7 @@ REFUND_TOTALS = (
     "SELECT order_id, SUM(refund_amount) AS refund_total FROM refunds GROUP BY order_id) "
 )
 DAILY = "SELECT o.order_date, {amount} AS amount FROM orders o {rest} GROUP BY o.order_date"
+FANOUT = "JOIN refunds r ON r.order_id = o.order_id"
 
 
 @pytest.fixture
@@ -136,6 +137,90 @@ def test_sem002_converted_amount_is_in_the_target_unit(
 
     assert violation.rule_id == SEM002
     assert violation.message == "output column amount is in USD, but the contract says EUR"
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        (daily("SUM(o.gross_amount * o.fx_rate)", FANOUT), [SEM003]),
+        (daily("SUM(r.refund_amount)", FANOUT), []),
+        (
+            REFUND_TOTALS
+            + daily(
+                "SUM(o.gross_amount * o.fx_rate)",
+                "LEFT JOIN refund_totals rt ON rt.order_id = o.order_id",
+            ),
+            [],
+        ),
+        (
+            REFUND_TOTALS
+            + daily("SUM(o.gross_amount * o.fx_rate)", "JOIN refund_totals rt USING (order_id)"),
+            [],
+        ),
+        (
+            "WITH refunded AS (SELECT DISTINCT order_id FROM refunds) "
+            + daily(
+                "SUM(o.gross_amount * o.fx_rate)", "JOIN refunded d ON d.order_id = o.order_id"
+            ),
+            [],
+        ),
+        (daily("COUNT(*)", FANOUT), [SEM003]),
+        (daily("MIN(o.gross_amount * o.fx_rate)", FANOUT), []),
+        (daily("MAX(o.gross_amount * o.fx_rate)", FANOUT), []),
+        (daily("COUNT(DISTINCT o.order_id)", FANOUT), []),
+        (
+            "SELECT o.order_date, SUM(r.refund_amount) AS amount FROM refunds r "
+            "JOIN orders o ON o.order_id = r.order_id "
+            "JOIN refunds r2 ON r2.order_id = o.order_id GROUP BY o.order_date",
+            [SEM003],
+        ),
+    ],
+    ids=[
+        "sum-order-amounts",
+        "sum-refund-amounts",
+        "pre-aggregated-cte",
+        "pre-aggregated-cte-using",
+        "distinct-cte",
+        "count-star",
+        "min",
+        "max",
+        "count-distinct",
+        "chain-sums-earlier-side",
+    ],
+)
+def test_sem003_unsafe_join_fanout(
+    contract: DataProductContract, sql: str, expected: list[str]
+) -> None:
+    assert rule_ids(contract, sql) == expected
+
+
+def test_sem003_reports_the_join_and_the_uncovered_grain(contract: DataProductContract) -> None:
+    [violation] = check_sql(contract, daily("SUM(o.gross_amount * o.fx_rate)", FANOUT)).violations
+
+    assert violation.sql_snippet == "JOIN refunds AS r ON r.order_id = o.order_id"
+    assert "does not cover its grain [refund_id]" in violation.message
+
+
+def test_sem003_off_when_fanout_allowed(contract: DataProductContract) -> None:
+    sql = daily("SUM(o.gross_amount * o.fx_rate)", FANOUT)
+
+    assert rule_ids(with_flags(contract, allow_fanout=True), sql) == []
+
+
+@pytest.mark.parametrize(
+    ("joined", "expected"),
+    [
+        ("FROM orders o CROSS JOIN refunds r", [SEM004]),
+        ("FROM orders o JOIN refunds r", [SEM004]),
+        ("FROM orders o, refunds r WHERE r.refund_amount > 0", [SEM004]),
+        ("FROM orders o, refunds r WHERE r.order_id = o.order_id", []),
+    ],
+    ids=["cross-join", "join-without-on", "comma-without-equality", "comma-with-equality"],
+)
+def test_sem004_cross_join(contract: DataProductContract, joined: str, expected: list[str]) -> None:
+    sql = f"SELECT o.order_date, r.refund_amount AS amount {joined}"
+
+    assert rule_ids(contract, sql) == expected
 
 
 @pytest.mark.parametrize(

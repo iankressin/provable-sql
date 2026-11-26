@@ -10,8 +10,10 @@ from verielt.contracts.models import DataProductContract, OutputSpec
 from verielt.results import SemanticViolation, Severity, StaticCheckResult
 from verielt.static_analysis.lineage import (
     DIALECT,
+    JoinStep,
     ScopeView,
     Source,
+    and_terms,
     parse,
     scope_views,
 )
@@ -33,20 +35,24 @@ from verielt.static_analysis.units import (
 
 CHECKER_ERROR = "SEM000_CHECKER_ERROR"
 NON_ADDITIVE_AGG = "SEM001_NON_ADDITIVE_AGG"
+UNSAFE_JOIN_FANOUT = "SEM003_UNSAFE_JOIN_FANOUT"
+CROSS_JOIN = "SEM004_CROSS_JOIN"
 MIXED_UNIT_AGG = "SEM007_MIXED_UNIT_AGG"
 
 
 @dataclass(frozen=True)
 class TableShape:
     columns: dict[str, ColumnMeta]
+    grain: frozenset[str] | None
 
 
-UNSEEN = TableShape({})
+UNSEEN = TableShape({}, None)
 
 
 @dataclass(frozen=True)
 class CheckedScope:
     view: ScopeView
+    sources: dict[str, TableShape]
     env: Env
     shape: TableShape
 
@@ -83,7 +89,7 @@ class Context:
             )
             shape = _scope_shape(view, env)
             shapes[view.scope] = shape
-            checked.append(CheckedScope(view, env, shape))
+            checked.append(CheckedScope(view, sources, env, shape))
         return checked
 
     @property
@@ -140,6 +146,39 @@ def unit_mismatch(context: Context) -> list[SemanticViolation]:
     return found
 
 
+def unsafe_join_fanout(context: Context) -> list[SemanticViolation]:
+    if context.contract.transformation.allow_fanout:
+        return []
+    found = []
+    for scope in context.scopes:
+        for step in scope.view.joins:
+            grain = scope.sources.get(step.alias, UNSEEN).grain
+            keys = _join_keys(scope, step)
+            if grain is not None and grain <= keys:
+                continue
+            inflated = _inflated_aggregate(scope, step.before)
+            if inflated is not None:
+                covers = ", ".join(sorted(grain)) if grain is not None else "unknown"
+                message = (
+                    f"joining {step.alias} on [{', '.join(sorted(keys))}] does not cover its "
+                    f"grain [{covers}], so rows of {', '.join(sorted(step.before))} can repeat "
+                    f"and {inflated.sql(dialect=DIALECT)} counts them more than once"
+                )
+                found.append(finding(UNSAFE_JOIN_FANOUT, message, step.join))
+    return found
+
+
+def cross_join(context: Context) -> list[SemanticViolation]:
+    found = []
+    for scope in context.scopes:
+        for step in scope.view.joins:
+            if _pairs_every_row(scope, step):
+                before = ", ".join(sorted(step.before))
+                message = f"{step.alias} is joined to {before} without an equality"
+                found.append(finding(CROSS_JOIN, message, step.join))
+    return found
+
+
 def mixed_unit_agg(context: Context) -> list[SemanticViolation]:
     found = []
     for scope in context.scopes:
@@ -157,6 +196,8 @@ def mixed_unit_agg(context: Context) -> list[SemanticViolation]:
 RULES: tuple[Rule, ...] = (
     non_additive_agg,
     unit_mismatch,
+    unsafe_join_fanout,
+    cross_join,
     mixed_unit_agg,
 )
 
@@ -183,7 +224,8 @@ def _unique(violations: Iterable[SemanticViolation]) -> list[SemanticViolation]:
 
 def _table_shape(spec: OutputSpec) -> TableShape:
     columns = {name.lower(): column_meta(SELF, column) for name, column in spec.columns.items()}
-    return TableShape(columns)
+    grain = frozenset(name.lower() for name in spec.grain) if spec.grain else None
+    return TableShape(columns, grain)
 
 
 def _lift(alias: str, shape: TableShape) -> dict[str, ColumnMeta]:
@@ -197,7 +239,7 @@ def _scope_shape(view: ScopeView, env: Env) -> TableShape:
     query = view.scope.expression
     if not isinstance(query, exp.Select):
         names = query.named_selects if isinstance(query, exp.Query) else []
-        return TableShape({name: OPAQUE for name in names})
+        return TableShape({name: OPAQUE for name in names}, None)
     named = [item for projection in view.projections for item in _expand(projection, env)]
     columns = {name: infer(node, env)[0] for name, node in named}
     exposed: dict[Varies, str] = {}
@@ -208,7 +250,7 @@ def _scope_shape(view: ScopeView, env: Env) -> TableShape:
         name: meta.map_varies(lambda unit: Varies(SELF, exposed.get(unit, unit.column)))
         for name, meta in columns.items()
     }
-    return TableShape(own)
+    return TableShape(own, _grain(view, named))
 
 
 def _expand(projection: exp.Expr, env: Env) -> list[tuple[str, exp.Expr]]:
@@ -223,6 +265,73 @@ def _expand(projection: exp.Expr, env: Env) -> list[tuple[str, exp.Expr]]:
         for alias in sources
         for name in env.sources.get(alias, {})
     ]
+
+
+def _grain(view: ScopeView, named: list[tuple[str, exp.Expr]]) -> frozenset[str] | None:
+    if view.distinct:
+        return frozenset(name for name, _ in named)
+    by_expression = {node.unalias(): name for name, node in named}
+    keys = [by_expression.get(key) for key in view.group_by]
+    if not keys or None in keys:
+        return None
+    return frozenset(key for key in keys if key is not None)
+
+
+def _join_keys(scope: CheckedScope, step: JoinStep) -> frozenset[str]:
+    using = step.join.args.get("using")
+    if using:
+        return frozenset(identifier.name for identifier in using)
+    terms = (
+        scope.view.where_terms if _is_comma_join(step.join) else and_terms(step.join.args.get("on"))
+    )
+    keys = set()
+    for term in terms:
+        if not isinstance(term, exp.EQ):
+            continue
+        for side, other in ((term.this, term.expression), (term.expression, term.this)):
+            column = side.unnest()
+            if (
+                isinstance(column, exp.Column)
+                and scope.env.aliases(column) == {step.alias}
+                and step.alias not in scope.env.aliases(other)
+            ):
+                keys.add(column.name)
+    return frozenset(keys)
+
+
+def _inflated_aggregate(scope: CheckedScope, before: frozenset[str]) -> exp.Expr | None:
+    for aggregate in scope.aggregates(exp.Sum, exp.Avg, exp.Count):
+        if isinstance(aggregate.this, exp.Distinct):
+            continue
+        argument = aggregate_argument(aggregate)
+        if isinstance(argument, exp.Star) or scope.env.aliases(argument) & before:
+            return aggregate
+    return None
+
+
+def _pairs_every_row(scope: CheckedScope, step: JoinStep) -> bool:
+    join = step.join
+    if join.kind == "CROSS":
+        return True
+    if _is_comma_join(join):
+        return not any(_links(term, step, scope.env) for term in scope.view.where_terms)
+    return not (join.args.get("on") or join.args.get("using"))
+
+
+def _links(term: exp.Expr, step: JoinStep, env: Env) -> bool:
+    if not isinstance(term, exp.EQ):
+        return False
+    left, right = env.aliases(term.this), env.aliases(term.expression)
+    return bool(
+        (left == {step.alias} and right & step.before)
+        or (right == {step.alias} and left & step.before)
+    )
+
+
+def _is_comma_join(join: exp.Join) -> bool:
+    return not (
+        join.kind or join.side or join.method or join.args.get("on") or join.args.get("using")
+    )
 
 
 def _known(meta: ColumnMeta) -> bool:
