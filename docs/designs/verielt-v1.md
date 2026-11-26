@@ -972,14 +972,22 @@ run_fuzzer=True, fuzz_cases=50, seed=42, now=None) -> RunResult`.**
 6.  If anything failed, write an unsigned `failed_evidence.json` to staging
     and return a `RunResult` with status `audit_failed` and the failed
     `stage`. `CURRENT` and `runs/` are not touched.
-7.  Otherwise sign `<product>.evidence.json` into staging, rename
+7.  Otherwise sign `<product>.evidence.json` into staging. Flush each staged
+    file and then the staging folder to disk with `os.fsync`. Rename
     `.staging/<run_id>/` to `runs/<run_id>/` (one atomic directory rename on
-    the same filesystem), write the run ID to `CURRENT.tmp`, flush it to
-    disk, and `os.replace` it onto `CURRENT`.
+    the same filesystem), and flush `runs/` and the product folder. Write the
+    run ID to `CURRENT.<run_id>.tmp`, flush it, `os.replace` it onto
+    `CURRENT`, and flush the product folder again.
 
 A reader resolves `CURRENT` once and then reads only inside that run folder,
 and published run folders never change, so a reader never sees a mix of runs.
-Rolling back means pointing `CURRENT` at an earlier run ID.
+Rolling back means pointing `CURRENT` at an earlier run ID. Each step of
+step 7 reaches the disk before the next starts, so after a crash `CURRENT`
+never names a run whose files are missing. Each run writes its own pointer
+file, so two runs that publish at once never write the same file, and the
+last `os.replace` wins. If the pointer write or the swap fails, `promote`
+deletes the pointer file and raises, and `CURRENT` keeps naming the
+previous run.
 
 ### Layer 4: Consumer tools (`consumer/`)
 
@@ -2105,9 +2113,13 @@ the "Fail closed" rule requires.
     matched in full. `models.py` checks it at load (#10), and `product_dir`
     checks it again where it builds the folder;
     `new_staging_dir(product_dir) -> tuple[str, Path]`;
-    `promote(product_dir, run_id) -> Path`: a folder rename, then
-    `CURRENT.tmp` is written with the run ID and a newline, passed to
-    `os.fsync`, and moved onto `CURRENT` with `os.replace`. It returns the
+    `promote(product_dir, run_id) -> Path` flushes each staged file, in
+    sorted order, and then the staging folder with `os.fsync`. It renames
+    the folder to `runs/<run_id>/` and flushes `runs/`, which gained the
+    entry, and the product folder. It then writes the run ID and a newline
+    to `CURRENT.<run_id>.tmp`, flushes it, moves it onto `CURRENT` with
+    `os.replace`, and flushes the product folder again. On an `OSError` in
+    those last steps it deletes the pointer file and raises. It returns the
     run folder. `resolve_current(product_dir) -> Path` raises `VerieltError`
     when `CURRENT` is missing or empty, names something other than a UUIDv4,
     or names a missing run folder. Without the UUIDv4 check,
@@ -2682,7 +2694,11 @@ the "Fail closed" rule requires.
     missing, empty or dangling `CURRENT`; `resolve_target` finds
     `X.provenance.parquet` next to an explicit `X.parquet`; `product_dir`
     raises on each name in `BAD_PRODUCT_NAMES` (#48) and on a symlinked
-    product folder that points elsewhere.
+    product folder that points elsewhere. Two promotes held together at
+    `os.replace` both succeed, and `CURRENT` names one of them. A failed swap
+    removes its pointer file and leaves `CURRENT` as it was. `promote`'s
+    `os.fsync`, `os.rename` and `os.replace` calls come in the order #29
+    gives.
 
 #### 54. `./tests/test_provenance.py` (Create)
 
