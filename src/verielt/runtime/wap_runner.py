@@ -28,7 +28,7 @@ from verielt.evidence import (
 from verielt.results import CheckResult, FuzzResult, FuzzSummary, StaticCheckResult
 from verielt.runtime.attestation import load_private_key, sign_payload
 from verielt.runtime.engine import connect, fetch_arrow, load_tables, lock_down, run_into
-from verielt.runtime.hashing import compute_table_digest, read_parquet, table_digest
+from verielt.runtime.hashing import read_parquet, table_digest
 from verielt.runtime.layout import (
     ArtifactPaths,
     new_staging_dir,
@@ -245,7 +245,10 @@ def audit(
             error = f"transformation SQL failed: {exc}"
             failed = [check.fail(error) for check in invariant_checks(loaded)]
             return AuditOutcome("transformation", input_checks, failed)
-        row_count, digest = _write(fetch_arrow(conn, OUTPUT_TABLE), paths.data)
+        published = _write_and_read_back(fetch_arrow(conn, OUTPUT_TABLE), paths.data)
+        # The checks, the provenance comparison and the fingerprint all see the file itself.
+        conn.register(OUTPUT_TABLE, published)
+        row_count, digest = table_digest(published)
         output = OutputArtifact(
             path=paths.data.name, row_count=row_count, logical_digest_sha256=digest
         )
@@ -253,10 +256,11 @@ def audit(
         provenance = capture_provenance(conn, loaded.sql_text, loaded)
     sidecar = None
     if provenance.table is not None:
+        sidecar_table = _write_and_read_back(provenance.table, paths.provenance)
         sidecar = ProvenanceArtifact(
             mode=provenance.mode,
             path=paths.provenance.name,
-            logical_digest_sha256=_write(provenance.table, paths.provenance)[1],
+            logical_digest_sha256=table_digest(sidecar_table)[1],
             fallback_reason=provenance.fallback_reason,
         )
     stage: AuditStage | None = None
@@ -273,10 +277,10 @@ def _all_passed(checks: list[CheckResult]) -> bool:
     return all(check.passed for check in checks)
 
 
-def _write(table: pa.Table, path: Path) -> tuple[int, str]:
+def _write_and_read_back(table: pa.Table, path: Path) -> pa.Table:
+    """Writes the table, then returns what a consumer reading the file gets, which can differ."""
     pq.write_table(table, path)
-    # The fingerprint describes the file a consumer reads, not the table in memory.
-    return compute_table_digest(path)
+    return read_parquet(path)
 
 
 def _fuzz_summary(result: FuzzResult | None) -> FuzzSummary | None:

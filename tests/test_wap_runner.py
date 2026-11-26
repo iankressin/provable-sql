@@ -24,7 +24,6 @@ from verielt.evidence import EvidencePayload, FailedRun, Product, load_evidence
 from verielt.runtime import compute_table_digest, wap_runner
 from verielt.runtime.attestation import KeyInfo, load_public_key, verify_bundle_signature
 from verielt.runtime.engine import connect, load_tables, lock_down
-from verielt.runtime.hashing import table_digest
 from verielt.runtime.layout import resolve_current, run_artifacts
 from verielt.runtime.provenance import ProvenanceResult, capture_provenance
 from verielt.runtime.wap_runner import RunResult, run_pipeline
@@ -212,6 +211,45 @@ def test_evidence_records_the_execution_environment(published: PublishedProduct)
         sqlglot.__version__,
     )
     assert (env.python_version, env.threads) == (platform.python_version(), 1)
+
+
+def test_canonical_sql_fingerprint_ignores_comments_and_layout(
+    tmp_path: Path, contract_path: Path, example_dir: Path, keys: KeyInfo
+) -> None:
+    sql = (example_dir / "models" / "mart_daily_revenue.sql").read_text(encoding="utf-8")
+    reworded = example_dir / "models" / "reworded.sql"
+    reworded.write_text("-- the same query\n" + "\n\n".join(sql.split("\n")), encoding="utf-8")
+
+    hashes = []
+    for sql_path in (None, reworded):
+        result = run_pipeline(
+            contract_path,
+            tmp_path / "published",
+            keys.private_path,
+            sql_path=sql_path,
+            run_fuzzer=False,
+        )
+        assert result.evidence_path is not None
+        artifacts = load_evidence(result.evidence_path)[0].payload.artifacts
+        hashes.append((artifacts.sql_raw_sha256, artifacts.sql_ast_canonical_sha256))
+
+    (first_raw, first_canonical), (second_raw, second_canonical) = hashes
+    assert first_raw == hashlib.sha256(sql.encode("utf-8")).hexdigest()
+    assert first_raw != second_raw
+    assert first_canonical == second_canonical != first_raw
+
+
+def test_fuzz_settings_reach_the_evidence(
+    tmp_path: Path, contract_path: Path, keys: KeyInfo
+) -> None:
+    result = run_pipeline(
+        contract_path, tmp_path / "published", keys.private_path, fuzz_cases=5, seed=7
+    )
+
+    assert result.evidence_path is not None
+    fuzz_checks = load_evidence(result.evidence_path)[0].payload.fuzz_checks
+    assert fuzz_checks is not None
+    assert (fuzz_checks.seed, fuzz_checks.num_cases, fuzz_checks.passed) == (7, 5, True)
 
 
 def test_published_output_equals_the_output_of_the_unmodified_sql(
@@ -434,11 +472,14 @@ EVENTS = pa.table(
         ),
     }
 )
-SECONDS_SQL = "SELECT CAST(seen_at AS TIMESTAMP_S) AS at_s, event_id FROM events"
 
 
-def event_contract(folder: Path, sql: str) -> Path:
-    """A one-input product whose grain is a TIMESTAMP_S column."""
+def events_sql(at_type: str) -> str:
+    return f"SELECT CAST(seen_at AS {at_type}) AS at_s, event_id FROM events"
+
+
+def event_contract(folder: Path, sql: str, at_type: str) -> Path:
+    """A one-input product whose grain is a timestamp column of the given type."""
     folder.mkdir()
     pq.write_table(EVENTS, folder / "events.parquet")
     (folder / "model.sql").write_text(sql, encoding="utf-8")
@@ -460,7 +501,7 @@ def event_contract(folder: Path, sql: str) -> Path:
         "output": {
             "grain": ["at_s"],
             "columns": {
-                "at_s": {"type": "TIMESTAMP_S", "nullable": False},
+                "at_s": {"type": at_type, "nullable": False},
                 "event_id": {"type": "VARCHAR", "nullable": False},
             },
         },
@@ -471,35 +512,43 @@ def event_contract(folder: Path, sql: str) -> Path:
     return path
 
 
-def test_fingerprints_describe_the_files_when_parquet_changes_a_type(
-    tmp_path: Path, keys: KeyInfo
-) -> None:
-    contract_path = event_contract(tmp_path / "events", SECONDS_SQL)
-
-    result = run_pipeline(
-        contract_path, tmp_path / "published", keys.private_path, run_fuzzer=False
-    )
-
-    assert result.status == "published" and result.run_dir is not None
-    assert result.evidence_path is not None
-    artifacts = load_evidence(result.evidence_path)[0].payload.artifacts
-    paths = run_artifacts(result.run_dir, "event_times")
-    # Parquet has no seconds unit, so the files hold milliseconds.
-    assert pq.read_schema(paths.data).field("at_s").type == pa.timestamp("ms")
-    assert artifacts.output.logical_digest_sha256 == compute_table_digest(paths.data)[1]
-    assert artifacts.provenance.logical_digest_sha256 == compute_table_digest(paths.provenance)[1]
+def test_output_checks_read_the_written_file_back(tmp_path: Path, keys: KeyInfo) -> None:
+    sql = events_sql("TIMESTAMP_S")
+    contract_path = event_contract(tmp_path / "events", sql, "TIMESTAMP_S")
+    publish_dir = tmp_path / "published"
     with connect() as conn:
         lock_down(conn)
         load_tables(conn, {"events": EVENTS})
-        in_memory = conn.sql(SECONDS_SQL).to_arrow_table()
-    assert table_digest(in_memory)[1] != artifacts.output.logical_digest_sha256
+        assert conn.sql(sql).to_arrow_table().schema.field("at_s").type == pa.timestamp("s")
+
+    result = run_pipeline(
+        contract_path, publish_dir, keys.private_path, run_fuzzer=False, now=FIXED_NOW
+    )
+
+    # Parquet has no seconds unit, so the file holds milliseconds and fails the declared type.
+    failed = failed_run(result)
+    assert failed.stage == "invariants"
+    output_types = {check.id: check for check in failed.runtime_invariants}["output_types"]
+    assert output_types.error == "at_s is TIMESTAMP_MS, declared TIMESTAMP_S"
+    assert failing_ids(failed.runtime_invariants) == ["output_types", "provenance"]
+    assert staged_files(result) == [
+        "event_times.parquet",
+        "event_times.provenance.parquet",
+        "failed_evidence.json",
+    ]
+    assert result.staging_dir is not None
+    staged = result.staging_dir / "event_times.parquet"
+    assert pq.read_schema(staged).field("at_s").type == pa.timestamp("ms")
+    assert not (publish_dir / "event_times" / "runs").exists()
+    assert not (publish_dir / "event_times" / "CURRENT").exists()
 
 
 def test_table_level_provenance_publishes_and_records_its_reason(
     tmp_path: Path, keys: KeyInfo
 ) -> None:
-    union = f"{SECONDS_SQL} WHERE event_id = 'e1' UNION ALL {SECONDS_SQL} WHERE event_id <> 'e1'"
-    contract_path = event_contract(tmp_path / "events", union)
+    select = events_sql("TIMESTAMP")
+    union = f"{select} WHERE event_id = 'e1' UNION ALL {select} WHERE event_id <> 'e1'"
+    contract_path = event_contract(tmp_path / "events", union, "TIMESTAMP")
 
     result = run_pipeline(
         contract_path, tmp_path / "published", keys.private_path, run_fuzzer=False
