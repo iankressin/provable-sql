@@ -108,8 +108,8 @@ def _is_star_modifier(node: exp.Expr) -> bool:
     return pattern or any(node.args.get(key) for key in ("except_", "replace", "rename"))
 
 
-# Checked over the whole tree before any rewrite. A set operation and PIVOT need no entry:
-# _instrument names a scope that is not a SELECT, and the allow-list names a node not on it.
+# Checked over every statement before any rewrite. A set operation and PIVOT need no entry:
+# the allow-list, or the check that every node was checked, names them.
 UNSUPPORTED: tuple[tuple[str, Callable[[exp.Expr], bool]], ...] = (
     ("recursive CTE", lambda node: isinstance(node, exp.With) and bool(node.args.get("recursive"))),
     # sqlglot parses UNPIVOT as a Pivot node, which the allow-list would name PIVOT.
@@ -260,7 +260,7 @@ def _instrument(
     if isinstance(select, exp.Values):
         # VALUES rows come from constants, so they read no input.
         return _ScopeOutput((), _values_columns(select))
-    assert isinstance(select, exp.Select), "_checked_nodes lets only SELECT and VALUES through"
+    assert isinstance(select, exp.Select), "the allow-list admits no other scope"
     _expand_stars(view, select, outputs, inputs, input_columns)
     names = [projection.alias_or_name for projection in select.expressions]
     aggregated = _aggregates(view)
@@ -298,8 +298,6 @@ def _checked_nodes(view: ScopeView) -> set[int]:
     scope = view.scope
     if scope.is_subquery:
         raise Unsupported("a subquery outside FROM")
-    if not isinstance(scope.expression, exp.Select | exp.Values):
-        raise Unsupported(scope.expression.key.upper())
     # DuckDB reads a bare table or CTE alias as the whole row, list column included.
     aliases: set[str] = set()
     enclosing: Scope | None = scope
