@@ -321,7 +321,8 @@ def test_bug_on_an_empty_input_is_caught_by_the_forced_cases(tmp_path: Path) -> 
     assert result.witness is not None
     assert result.witness.inputs == {"orders": [FORCED_ORDER], "refunds": []}
     assert result.witness.output == []
-    assert (result.examples_run, result.discarded, result.shrink_runs) == (2, 0, 0)
+    counts = (result.examples_run, result.discarded, result.checked, result.shrink_runs)
+    assert counts == (2, 0, 2, 0)
 
 
 def test_forced_cases_empty_each_input_in_turn_with_the_inputs_that_reference_it(

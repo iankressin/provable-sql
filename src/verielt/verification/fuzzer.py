@@ -53,6 +53,10 @@ class _Search:
     shrink_runs: int = 0
     failed: bool = False
 
+    @property
+    def checked(self) -> int:
+        return self.examples_run - self.discarded
+
     def condition(self, database: Database) -> bool:
         key = json.dumps(database, sort_keys=True, default=str)
         # The cache answers before the cap can: Hypothesis replays the example it settles on,
@@ -97,6 +101,7 @@ def fuzz(
         num_cases=num_cases,
         examples_run=search.examples_run,
         discarded=search.discarded,
+        checked=search.checked,
         max_shrink_runs=max_shrink_runs,
         shrink_runs=search.shrink_runs,
         witness=witness,

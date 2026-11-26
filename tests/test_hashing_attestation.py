@@ -466,8 +466,9 @@ def payload_data() -> dict[str, Any]:
             "engine_version": "6.100.0",
             "seed": 42,
             "num_cases": 50,
-            "examples_run": 50,
-            "discarded": 0,
+            "examples_run": 70,
+            "discarded": 20,
+            "checked": 50,
             "max_shrink_runs": 500,
             "shrink_runs": 0,
         },
@@ -562,6 +563,10 @@ def add_a_row(payload: dict[str, Any]) -> None:
     payload["artifacts"]["output"]["row_count"] += 1
 
 
+def lower_the_checked_count(payload: dict[str, Any]) -> None:
+    payload["fuzz_checks"]["checked"] -= 1
+
+
 def add_a_field(payload: dict[str, Any]) -> None:
     payload["note"] = None
 
@@ -574,6 +579,7 @@ PAYLOAD_CHANGES = [
     *(pytest.param(replace_field(field), id=f"replace {field}") for field in payload_data()),
     pytest.param(flip_invariant, id="flip an invariant"),
     pytest.param(add_a_row, id="change the output row count"),
+    pytest.param(lower_the_checked_count, id="change the fuzzer's checked count"),
     pytest.param(add_a_field, id="add a field"),
     pytest.param(drop_a_field, id="drop a field"),
 ]
