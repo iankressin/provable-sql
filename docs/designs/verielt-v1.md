@@ -444,7 +444,9 @@ entry of its `schema[]` list (optional when there is only one). From each
 ODCS property verielt takes `name`, the type (`physicalType`, or `logicalType`
 mapped as string→VARCHAR, integer→BIGINT, number→DOUBLE, boolean→BOOLEAN,
 date→DATE, timestamp→TIMESTAMP), `required` (as `nullable: false`) and
-`primaryKey` (as the grain, when the verielt file gives none). The verielt
+`primaryKey` (as the grain, when the verielt file gives none). A
+`primaryKey` property that leaves `required` out imports as
+`nullable: false`. The verielt
 entry for an imported column may add only `unit`, `unit_column`, `additivity`
 and `converts`. Load fails if it sets a type, nullability or grain that
 differs from the ODCS file, names a column the ODCS file lacks, or the ODCS
@@ -453,14 +455,18 @@ file uses a logical type outside that map. verielt does not read ODCS
 place.
 
 **Load-time validation.** Load fails on: a grain column missing from
-`columns`; a missing `sql_path`, `reference_sql_path` or ODCS file; an unknown
+`columns`; a grain column with `nullable: true`, written in the contract or
+imported from ODCS `required: false`; a missing `sql_path`,
+`reference_sql_path` or ODCS file; an unknown
 invariant type or additivity value; an ID used twice across invariants,
 checks and assumptions; an input
 name that is not a plain SQL identifier (inputs become DuckDB table names);
 `unit` and `unit_column` both set, or `unit_column` naming a column outside the
 same table; a relationship whose referenced columns are not exactly the
 referenced input's grain, or whose types differ; relationships that form a
-cycle.
+cycle. A grain column that leaves `nullable` unset loads as
+`nullable: false`, as a SQL primary key does. The not-null input and output
+checks then cover it.
 
 **Contract fingerprint.** SHA-256 over canonical JSON of the fully resolved
 contract (ODCS columns merged in). Each referenced file is replaced by its path
@@ -643,8 +649,9 @@ for which `condition` is true, or raises `NoSuchExample`.
     slots, and one slot in four holds a row. The rest are empty. A row that
     repeats an earlier row's grain or `one_to_one` key leaves its slot empty.
     Columns draw from their declared type, with NULL allowed only where
-    `nullable: true`. Child key columns copy a parent row's keys, so they are
-    NULL only where that parent key is NULL. For each relationship, either
+    `nullable: true`. Child key columns copy a parent row's grain, which can
+    never be NULL (Layer 1), so a child key is never NULL either. For each
+    relationship, either
     every child row points at the first parent row, or each points at any
     parent slot. A child that points at an empty slot is empty too. To make
     rows collide on purpose, DATE columns draw from three dates,
@@ -1560,8 +1567,9 @@ closed" rule requires.
     *   `TableSpec(path, grain: list[str] | None = None, columns: dict[str, ColumnSpec], odcs: OdcsRef | None = None, relationships: list[RelationshipSpec] = [], checks: list[RowCheckSpec] = [])`;
         `OutputSpec` is the same without `path`, `relationships` and `checks`.
     *   `ColumnSpec(type: str | None, nullable: bool | None, unit: str | None, unit_column: str | None, additivity: Literal["additive", "semi_additive", "non_additive"] | None, converts: ConvertsSpec | None)`;
-        `type` and `nullable` may be omitted only for a column imported from
-        ODCS. `ConvertsSpec(unit_column, to)`.
+        `type` may be omitted only for a column imported from ODCS, and
+        `nullable` only for such a column or a grain column (#12).
+        `ConvertsSpec(unit_column, to)`.
     *   `OdcsRef(path, schema_name: str | None = Field(None, alias="schema"))`,
         so the field does not shadow `BaseModel.schema`.
     *   `RelationshipSpec(columns: list[str], references: ReferencesSpec, cardinality: Literal["many_to_one", "one_to_one"])`;
@@ -1609,7 +1617,10 @@ closed" rule requires.
     alike. Load also fails on an ID that is not a plain identifier, or that
     equals a built-in check ID (`output_grain`, `output_not_null`,
     `output_types`, `provenance`). After ODCS columns are merged, every input
-    and the output must have a non-empty grain. Input names must differ
+    and the output must have a non-empty grain, and each grain column that
+    leaves `nullable` unset gets `nullable: false`. Load fails on a grain
+    column with `nullable: true`, and names the ODCS file when the value came
+    from there. Input names must differ
     ignoring case, since DuckDB identifiers are case-insensitive, and must not
     start with `__`, which verielt's own tables use.
     `load_policy(path) -> LoadedPolicy(spec, keys: dict[str, Ed25519PublicKey])`
@@ -1734,7 +1745,9 @@ closed" rule requires.
     `database_strategy(contract) -> SearchStrategy[dict[str, list[dict]]]`
     per Layer 2b, fuzzer step 1: inputs in relationship order, 15 slots per
     input, grain-unique rows, child keys copied from a parent row, NULL only
-    where the column is nullable. Slots depart from a list of 0 to 15 rows.
+    where the column is nullable. Load makes every grain column non-null
+    (#12), so neither a grain column nor a child key ever holds NULL. Slots
+    depart from a list of 0 to 15 rows.
     Hypothesis 6.170 removes at most five neighbouring choices in one shrink
     step, too few to delete a row of several columns, and deleting a parent
     row would shift the index each child row holds. One changed choice
