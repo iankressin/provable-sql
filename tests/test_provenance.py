@@ -401,7 +401,36 @@ SELECT DISTINCT ON (order_date) order_date, order_id FROM orders ORDER BY order_
     }
 
 
-@pytest.mark.parametrize("projection", ["*", "o.*, e.earlier_id", "* EXCLUDE (currency)"])
+def test_staging_cte_with_a_plain_star_stays_tuple_level(tmp_path: Path) -> None:
+    sql = "WITH s AS (SELECT * FROM orders) SELECT order_date, count(*) AS n FROM s GROUP BY 1"
+    _, result = capture(contract_for(tmp_path, sql, {"order_date": "DATE"}))
+
+    assert result.mode == "tuple_level", result.fallback_reason
+    assert result.check.passed, result.check
+    assert sidecar(result, "order_date")[OCT_1]["_prov_orders"] == ["o1", "o3"]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT * FROM orders AS o(oid)",
+        "WITH c(oid) AS (SELECT order_id, order_date FROM orders) SELECT * FROM c",
+        "WITH c AS (SELECT order_id, order_date FROM orders) SELECT x.* FROM c AS x(oid)",
+    ],
+)
+def test_star_expansion_follows_column_alias_lists(tmp_path: Path, sql: str) -> None:
+    _, result = capture(contract_for(tmp_path, sql, {"oid": "VARCHAR"}))
+
+    assert result.mode == "tuple_level", result.fallback_reason
+    assert result.check.passed, result.check
+    assert {k: row["_prov_orders"] for k, row in sidecar(result, "oid").items()} == {
+        "o1": ["o1"],
+        "o2": ["o2"],
+        "o3": ["o3"],
+    }
+
+
+@pytest.mark.parametrize("projection", ["*", "o.*, e.earlier_id"])
 def test_star_does_not_copy_provenance_lists(tmp_path: Path, projection: str) -> None:
     sql = f"""
 WITH earlier AS (SELECT order_id AS earlier_id, order_date AS day FROM orders)
@@ -436,6 +465,9 @@ def test_natural_join_of_different_inputs_stays_tuple_level(tmp_path: Path) -> N
 
 
 SET_OPERANDS = "SELECT order_id FROM orders UNION ALL SELECT order_id FROM refunds"
+BY_DATE = "SELECT order_date, count(*) AS n FROM c GROUP BY order_date"
+# any_value(o) keeps one order's whole row, list column included, under the date's group.
+ONE_ORDER_PER_DATE = "y AS (SELECT order_date, any_value(o) AS r FROM orders o GROUP BY order_date)"
 FALLBACKS = [
     pytest.param(
         "recursive CTE",
@@ -501,14 +533,33 @@ FALLBACKS = [
         id="exists-subquery",
     ),
     pytest.param("COLUMNS(...)", "SELECT COLUMNS('order_.*') FROM orders", id="columns"),
+    pytest.param("query_table", "SELECT * FROM query_table('orders')", id="table-function"),
     pytest.param(
-        "is not a contract input", "SELECT * FROM query_table('orders')", id="table-function"
+        "is not a contract input",
+        "SELECT table_name FROM information_schema.tables",
+        id="table-that-is-not-an-input",
     ),
     pytest.param(
         "NATURAL JOIN",
         "WITH a AS (SELECT order_id, order_date FROM orders), "
-        "b AS (SELECT order_id, currency FROM orders) SELECT * FROM a NATURAL JOIN b",
+        "b AS (SELECT order_id, currency FROM orders) "
+        "SELECT a.order_id, b.currency FROM a NATURAL JOIN b",
         id="natural-join-same-input",
+    ),
+    pytest.param(
+        "a star over a USING or NATURAL join",
+        "SELECT * FROM orders o JOIN refunds r USING (order_id)",
+        id="star-over-using",
+    ),
+    pytest.param(
+        "a star over a column with no name",
+        "WITH c AS (SELECT order_id, upper(currency) FROM orders) SELECT * FROM c",
+        id="star-over-unnamed-column",
+    ),
+    pytest.param(
+        "a star over a column with no name",
+        "SELECT * FROM (VALUES (1)) v, orders",
+        id="star-over-unnamed-values",
     ),
     pytest.param(
         "DISTINCT with GROUP BY",
@@ -519,6 +570,66 @@ FALLBACKS = [
         "COLUMNS(...)",
         "SELECT COLUMNS('order_id') AS \"_prov_orders\" FROM orders",
         id="columns-with-alias",
+    ),
+    pytest.param(
+        "COLUMNS(...)",
+        "SELECT order_date, upper(COLUMNS('currency')) FROM orders",
+        id="columns-in-an-expression",
+    ),
+    pytest.param(
+        "COLUMNS(...)",
+        "SELECT COLUMNS(lambda c: c LIKE 'order%') FROM orders",
+        id="columns-lambda",
+    ),
+    *(
+        pytest.param("a star modifier", f"SELECT {star} FROM orders", id=f"star-{name}")
+        for name, star in [
+            ("exclude", "* EXCLUDE (currency)"),
+            ("replace", "* REPLACE (upper(currency) AS currency)"),
+            ("rename", "* RENAME (currency AS cur)"),
+            ("like", "* LIKE 'order%'"),
+            ("similar-to", "* SIMILAR TO 'order.*'"),
+            ("glob", "* GLOB 'order*'"),
+        ]
+    ),
+    pytest.param(
+        "a table or CTE alias used as a value",
+        "SELECT order_date, o AS r FROM orders o",
+        id="alias-as-value",
+    ),
+    pytest.param(
+        "a table or CTE alias used as a value",
+        f"WITH {ONE_ORDER_PER_DATE}, c AS (SELECT order_date, r.* FROM y) {BY_DATE}",
+        id="alias-as-value-then-struct-star",
+    ),
+    pytest.param(
+        "a table or CTE alias used as a value",
+        f"WITH {ONE_ORDER_PER_DATE}, c AS (SELECT order_date, s.* FROM "
+        f"(SELECT order_date, struct_insert(r, extra := 1) AS s FROM y) t) {BY_DATE}",
+        id="alias-as-value-then-struct-insert",
+    ),
+    pytest.param(
+        "UNNEST",
+        f"WITH {ONE_ORDER_PER_DATE}, c AS (SELECT order_date, unnest(r) FROM y) {BY_DATE}",
+        id="unnest-of-a-row",
+    ),
+    pytest.param(
+        "UNNEST",
+        f"WITH {ONE_ORDER_PER_DATE}, c AS "
+        f"(SELECT order_date, unnest(struct_update(r, currency := 'X')) FROM y) {BY_DATE}",
+        id="unnest-of-an-updated-row",
+    ),
+    pytest.param("UNNEST", "SELECT order_id, unnest([1, 2]) AS n FROM orders", id="unnest-list"),
+    pytest.param(
+        "struct .*",
+        "WITH c AS (SELECT order_date, s.* FROM "
+        f"(SELECT order_date, struct_pack(a := 1) AS s FROM orders) t) {BY_DATE}",
+        id="struct-star",
+    ),
+    pytest.param(
+        "LAMBDA",
+        "SELECT order_id, list_transform([1, 2], lambda x: x + 1) AS l FROM orders",
+        id="expression-not-on-the-allow-list",
     ),
 ]
 
@@ -543,6 +654,8 @@ def test_unsupported_construct_falls_back_to_table_level(construct: str, sql: st
 def test_exception_while_rewriting_falls_back_with_its_text() -> None:
     contract = example_contract()
     with connect() as conn:
+        load_tables(conn, build_tables(contract.spec, ROWS))
+        lock_down(conn)
         result = capture_provenance(conn, "SELECT 1 AS a; SELECT 2 AS a", contract)
 
     assert result.mode == "table_level_fallback"
@@ -550,98 +663,120 @@ def test_exception_while_rewriting_falls_back_with_its_text() -> None:
     assert result.check.passed, result.check
 
 
-BY_DATE = "SELECT order_date, count(*) AS n FROM c GROUP BY order_date"
 BUILT_KEY = "'{\"' || '_pr' || 'ov_orders' || '\": \"VARCHAR[]\"}'"
 BUILT_VALUE = "'{\"' || '_pr' || 'ov_orders' || '\": [\"fake\"]}'"
+STRUCT_STAR = "struct .*"
+FAKE_LISTS = pa.array([["fake"]] * 3)
 NAME_PROBES = [
     pytest.param(
         f"WITH c AS (SELECT order_date, ['fake'] AS _PROV_ORDERS FROM orders) {BY_DATE}",
+        None,
         None,
         id="upper-case-alias",
     ),
     pytest.param(
         f"WITH c AS (SELECT order_date, ['fake'] AS \"_Prov_orders\" FROM orders) {BY_DATE}",
         None,
+        None,
         id="quoted-mixed-case-alias",
     ),
     pytest.param(
         f"WITH c AS (SELECT order_date, ['fake'] AS '_prov_orders' FROM orders) {BY_DATE}",
         None,
+        None,
         id="string-alias",
-    ),
-    pytest.param(
-        f"WITH c AS (SELECT * RENAME (currency AS _prov_orders) FROM orders) {BY_DATE}",
-        None,
-        id="rename",
-    ),
-    pytest.param(
-        "WITH b AS (SELECT order_date, ['x'] AS _prov_orders FROM orders), "
-        f"c AS (SELECT * REPLACE (['fake'] AS _prov_orders) FROM b) {BY_DATE}",
-        None,
-        id="replace",
-    ),
-    pytest.param(
-        "WITH c AS (SELECT order_date, s.* FROM "
-        "(SELECT order_date, {'_prov_orders': ['fake']} AS s FROM orders) t) " + BY_DATE,
-        None,
-        id="struct-literal-star",
-    ),
-    pytest.param(
-        "WITH c AS (SELECT order_date, s.* FROM "
-        "(SELECT order_date, struct_pack(_prov_orders := ['fake']) AS s FROM orders) t) " + BY_DATE,
-        None,
-        id="struct-pack-star",
-    ),
-    pytest.param(
-        "WITH c AS (SELECT order_date, s.* FROM (SELECT order_date, "
-        "CAST(row(['fake']) AS STRUCT(_prov_orders VARCHAR[])) AS s FROM orders) t) " + BY_DATE,
-        None,
-        id="cast-struct-star",
-    ),
-    pytest.param(
-        "WITH c AS (SELECT order_date, s.* FROM (SELECT order_date, "
-        f"json_transform({BUILT_VALUE}, {BUILT_KEY}) AS s FROM orders) t) " + BY_DATE,
-        None,
-        id="struct-key-built-from-pieces",
-    ),
-    pytest.param(
-        "WITH c AS (SELECT order_date, unnest(s) FROM (SELECT order_date, "
-        f"json_transform({BUILT_VALUE}, {BUILT_KEY}) AS s FROM orders) t) " + BY_DATE,
-        None,
-        id="unnest-struct-built-from-pieces",
     ),
     pytest.param(
         "WITH c AS (SELECT o.order_date, v._prov_orders FROM orders o, "
         "(VALUES (['fake'])) v(_prov_orders)) " + BY_DATE,
+        None,
         None,
         id="values-column-alias",
     ),
     pytest.param(
         "SELECT order_date, ['fake'] AS _prov_orders FROM orders GROUP BY order_date",
         None,
+        None,
         id="output-column",
     ),
     pytest.param(
         "SELECT order_date, count(*) AS n FROM orders GROUP BY order_date",
-        ("_prov_orders", pa.array([["fake"]] * 3)),
+        ("_prov_orders", FAKE_LISTS),
+        None,
         id="input-column",
     ),
     pytest.param(
         "SELECT order_date, count(*) AS n FROM orders GROUP BY order_date",
         ("_src_rid", pa.array(["fake"] * 3)),
+        None,
         id="input-column-src-rid",
+    ),
+    pytest.param(
+        f"WITH c AS (SELECT * FROM orders) {BY_DATE}",
+        ("_prov_orders", FAKE_LISTS),
+        None,
+        id="input-column-through-a-star",
+    ),
+    pytest.param(
+        f"WITH c AS (SELECT * RENAME (currency AS _prov_orders) FROM orders) {BY_DATE}",
+        None,
+        "a star modifier",
+        id="rename",
+    ),
+    pytest.param(
+        "WITH b AS (SELECT order_date, ['x'] AS _prov_orders FROM orders), "
+        f"c AS (SELECT * REPLACE (['fake'] AS _prov_orders) FROM b) {BY_DATE}",
+        None,
+        "a star modifier",
+        id="replace",
+    ),
+    pytest.param(
+        "WITH c AS (SELECT order_date, s.* FROM "
+        "(SELECT order_date, {'_prov_orders': ['fake']} AS s FROM orders) t) " + BY_DATE,
+        None,
+        STRUCT_STAR,
+        id="struct-literal-star",
+    ),
+    pytest.param(
+        "WITH c AS (SELECT order_date, s.* FROM "
+        "(SELECT order_date, struct_pack(_prov_orders := ['fake']) AS s FROM orders) t) " + BY_DATE,
+        None,
+        STRUCT_STAR,
+        id="struct-pack-star",
+    ),
+    pytest.param(
+        "WITH c AS (SELECT order_date, s.* FROM (SELECT order_date, "
+        "CAST(row(['fake']) AS STRUCT(_prov_orders VARCHAR[])) AS s FROM orders) t) " + BY_DATE,
+        None,
+        STRUCT_STAR,
+        id="cast-struct-star",
+    ),
+    pytest.param(
+        "WITH c AS (SELECT order_date, s.* FROM (SELECT order_date, "
+        f"json_transform({BUILT_VALUE}, {BUILT_KEY}) AS s FROM orders) t) " + BY_DATE,
+        None,
+        STRUCT_STAR,
+        id="struct-key-built-from-pieces",
+    ),
+    pytest.param(
+        "WITH c AS (SELECT order_date, unnest(s) FROM (SELECT order_date, "
+        f"json_transform({BUILT_VALUE}, {BUILT_KEY}) AS s FROM orders) t) " + BY_DATE,
+        None,
+        "UNNEST",
+        id="unnest-struct-built-from-pieces",
     ),
     pytest.param(
         f"WITH c AS (SELECT order_date, meta.* FROM orders) {BY_DATE}",
         ("meta", pa.array([{"_prov_orders": ["fake"]}] * 3)),
+        STRUCT_STAR,
         id="input-struct-field",
     ),
 ]
 
 
-@pytest.mark.parametrize(("sql", "extra_column"), NAME_PROBES)
+@pytest.mark.parametrize(("sql", "extra_column", "fallback"), NAME_PROBES)
 def test_names_the_sql_or_inputs_choose_cannot_change_the_ids(
-    tmp_path: Path, sql: str, extra_column: tuple[str, pa.Array] | None
+    tmp_path: Path, sql: str, extra_column: tuple[str, pa.Array] | None, fallback: str | None
 ) -> None:
     contract = contract_for(tmp_path, sql, {"order_date": "DATE"})
     tables = build_tables(contract.spec, ROWS)
@@ -653,6 +788,11 @@ def test_names_the_sql_or_inputs_choose_cannot_change_the_ids(
         run_into(conn, sql, OUTPUT_TABLE)
         result = capture_provenance(conn, sql, contract)
 
+    if fallback is not None:
+        assert result.mode == "table_level_fallback"
+        assert result.fallback_reason is not None
+        assert fallback in result.fallback_reason
+        return
     assert result.mode == "tuple_level", result.fallback_reason
     assert result.check.passed, result.check
     assert {k: row["_prov_orders"] for k, row in sidecar(result, "order_date").items()} == {

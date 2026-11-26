@@ -12,7 +12,7 @@ from sqlglot.optimizer.scope import Scope
 from verielt.contracts import LoadedContract, TableSpec
 from verielt.errors import ContractError
 from verielt.results import CheckResult
-from verielt.runtime.engine import connect, fetch_arrow, quote_identifier, run_into
+from verielt.runtime.engine import column_types, connect, fetch_arrow, quote_identifier, run_into
 from verielt.static_analysis.lineage import DIALECT, ScopeView, parse, scope_views
 from verielt.verification.input_checks import Check, CheckError, Outcome, count_check
 from verielt.verification.invariants import OUTPUT_TABLE
@@ -26,6 +26,58 @@ LIST_TYPE = "VARCHAR[]"
 EMPTY_LIST = f"CAST([] AS {LIST_TYPE})"
 # Registered Arrow inputs live in DuckDB's temp catalog and resolve with these qualifiers.
 INPUT_QUALIFIERS = frozenset({("", ""), ("", "main"), ("", "temp"), ("temp", "main")})
+# Node types a SELECT scope may hold. Anything else falls back, so SQL can only reach a
+# list column through constructs the rewrite understands, and a new DuckDB feature falls
+# back until it is added here.
+ALLOWED_NODES: tuple[type[exp.Expr], ...] = (
+    exp.Select,
+    exp.From,
+    exp.Join,
+    exp.Table,
+    exp.TableAlias,
+    exp.Subquery,
+    exp.With,
+    exp.CTE,
+    exp.Values,
+    exp.Where,
+    exp.Group,
+    exp.Rollup,
+    exp.Cube,
+    exp.GroupingSets,
+    exp.Having,
+    exp.Order,
+    exp.Ordered,
+    exp.Limit,
+    exp.Offset,
+    exp.Distinct,
+    exp.Column,
+    exp.Identifier,
+    exp.Star,
+    exp.Literal,
+    exp.Null,
+    exp.Boolean,
+    exp.Alias,
+    exp.Tuple,
+    exp.Array,
+    exp.Struct,
+    exp.PropertyEQ,
+    exp.Bracket,
+    exp.DataType,
+    exp.DataTypeParam,
+    exp.ColumnDef,
+    exp.Interval,
+    exp.Var,
+    exp.Binary,
+    exp.Unary,
+    exp.Predicate,
+    exp.Case,
+    exp.Cast,
+    exp.Func,
+    exp.IgnoreNulls,
+    exp.RespectNulls,
+    exp.Filter,
+)
+FUNCTION_KINDS = frozenset({"scalar", "aggregate", "macro"})
 
 
 class Unsupported(Exception):
@@ -46,11 +98,17 @@ def _is_scalar_subquery(node: exp.Expr) -> bool:
     )
 
 
+def _is_star_modifier(node: exp.Expr) -> bool:
+    if not isinstance(node, exp.Star):
+        return False
+    pattern = isinstance(node.parent, exp.Like | exp.ILike | exp.Glob | exp.RegexpFullMatch)
+    return pattern or any(node.args.get(key) for key in ("except_", "replace", "rename"))
+
+
+# Checked over the whole tree before any rewrite. A set operation needs no entry: its scope
+# is not a SELECT, and _instrument names it.
 UNSUPPORTED: tuple[tuple[str, Callable[[exp.Expr], bool]], ...] = (
     ("recursive CTE", lambda node: isinstance(node, exp.With) and bool(node.args.get("recursive"))),
-    ("UNION", lambda node: isinstance(node, exp.Union)),
-    ("INTERSECT", lambda node: isinstance(node, exp.Intersect)),
-    ("EXCEPT", lambda node: isinstance(node, exp.Except)),
     ("UNPIVOT", lambda node: isinstance(node, exp.Pivot) and bool(node.args.get("unpivot"))),
     ("PIVOT", lambda node: isinstance(node, exp.Pivot) and not node.args.get("unpivot")),
     ("a window function", lambda node: isinstance(node, exp.Window)),
@@ -58,6 +116,8 @@ UNSUPPORTED: tuple[tuple[str, Callable[[exp.Expr], bool]], ...] = (
     ("a scalar subquery", _is_scalar_subquery),
     ("LATERAL", lambda node: isinstance(node, exp.Lateral)),
     ("COLUMNS(...)", lambda node: isinstance(node, exp.Columns)),
+    ("a star modifier", _is_star_modifier),
+    ("UNNEST", lambda node: isinstance(node, exp.Unnest | exp.Explode)),
 )
 
 
@@ -86,6 +146,13 @@ class ProvenanceResult:
         return "tuple_level" if self.fallback_reason is None else "table_level_fallback"
 
 
+@dataclass(frozen=True)
+class _ScopeOutput:
+    inputs: tuple[str, ...]
+    # The scope's column names, for expanding a star over it; None when one has no name.
+    columns: list[str] | None
+
+
 def prov_column(input_name: str) -> str:
     return f"_prov_{input_name}"
 
@@ -102,7 +169,8 @@ def capture_provenance(
     conn: duckdb.DuckDBPyConnection, sql: str, contract: LoadedContract
 ) -> ProvenanceResult:
     inputs = tuple(contract.spec.inputs)
-    rewritten = rewrite_for_provenance(sql, contract)
+    input_columns = {name: list(column_types(conn, name)) for name in inputs}
+    rewritten = rewrite_for_provenance(sql, contract, input_columns)
     if isinstance(rewritten, Fallback):
         table = pa.table({"input": pa.array(inputs, pa.string())})
         return ProvenanceResult(rewritten.reason, table, inputs, _fallback_check(conn))
@@ -123,7 +191,15 @@ def capture_provenance(
     return ProvenanceResult(None, fetch_arrow(conn, PROV_TABLE), inputs, check.run(conn))
 
 
-def rewrite_for_provenance(sql: str, contract: LoadedContract) -> Rewritten | Fallback:
+def rewrite_for_provenance(
+    sql: str,
+    contract: LoadedContract,
+    input_columns: Mapping[str, Sequence[str]] | None = None,
+) -> Rewritten | Fallback:
+    """input_columns gives each input's columns in DuckDB's order; the contract's by default."""
+    inputs = contract.spec.inputs
+    if input_columns is None:
+        input_columns = {name: list(table.columns) for name, table in inputs.items()}
     try:
         tree = parse(sql)
         nodes = list(tree.walk())
@@ -133,13 +209,13 @@ def rewrite_for_provenance(sql: str, contract: LoadedContract) -> Rewritten | Fa
         # The SQL cannot know this suffix, so no column it names or builds can take a list's
         # place. DuckDB binds a repeated name to its first column without an error.
         token = _run_token()
-        columns = {name: f"{prov_column(name)}_{token}" for name in contract.spec.inputs}
+        columns = {name: f"{prov_column(name)}_{token}" for name in inputs}
         _name_unaliased_subqueries(tree, token)
-        exposed: dict[Scope, tuple[str, ...]] = {}
+        outputs: dict[Scope, _ScopeOutput] = {}
         views = scope_views(tree)
         for view in views:
-            exposed[view.scope] = _instrument(view, exposed, contract.spec.inputs, columns)
-        traced = exposed[views[-1].scope]
+            outputs[view.scope] = _instrument(view, outputs, inputs, input_columns, columns)
+        traced = outputs[views[-1].scope].inputs
         return Rewritten(tree.sql(dialect=DIALECT), {name: columns[name] for name in traced})
     except Exception as exc:  # the plan turns any rewrite failure into table-level provenance
         if isinstance(exc, Unsupported):
@@ -164,18 +240,22 @@ def _name_unaliased_subqueries(tree: exp.Expr, token: str) -> None:
 
 def _instrument(
     view: ScopeView,
-    exposed: Mapping[Scope, tuple[str, ...]],
+    outputs: Mapping[Scope, _ScopeOutput],
     inputs: Mapping[str, TableSpec],
+    input_columns: Mapping[str, Sequence[str]],
     columns: Mapping[str, str],
-) -> tuple[str, ...]:
+) -> _ScopeOutput:
     select = view.scope.expression
     if view.scope.is_subquery:
         raise Unsupported("a subquery outside FROM")
-    if isinstance(select, exp.Values | exp.Unnest):
-        # VALUES rows come from constants; UNNEST rows from a row the scope already traces.
-        return ()
+    if isinstance(select, exp.Values):
+        # VALUES rows come from constants, so they read no input.
+        return _ScopeOutput((), _alias_columns(select.args.get("alias")) or None)
     if not isinstance(select, exp.Select):
         raise Unsupported(select.key.upper())
+    _reject_unlisted_nodes(view)
+    _expand_stars(view, select, outputs, inputs, input_columns)
+    names = [projection.alias_or_name for projection in select.expressions]
     aggregated = _aggregates(view)
     distinct = select.args.get("distinct")
     if distinct is not None and distinct.args.get("on") is None:
@@ -187,7 +267,7 @@ def _instrument(
             select.set("group", exp.Group(all=True))
             aggregated = True
     reads = {
-        alias: _source_inputs(source, exposed, inputs, columns)
+        alias: _source_inputs(source, outputs, inputs, columns)
         for alias, source in view.sources.items()
     }
     for step in view.joins:
@@ -195,26 +275,119 @@ def _instrument(
         shared = earlier.intersection(reads[step.alias])
         if step.join.method == "NATURAL" and shared:
             raise Unsupported(f"a NATURAL JOIN of two sources that both read {min(shared)}")
-    _exclude_from_stars(select, reads, columns)
     lists: dict[str, list[exp.Expr]] = {}
-    for alias, names in reads.items():
-        for name in names:
+    for alias, read in reads.items():
+        for name in read:
             lists.setdefault(name, []).append(exp.column(columns[name], alias, quoted=True))
     traced = tuple(name for name in inputs if name in lists)
     for name in traced:
         value = _merge(lists[name], aggregated)
         select.select(exp.alias_(value, columns[name], quoted=True), append=True, copy=False)
-    return traced
+    return _ScopeOutput(traced, names if all(names) else None)
+
+
+def _reject_unlisted_nodes(view: ScopeView) -> None:
+    # DuckDB reads a bare table or CTE alias as the whole row, list column included.
+    aliases: set[str] = set()
+    scope: Scope | None = view.scope
+    while scope is not None:
+        aliases |= {alias.lower() for alias in scope.selected_sources}
+        scope = scope.parent
+    for node in view.scope.walk():
+        if isinstance(node, exp.Column) and not node.table and node.name.lower() in aliases:
+            raise Unsupported("a table or CTE alias used as a value")
+        if isinstance(node, exp.Anonymous):
+            if not _duckdb_functions().get(node.name.lower(), set()) & FUNCTION_KINDS:
+                raise Unsupported(f"the function {node.name}")
+        elif not isinstance(node, ALLOWED_NODES) or (
+            isinstance(node, exp.UDTF) and not isinstance(node, exp.Values)
+        ):
+            raise Unsupported(node.key.upper())
+
+
+def _expand_stars(
+    view: ScopeView,
+    select: exp.Select,
+    outputs: Mapping[Scope, _ScopeOutput],
+    inputs: Mapping[str, TableSpec],
+    input_columns: Mapping[str, Sequence[str]],
+) -> None:
+    # Expanding stars here keeps every user projection from seeing a list column.
+    from_ = select.args.get("from_")
+    order = [from_.this.alias_or_name] if from_ is not None else []
+    order += [step.alias for step in view.joins]
+    by_alias = {alias.lower(): alias for alias in view.scope.selected_sources}
+    merges_columns = any(
+        step.join.args.get("using") or step.join.method == "NATURAL" for step in view.joins
+    )
+    expanded: list[exp.Expr] = []
+    for projection in select.expressions:
+        if isinstance(projection, exp.Star):
+            if merges_columns:
+                raise Unsupported("a star over a USING or NATURAL join")
+            covered = order
+        elif isinstance(projection, exp.Column) and isinstance(projection.this, exp.Star):
+            if projection.table.lower() not in by_alias:
+                raise Unsupported("struct .*")
+            covered = [by_alias[projection.table.lower()]]
+        else:
+            expanded.append(projection)
+            continue
+        for alias in covered:
+            names = _source_columns(
+                view.scope.selected_sources[alias], outputs, inputs, input_columns
+            )
+            expanded.extend(exp.column(name, table=alias, quoted=True) for name in names)
+    select.set("expressions", expanded)
+    for projection in expanded:
+        for node in projection.find_all(exp.Star):
+            if not isinstance(node.parent, exp.Count):
+                raise Unsupported("struct .*")
+
+
+def _source_columns(
+    selected: tuple[exp.Expr, exp.Table | Scope],
+    outputs: Mapping[Scope, _ScopeOutput],
+    inputs: Mapping[str, TableSpec],
+    input_columns: Mapping[str, Sequence[str]],
+) -> list[str]:
+    node, source = selected
+    if isinstance(source, Scope):
+        names = outputs[source].columns
+        if names is None:
+            raise Unsupported("a star over a column with no name")
+        cte = source.expression.parent
+        if isinstance(cte, exp.CTE):
+            names = _renamed(names, cte.args.get("alias"))
+    else:
+        name = _input_named(source, inputs)
+        if name is None:
+            raise Unsupported(
+                f"reading {source.sql(dialect=DIALECT)}, which is not a contract input"
+            )
+        names = list(input_columns[name])
+    return _renamed(names, node.args.get("alias"))
+
+
+def _alias_columns(alias: exp.Expr | None) -> list[str]:
+    if not isinstance(alias, exp.TableAlias):
+        return []
+    return [column.name for column in alias.columns]
+
+
+def _renamed(names: list[str], alias: exp.Expr | None) -> list[str]:
+    renamed = _alias_columns(alias)
+    return renamed + names[len(renamed) :]
 
 
 def _source_inputs(
     source: exp.Table | Scope,
-    exposed: Mapping[Scope, tuple[str, ...]],
+    outputs: Mapping[Scope, _ScopeOutput],
     inputs: Mapping[str, TableSpec],
     columns: Mapping[str, str],
 ) -> tuple[str, ...]:
     if isinstance(source, Scope):
-        return exposed[source]
+        return outputs[source].inputs
     name = _input_named(source, inputs)
     if name is None:
         raise Unsupported(f"reading {source.sql(dialect=DIALECT)}, which is not a contract input")
@@ -237,24 +410,6 @@ def _scan(table: exp.Table, column: str, grain: Sequence[str]) -> exp.Subquery:
     ids = exp.Array(expressions=[source_row_id(SOURCE_ALIAS, grain)])
     scan = exp.select(exp.Star(), exp.alias_(ids, column, quoted=True))
     return exp.Subquery(this=scan.from_(inner), alias=alias.copy())
-
-
-def _exclude_from_stars(
-    select: exp.Select, reads: Mapping[str, tuple[str, ...]], columns: Mapping[str, str]
-) -> None:
-    # A star that copied a source's list would hide the merged list added after it.
-    by_alias = {alias.lower(): names for alias, names in reads.items()}
-    for projection in select.expressions:
-        if isinstance(projection, exp.Star):
-            star, covered = projection, list(by_alias.values())
-        elif isinstance(projection, exp.Column) and isinstance(projection.this, exp.Star):
-            star, covered = projection.this, [by_alias.get(projection.table.lower(), ())]
-        else:
-            continue
-        names = sorted({columns[name] for names in covered for name in names})
-        if names:
-            excluded = star.args.get("except_") or []
-            star.set("except_", [*excluded, *(exp.column(name, quoted=True) for name in names)])
 
 
 def _merge(lists: list[exp.Expr], aggregated: bool) -> exp.Expr:
@@ -281,16 +436,20 @@ def _is_aggregate(node: exp.Expr) -> bool:
     if isinstance(node, exp.AggFunc):
         return True
     # sqlglot leaves some DuckDB aggregates, such as fsum and product, as anonymous calls.
-    return isinstance(node, exp.Anonymous) and node.name.lower() in _duckdb_aggregates()
+    kinds = _duckdb_functions().get(node.name.lower(), set())
+    return isinstance(node, exp.Anonymous) and "aggregate" in kinds
 
 
 @cache
-def _duckdb_aggregates() -> frozenset[str]:
+def _duckdb_functions() -> dict[str, set[str]]:
     with connect() as conn:
         rows = conn.execute(
-            "SELECT function_name FROM duckdb_functions() WHERE function_type = 'aggregate'"
+            "SELECT function_name, function_type FROM duckdb_functions()"
         ).fetchall()
-    return frozenset(str(row[0]).lower() for row in rows)
+    kinds: dict[str, set[str]] = {}
+    for name, kind in rows:
+        kinds.setdefault(str(name).lower(), set()).add(str(kind))
+    return kinds
 
 
 def _fallback_check(conn: duckdb.DuckDBPyConnection) -> CheckResult:
