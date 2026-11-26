@@ -1,0 +1,78 @@
+apiVersion: "verielt/v1"
+kind: "DataProductContract"
+metadata:
+  name: mart_daily_revenue
+  version: "1.1.0"
+  owner: finance-data-team
+  description: "Daily net revenue in USD, reconciled against raw orders and refunds."
+
+inputs:
+  orders:
+    path: ./data/raw/orders.parquet
+    grain: [order_id]
+    columns:
+      order_id:     { type: VARCHAR, nullable: false }
+      order_date:   { type: DATE,    nullable: false }
+      currency:     { type: VARCHAR, nullable: false }
+      gross_amount: { type: DOUBLE,  nullable: false, additivity: additive,
+                      unit_column: currency }
+      fx_rate:      { type: DOUBLE,  nullable: false, additivity: non_additive,
+                      converts: { unit_column: currency, to: USD } }
+    checks:
+      - { id: gross_non_negative, sql: "gross_amount >= 0" }
+      - { id: fx_positive,        sql: "fx_rate > 0" }
+
+  refunds:
+    path: ./data/raw/refunds.parquet
+    odcs: { path: ./odcs/refunds.yaml, schema: refunds }
+    columns:
+      refund_amount: { unit: USD, additivity: additive }
+    relationships:
+      - columns: [order_id]
+        references: { input: orders, columns: [order_id] }
+        cardinality: many_to_one
+    checks:
+      - { id: refund_positive, sql: "refund_amount > 0" }
+
+assumptions:
+  - id: refunds_within_order
+    description: "An order's refunds never exceed its amount in USD."
+    sql: >
+      SELECT COUNT(*) FROM (
+        SELECT o.order_id
+        FROM orders o JOIN refunds r ON r.order_id = o.order_id
+        GROUP BY o.order_id, o.gross_amount, o.fx_rate
+        HAVING SUM(r.refund_amount) > o.gross_amount * o.fx_rate
+      )
+
+transformation:
+  dialect: duckdb
+  sql_path: ./models/mart_daily_revenue.sql
+  allow_fanout: false
+  allow_mixed_units: false
+
+output:
+  grain: [order_date]
+  columns:
+    order_date:    { type: DATE,   nullable: false }
+    gross_revenue: { type: DOUBLE, nullable: false, unit: USD, additivity: additive }
+    total_refunds: { type: DOUBLE, nullable: false, unit: USD, additivity: additive }
+    net_revenue:   { type: DOUBLE, nullable: false, unit: USD, additivity: additive }
+
+invariants:
+  - id: inv_money_conservation
+    description: "Net revenue plus refunds equals raw gross order amounts in USD, within one cent."
+    type: conservation
+    lhs: "SELECT COALESCE(SUM(net_revenue), 0) + COALESCE(SUM(total_refunds), 0) FROM __output__"
+    rhs: "SELECT COALESCE(SUM(gross_amount * fx_rate), 0) FROM orders"
+    tolerance: 0.01
+  - id: inv_non_negative_gross
+    description: "Daily gross revenue is never negative."
+    type: assertion
+    sql: "SELECT COUNT(*) FROM __output__ WHERE gross_revenue < 0"
+    expected: 0
+  - id: inv_reference_equivalence
+    description: "Matches a simple reference query, day by day."
+    type: reference_equivalence
+    reference_sql_path: ./models/ref_daily_revenue.sql
+    tolerance: 0.01
