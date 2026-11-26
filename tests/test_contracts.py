@@ -260,6 +260,19 @@ def test_odcs_import_takes_types_nullability_and_grain(
     assert refunds.columns["refund_amount"].additivity == "additive"
 
 
+def test_grain_column_with_nullable_unset_loads_as_not_null(contract_path: Path) -> None:
+    def unset(contract: dict[str, Any]) -> None:
+        del column(contract, "orders", "order_id")["nullable"]
+        del contract["output"]["columns"]["order_date"]["nullable"]
+
+    edit_yaml(contract_path, unset)
+
+    spec = load_contract(contract_path).spec
+
+    assert spec.inputs["orders"].columns["order_id"].nullable is False
+    assert spec.output.columns["order_date"].nullable is False
+
+
 def test_odcs_type_conflict_fails(contract_path: Path) -> None:
     edit_yaml(contract_path, lambda c: column(c, "refunds", "refund_amount").update(type="FLOAT8"))
     load_contract(contract_path)

@@ -489,6 +489,31 @@ def test_generated_values_are_finite_and_within_bounds(tmp_path: Path) -> None:
         assert None not in column_values(required)
 
 
+def test_grain_and_child_key_columns_are_never_null(tmp_path: Path) -> None:
+    accounts = {
+        "path": "accounts.parquet",
+        "grain": ["account_id"],
+        "columns": {"account_id": {"type": "BIGINT"}},
+    }
+    # A child key copies its parent's grain, so it holds no NULL even where nullable is true.
+    transfers = EVERY_TYPE["transfers"] | {
+        "columns": {
+            "transfer_id": {"type": "VARCHAR"},
+            "account_id": column("BIGINT", nullable=True),
+        },
+    }
+    contract = contract_with(tmp_path, {"accounts": accounts, "transfers": transfers})
+
+    databases = generated(contract, examples=100)
+
+    keys = {
+        "accounts.account_id": values(databases, "accounts", "account_id"),
+        "transfers.transfer_id": values(databases, "transfers", "transfer_id"),
+        "transfers.account_id": values(databases, "transfers", "account_id"),
+    }
+    assert all(found and None not in found for found in keys.values()), keys
+
+
 def test_generated_rows_keep_their_grain_and_their_parents(tmp_path: Path) -> None:
     databases = generated(contract_with(tmp_path, EVERY_TYPE), examples=100)
 

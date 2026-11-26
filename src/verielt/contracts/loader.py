@@ -50,7 +50,7 @@ def load_contract(path: Path, sql_override: Path | None = None) -> LoadedContrac
     source = Path(path).resolve()
     base_dir = source.parent
     spec = _parse(DataProductContract, _read_yaml(source, ContractError), source, ContractError)
-    spec = _merge_odcs(spec, base_dir, source)
+    spec = _grain_not_null(_merge_odcs(spec, base_dir, source), source)
     for rule in CONTRACT_RULES:
         rule(spec, source)
     if sql_override is None:
@@ -225,6 +225,25 @@ def _merge_table[T: OutputSpec](table: T, field: str, base_dir: Path, source: Pa
     )
 
 
+def _grain_not_null(spec: DataProductContract, source: Path) -> DataProductContract:
+    inputs = {
+        name: _table_grain_not_null(table, f"inputs.{name}", source)
+        for name, table in spec.inputs.items()
+    }
+    output = _table_grain_not_null(spec.output, "output", source)
+    return spec.model_copy(update={"inputs": inputs, "output": output})
+
+
+def _table_grain_not_null[T: OutputSpec](table: T, field: str, source: Path) -> T:
+    columns = dict(table.columns)
+    for name, column in table.columns.items():
+        if name not in (table.grain or []):
+            continue
+        if column.nullable is None:
+            columns[name] = column.model_copy(update={"nullable": False})
+    return table.model_copy(update={"columns": columns})
+
+
 def _tables(spec: DataProductContract) -> Iterator[tuple[str, OutputSpec]]:
     for name, table in spec.inputs.items():
         yield f"inputs.{name}", table
@@ -255,7 +274,7 @@ def _column_types(spec: DataProductContract, source: Path) -> None:
                 raise ContractError.at(
                     source,
                     f"{field}.columns.{name}.nullable",
-                    "required unless the column comes from an ODCS file",
+                    "required unless the column is in the grain or comes from an ODCS file",
                 )
 
 
