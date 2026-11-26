@@ -122,6 +122,8 @@ UNSUPPORTED: tuple[tuple[str, Callable[[exp.Expr], bool]], ...] = (
     ("IN (SELECT ...)", lambda node: isinstance(node, exp.In) and bool(node.args.get("query"))),
     ("a scalar subquery", _is_scalar_subquery),
     ("LATERAL", lambda node: isinstance(node, exp.Lateral)),
+    ("SEMI JOIN", lambda node: isinstance(node, exp.Join) and node.kind == "SEMI"),
+    ("ANTI JOIN", lambda node: isinstance(node, exp.Join) and node.kind == "ANTI"),
     ("COLUMNS(...)", lambda node: isinstance(node, exp.Columns)),
     ("a star modifier", _is_star_modifier),
     ("UNNEST", lambda node: isinstance(node, exp.Unnest | exp.Explode)),

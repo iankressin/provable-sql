@@ -605,6 +605,14 @@ FALLBACKS = [
             ("current_query", "length(current_query()) > 0"),
         ]
     ),
+    *(
+        pytest.param(
+            f"{kind} JOIN",
+            f"SELECT o.order_id FROM orders o {kind} JOIN refunds r ON r.order_id = o.order_id",
+            id=f"{kind.lower()}-join",
+        )
+        for kind in ("SEMI", "ANTI")
+    ),
     pytest.param("PIVOT", f"WITH p AS ({PIVOT_FORM}) {COUNT_P}", id="pivot-in-cte"),
     pytest.param("PIVOT", f"SELECT count(*) AS n FROM ({PIVOT_FORM}) p", id="pivot-in-from"),
     pytest.param("UNPIVOT", f"WITH p AS ({UNPIVOT_FORM}) {COUNT_P}", id="unpivot-in-cte"),
