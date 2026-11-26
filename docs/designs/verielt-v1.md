@@ -709,42 +709,111 @@ fan-out bug in 190 of 200 seeds (0 to 199). The other 10 pass.
 **Source row IDs.** Each input gets `_src_rid`: the grain value cast to
 VARCHAR for a one-column grain, or `to_json([...])` of the grain values, each
 cast to VARCHAR, for a multi-column grain (a DuckDB list needs one element
-type). Plain concatenation would let `("a|b","c")` and
+type). The JSON is cast to VARCHAR too, since every list is `VARCHAR[]`.
+Plain concatenation would let `("a|b","c")` and
 `("a","b|c")` collide. The input grain check makes the IDs unique.
 
 **A second, instrumented query.** The published output comes from the user's
 SQL unchanged. Provenance comes from a rewritten copy, run separately, so
-instrumentation cannot alter published numbers. The runner then checks that
-the set of grain keys in the provenance result equals the set in the output;
-if not, the run fails.
+instrumentation cannot alter published numbers. The copy is sqlglot's
+regenerated SQL run a second time, so the `provenance` check compares whole
+rows, not only grain keys. Columns pair by position and must have the same
+types. Rows pair on the grain key and their number within that key, so a key
+repeated on one side leaves a row unmatched, as `EXCEPT ALL` would. DOUBLE
+and FLOAT cells may differ by at most the smallest `tolerance` the
+contract's `conservation` and `reference_equivalence` invariants declare,
+since the copy can sum in another order. With none declared, and for every
+other type, cells must be equal. `observed` counts unmatched rows; a pair
+whose cells differ counts once. The check passes at 0. Before the copy runs,
+the check fails if an input the query reads has a NULL in any grain column.
+A one-column NULL grain gives a NULL ID, which a merged list drops. If the
+check fails, the run fails.
 
-**Rewrite rules.** The rewriter walks the query scope by scope and adds, for
+**Rewrite rules.** The rewriter walks the query scope by scope and appends, for
 each input `t` the scope can see, a column `_prov_t` of type `VARCHAR[]`:
 
-*   Scan of input `t`: `_prov_t = [t._src_rid]`.
+*   Scan of input `t`: `t` becomes `(SELECT *, [_src_rid] AS _prov_t FROM t)`.
 *   Join: keep both sides' `_prov_*` columns. The missing side of an unmatched
     outer-join row gives NULL, read as an empty list.
 *   `WHERE`, `HAVING`, projection, `ORDER BY`, `LIMIT`: carry `_prov_*`
     through.
-*   `GROUP BY` or `SELECT DISTINCT`:
+*   `GROUP BY`, or an aggregate or `HAVING` without one (a single group):
     `_prov_t = list_sort(list_distinct(flatten(list(_prov_t))))`.
+*   `SELECT DISTINCT` in a scope with no aggregate becomes `GROUP BY ALL`,
+    which keeps the same rows and merges the lists of the rows it collapses
+    by the rule above.
 *   The same input read twice (self-join): the two lists merge into one
     `_prov_t`.
+*   `*` and `t.*`: the rewriter expands them itself, to each input's columns
+    in DuckDB's order and to each CTE's or subquery's column names, so no
+    projection the user wrote can see a `_prov_*` column.
+
+**Per-run names.** Each `_prov_t` above is really `_prov_t_<suffix>`, where
+the suffix is 16 random hex digits drawn once per run. DuckDB binds a
+repeated column name to its first column without an error. Without the
+suffix, a column the SQL names or builds as `_prov_t` would be read in place
+of the list, and the SQL cannot know the suffix. The check also fails unless
+the copy's last columns are the list columns the rewrite made, once each.
+So the rewritten SQL differs between runs, but the sidecar does not.
 
 In the fixed showcase SQL, the refunds CTE groups refunds by `order_id` and
 carries each order's refund IDs as a list. The outer query joins that to orders
 and groups by `order_date`, merging the lists. The sidecar row for a date then
 holds every order ID and refund ID behind it.
 
-**Fallback.** Recursive CTEs, set operations (`UNION`, `INTERSECT`, `EXCEPT`),
-`PIVOT` and `UNPIVOT`, window functions, subqueries outside `FROM`
-(`IN (SELECT ...)`, scalar subqueries) and `LATERAL` give
-`mode = "table_level_fallback"` with a `fallback_reason` naming the construct.
-The sidecar then has one `input` column with one row per contract input. The run continues; a policy with
+**Fallback.** The rewriter traces only SQL it understands. A scope may hold
+only node types on an allow-list: `SELECT` clauses, joins, CTEs, `FROM`
+subqueries, `VALUES`, grouping sets, column references, literals, casts,
+`CASE`, operators, list and struct literals, and function calls other than
+table functions. A call sqlglot does not know must name a DuckDB scalar,
+aggregate or macro. Every node of the parsed tree must also belong to a
+scope the rewriter checked, so a body sqlglot cannot scope, such as
+`SUMMARIZE` in a CTE, falls back. A new DuckDB feature therefore falls back
+until someone adds it to the list. These fall back too:
+
+*   recursive CTEs, set operations (`UNION`, `INTERSECT`, `EXCEPT`), `PIVOT`,
+    `UNPIVOT`, `SUMMARIZE` and `DESCRIBE`;
+*   window functions, `LATERAL`, `SEMI JOIN`, `ANTI JOIN` and `UNNEST`;
+*   `IN (SELECT ...)`, scalar subqueries, `EXISTS` and any other subquery
+    outside `FROM`;
+*   `COLUMNS(...)`; star modifiers (`EXCLUDE`, `REPLACE`, `RENAME`, or a
+    `LIKE`, `GLOB` or `SIMILAR TO` pattern); `.*` on a struct; and `*` over a
+    `USING` or `NATURAL` join or over a column with no name;
+*   a table or CTE alias used as a value, which DuckDB reads as the whole row,
+    list column included;
+*   `DISTINCT` with `GROUP BY`, and a `NATURAL JOIN` of two sources that both
+    read one input;
+*   a source that is not a contract input, such as `read_parquet(...)` or
+    `information_schema.tables`;
+*   a call sqlglot does not know that DuckDB lists as no scalar, aggregate or
+    macro, such as `query_table(...)`, and a lambda;
+*   a function whose value can change between runs (below).
+
+Each gives `mode = "table_level_fallback"` with a `fallback_reason` naming the
+construct. Any other error while rewriting also falls back, with the error's
+type and text as the reason. The sidecar then has one `input` column with one
+row per contract input. The run continues; a policy with
 `require_tuple_provenance: true` will reject the output.
 
+**Functions whose value can change.** The output and the copy each draw their
+own value from a function such as `random()`, `uuid()` or `now()`. The copy
+could then keep other source rows, give the same output rows and pass the
+check with wrong IDs. So a function falls back when no overload of its name
+has the stability `CONSISTENT` in `duckdb_functions()`. A rule that rejected
+every name with any other overload would send `date_trunc`, `year` and 43
+other names to fallback. DuckDB marks their TIMESTAMPTZ overloads
+`CONSISTENT_WITHIN_QUERY` only because they read the time zone, which both
+runs share. The rule also covers the keywords `CURRENT_TIMESTAMP`,
+`CURRENT_TIME`, `LOCALTIMESTAMP` and `LOCALTIME`, which `duckdb_functions()`
+does not list, and any macro whose body calls a covered name, such as `ago`.
+`error()` is covered, but a macro that calls it, such as `assert_true`, is
+not. DuckDB marks `error()` VOLATILE because it raises, and it still gives
+one answer per input.
+
 **Sidecar.** A Parquet file with the output grain columns plus one
-`_prov_<input>` column per input, fingerprinted like any other table.
+`_prov_<input>` column per contract input, in contract order, fingerprinted
+like any other table. Rows are sorted by grain. An input the query does not
+read holds `[]` in every row.
 
 ### Layer 3b: Fingerprints and signing (`runtime/hashing.py`, `runtime/attestation.py`)
 
