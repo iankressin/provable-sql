@@ -29,6 +29,8 @@ CHECK_ID: Final = "provenance"
 PROV_TABLE = "__prov__"
 SOURCE_ALIAS = "__src"
 EMPTY_LIST = "CAST([] AS VARCHAR[])"
+# Registered Arrow inputs live in DuckDB's temp catalog and resolve with these qualifiers.
+INPUT_QUALIFIERS = frozenset({("", ""), ("", "main"), ("", "temp"), ("temp", "main")})
 # The lists are read back by name, and DuckDB binds a repeated name to its first column,
 # so a user column of the same name would replace them.
 RESERVED_NAME = re.compile(r"(?<![A-Za-z0-9_])_prov_", re.IGNORECASE)
@@ -227,7 +229,7 @@ def _source_inputs(
 def _input_named(table: exp.Table, inputs: Mapping[str, TableSpec]) -> str | None:
     if not isinstance(table.this, exp.Identifier):
         return None
-    if table.catalog.lower() not in ("", "memory") or table.db.lower() not in ("", "main"):
+    if (table.catalog.lower(), table.db.lower()) not in INPUT_QUALIFIERS:
         return None
     return next((name for name in inputs if name.lower() == table.name.lower()), None)
 

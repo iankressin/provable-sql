@@ -240,8 +240,16 @@ FROM orders o LEFT JOIN refund_totals rt ON rt.order_id = o.order_id
     }
 
 
-def test_aggregate_without_group_by_is_one_group(tmp_path: Path) -> None:
-    sql = "SELECT 'all' AS scope, SUM(gross_amount) AS total FROM orders"
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT 'all' AS scope, SUM(gross_amount) AS total FROM orders",
+        # sqlglot parses fsum as an anonymous call, not an aggregate.
+        "SELECT 'all' AS scope, fsum(gross_amount) AS total FROM orders",
+        "SELECT 'all' AS scope FROM orders HAVING true",
+    ],
+)
+def test_aggregate_without_group_by_is_one_group(tmp_path: Path, sql: str) -> None:
     _, result = capture(contract_for(tmp_path, sql, {"scope": "VARCHAR"}))
 
     assert result.check.passed, result.check
@@ -298,15 +306,26 @@ def test_multi_column_grain_contract_traces_each_line(tmp_path: Path) -> None:
     ]
 
 
-def test_grain_key_mismatch_fails_the_check() -> None:
+@pytest.mark.parametrize(
+    "forced_output",
+    [
+        pytest.param(
+            f"SELECT * FROM {OUTPUT_TABLE} WHERE order_date = DATE '2026-10-01'", id="missing-key"
+        ),
+        pytest.param(
+            f"SELECT * FROM {OUTPUT_TABLE} UNION ALL "
+            f"SELECT * FROM {OUTPUT_TABLE} WHERE order_date = DATE '2026-10-01'",
+            id="repeated-key",
+        ),
+    ],
+)
+def test_grain_key_mismatch_fails_the_check(forced_output: str) -> None:
     contract = example_contract()
     with connect() as conn:
         load_tables(conn, build_tables(contract.spec, ROWS))
         lock_down(conn)
         run_into(conn, contract.sql_text, OUTPUT_TABLE)
-        run_into(
-            conn, f"SELECT * FROM {OUTPUT_TABLE} WHERE order_date = DATE '2026-10-01'", OUTPUT_TABLE
-        )
+        run_into(conn, forced_output, OUTPUT_TABLE)
         result = capture_provenance(conn, contract.sql_text, contract)
 
     assert result.mode == "tuple_level"
@@ -392,6 +411,18 @@ FROM orders o JOIN earlier e ON e.day = o.order_date AND e.earlier_id < o.order_
 
     assert result.check.passed, result.check
     assert sidecar(result, "order_id")["o3"]["_prov_orders"] == ["o1", "o3"]
+
+
+@pytest.mark.parametrize(
+    "table", ["ORDERS", '"Orders"', "main.orders", "temp.orders", "temp.main.orders"]
+)
+def test_names_duckdb_resolves_to_an_input_are_traced(tmp_path: Path, table: str) -> None:
+    sql = f"SELECT order_id FROM {table}"
+    _, result = capture(contract_for(tmp_path, sql, {"order_id": "VARCHAR"}))
+
+    assert result.mode == "tuple_level", result.fallback_reason
+    assert result.check.passed, result.check
+    assert sidecar(result, "order_id")["o1"]["_prov_orders"] == ["o1"]
 
 
 def test_natural_join_of_different_inputs_stays_tuple_level(tmp_path: Path) -> None:
