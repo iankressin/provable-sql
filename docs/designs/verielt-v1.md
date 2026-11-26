@@ -553,6 +553,43 @@ Under `first-draft.md`'s wording, joining orders to refunds and summing only
 `refund_amount` would fire; under this rule it does not, because each refund
 still appears once.
 
+**Known limits.** Each case below was run through `check_sql` against the
+example contract, with its output cut to `order_date` and `amount` and a
+`customers` input added for the lookup case. Each SEM003 case was also run in
+DuckDB to confirm whether its answer is right. These wrong queries pass:
+
+*   A join CTE read through `UNION ALL` loses its repeated-row marks, since a
+    set operation passes on only its column names. A later `SUM` passes.
+*   A `UNION ALL` of converted and unconverted amounts, then a `SUM`, gives
+    no SEM002 or SEM007, for the same reason.
+*   A CTE with `GROUP BY` and `UNNEST` in its projection keeps its
+    `GROUP BY` grain, though `UNNEST` repeats its rows.
+*   With three comma-joined sources, a `WHERE` equality with the third can
+    count as a join key and hide a fan-out:
+    `FROM orders o, refunds r, refunds r2 WHERE r.order_id = o.order_id AND r.refund_id = r2.refund_id`
+    summing an `o` column passes.
+
+These correct queries fail:
+
+*   A CTE that drops repeats with
+    `ROW_NUMBER() OVER (PARTITION BY o.order_id) AS rn`, then
+    `WHERE rn = 1` and a `SUM` outside it, fires SEM003.
+*   `refunds r JOIN orders o ... GROUP BY r.refund_id` summing an `o` column
+    fires SEM003, in either join order, though each group holds one refund.
+*   `orders o JOIN orders o2 ON o2.order_id = o.order_id JOIN refunds r ON r.order_id = o2.order_id`
+    summing `r.refund_amount` fires SEM003, because the left side takes keys
+    only from its first source.
+*   A staging CTE with any join has an unknown grain, even a `LEFT JOIN` to a
+    lookup table on its full grain. So does one that casts a grain column,
+    even to its own type. A `SUM` over the other side of a later join to it
+    fires SEM003.
+*   Narrowing reads only top-level `WHERE` terms, so
+    `CASE WHEN currency = 'USD' THEN gross_amount ELSE gross_amount * fx_rate END`
+    fires SEM002.
+
+`allow_fanout: true` turns SEM003 off for a query hit by one of the SEM003
+cases. Nothing turns SEM002 off for the `CASE` case.
+
 ### Layer 2b: Invariants and fuzzer (`verification/`)
 
 **Invariant evaluation (`invariants.py`).** Inputs are DuckDB tables named
@@ -658,6 +695,14 @@ Hypothesis shrinks by emptying slots and simplifying values, so a witness
 reads in small whole numbers, not random amounts: at seed 42, one order of
 1.0 at a rate of 2.0 with two refunds of 1.0. If shrinking is slow, the step
 cap above decides what gives way (Q14).
+
+**Known limits.** A pass rests on fewer checked databases than `num_cases`,
+since discarded and repeated cases count toward it. With the corrected
+example SQL and 50 cases, 16 distinct databases reach the SQL at seed 42, 28
+at seed 1 and 12 at seed 2, forced cases included. The rest repeat an earlier
+database or break `refunds_within_order`. The evidence shows this through
+`examples_run` and `discarded`. At 50 cases the fuzzer finds the example
+fan-out bug in 190 of 200 seeds (0 to 199). The other 10 pass.
 
 ### Layer 3a: Row-level provenance (`runtime/provenance.py`)
 
