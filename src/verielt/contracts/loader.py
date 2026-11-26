@@ -239,8 +239,14 @@ def _table_grain_not_null[T: OutputSpec](table: T, field: str, source: Path) -> 
     for name, column in table.columns.items():
         if name not in (table.grain or []):
             continue
-        if column.nullable is None:
-            columns[name] = column.model_copy(update={"nullable": False})
+        if column.nullable:
+            origin = f" (required: false in {table.odcs.path})" if table.odcs else ""
+            raise ContractError.at(
+                source,
+                f"{field}.columns.{name}.nullable",
+                f"is true{origin}, but {name} is in the grain, and a grain column cannot hold NULL",
+            )
+        columns[name] = column.model_copy(update={"nullable": False})
     return table.model_copy(update={"columns": columns})
 
 

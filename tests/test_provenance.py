@@ -109,7 +109,7 @@ def contract_for(
         "transformation": {"dialect": "duckdb", "sql_path": "model.sql"},
         "output": {
             "grain": list(grain),
-            "columns": {c: {"type": t, "nullable": True} for c, t in grain.items()},
+            "columns": {c: {"type": t, "nullable": False} for c, t in grain.items()},
         },
         "invariants": [],
     }
