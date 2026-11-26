@@ -19,7 +19,7 @@ from conftest import FIXED_NOW, PRODUCT, PublishedProduct, make_data
 import verielt
 from verielt import check_sql, fuzz, load_contract
 from verielt.contracts import LoadedContract
-from verielt.errors import KeyFileError, VerieltError
+from verielt.errors import ContractError, KeyFileError, VerieltError
 from verielt.evidence import EvidencePayload, FailedRun, Product, load_evidence
 from verielt.runtime import compute_table_digest, wap_runner
 from verielt.runtime.attestation import KeyInfo, load_public_key, verify_bundle_signature
@@ -95,6 +95,21 @@ def test_missing_private_key_raises_before_anything_is_written(
         run_pipeline(contract_path, publish_dir, tmp_path / "keys" / "producer.key")
 
     assert not publish_dir.exists()
+
+
+def test_product_name_that_leaves_the_publish_folder_raises_before_anything_is_written(
+    tmp_path: Path, contract_path: Path, keys: KeyInfo
+) -> None:
+    contract = yaml.safe_load(contract_path.read_text(encoding="utf-8"))
+    contract["metadata"]["name"] = "../escape"
+    contract_path.write_text(yaml.safe_dump(contract, sort_keys=False), encoding="utf-8")
+    before = sorted(path.name for path in tmp_path.iterdir())
+    publish_dir = tmp_path / "published"
+
+    with pytest.raises(ContractError, match="metadata.name"):
+        run_pipeline(contract_path, publish_dir, keys.private_path, run_fuzzer=False)
+
+    assert sorted(path.name for path in tmp_path.iterdir()) == before
 
 
 def test_now_without_a_time_zone_raises_before_anything_is_written(

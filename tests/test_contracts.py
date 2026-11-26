@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 import yaml
+from conftest import BAD_PRODUCT_NAMES
 
 from verielt import load_contract, load_policy, write_policy
 from verielt.contracts import DataProductContract, Requirements
@@ -500,3 +501,17 @@ def test_write_policy_refuses_to_overwrite(
         write_policy("mart_daily_revenue", contract_path, keys.public_path, policy_path)
 
     assert policy_path.read_bytes() == written
+
+
+@pytest.mark.parametrize("name", BAD_PRODUCT_NAMES)
+def test_product_name_must_be_a_plain_folder_name(contract_path: Path, name: str) -> None:
+    edit_yaml(contract_path, lambda contract: contract["metadata"].update(name=name))
+
+    expect_contract_error(contract_path, "metadata.name", "letters, digits")
+
+
+def test_product_name_of_128_characters_loads(contract_path: Path) -> None:
+    name = "a" * 127 + "z"
+    edit_yaml(contract_path, lambda contract: contract["metadata"].update(name=name))
+
+    assert load_contract(contract_path).spec.metadata.name == name

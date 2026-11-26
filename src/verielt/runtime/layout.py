@@ -1,4 +1,5 @@
 import os
+import re
 import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -8,6 +9,13 @@ from verielt.errors import VerieltError
 CURRENT = "CURRENT"
 RUNS = "runs"
 STAGING = ".staging"
+# A product name becomes a folder and file names, so only plain characters are allowed.
+_PRODUCT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+PRODUCT_NAME_RULE = "1 to 128 letters, digits, '.', '_' or '-', starting with a letter or digit"
+
+
+def is_product_name(name: str) -> bool:
+    return _PRODUCT_NAME.fullmatch(name) is not None
 
 
 @dataclass(frozen=True)

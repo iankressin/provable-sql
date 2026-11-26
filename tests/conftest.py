@@ -14,6 +14,19 @@ from verielt.runtime.wap_runner import RunResult
 
 FIXED_NOW = datetime(2026, 10, 31, 12, 0, tzinfo=UTC)
 EXAMPLE_SOURCE = Path(__file__).resolve().parents[1] / "examples" / "ecommerce_revenue"
+# Each would name a folder outside the publish folder, or no folder at all.
+BAD_PRODUCT_NAMES = [
+    pytest.param("../escape", id="parent path"),
+    pytest.param("..", id="dot dot"),
+    pytest.param(".", id="dot"),
+    pytest.param("a/b", id="slash"),
+    pytest.param("a\\b", id="backslash"),
+    pytest.param("/tmp/escape", id="absolute"),
+    pytest.param("", id="empty"),
+    pytest.param("a" * 129, id="129 characters"),
+    pytest.param("a\x00b", id="NUL"),
+    pytest.param("mart\n", id="trailing newline"),
+]
 
 
 def _load_make_data() -> Callable[..., None]:
