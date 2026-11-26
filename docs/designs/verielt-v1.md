@@ -565,12 +565,14 @@ after their contract keys; the output is `__output__`.
 *   `row_preservation`: compare `COUNT(*)` of `__output__` with `COUNT(*)` of
     the named `input` using `relation` (`eq`, `le` or `ge`).
 *   `reference_equivalence`: run the reference SQL into `__ref_output__`, then
-    full-outer-join it with `__output__` on the output grain. Pass if every
-    grain key appears on both sides and every other cell matches: floats within
-    `tolerance`, everything else exactly. Joining on grain instead of sorting
-    rows stops float noise from misaligning rows.
+    full-outer-join it with `__output__` on the output grain. Pass if both
+    have the same row count, every grain key appears on both sides and every
+    other cell matches: floats within `tolerance`, everything else exactly.
+    Joining on grain instead of sorting rows stops float noise from
+    misaligning rows.
 *   Always run, on any output: the output grain is unique; `nullable: false`
-    output columns hold no NULL; output column types match the contract.
+    output columns hold no NULL; the output has exactly the declared columns,
+    each with its declared type.
 
 Each result records `id`, `description`, `passed`, the left side, right side,
 difference and tolerance where they apply, and the error text if a query
@@ -600,16 +602,22 @@ settings=..., random=random.Random(seed))`, which returns the smallest example
 for which `condition` is true, or raises `NoSuchExample`.
 
 1.  **Strategy.** A composite strategy builds one database per example,
-    inputs in relationship order (referenced inputs first). Each input is a
-    list of 0–15 rows, unique on its grain. Columns draw from their declared
-    type, with NULL allowed only where `nullable: true`. Child key columns draw
-    from the keys of the rows already built for the referenced input; if it is
-    empty, the child is empty too. `one_to_one` child keys are unique. To make
-    rows collide on purpose, DATE columns draw from three dates, `unit_column`
-    columns from three currency codes, and numeric columns often from 0.0,
-    −0.01, 1e-9 and 1e6 (rates from 1e-6, 1.0 and 100). Every value is
-    finite and bounded, so float rounding cannot break an absolute tolerance
-    (the plan's #21 gives the bounds).
+    inputs in relationship order (referenced inputs first). Each input has 15
+    slots, and one slot in four holds a row. The rest are empty. A row that
+    repeats an earlier row's grain or `one_to_one` key leaves its slot empty.
+    Columns draw from their declared type, with NULL allowed only where
+    `nullable: true`. Child key columns copy a parent row's keys, so they are
+    NULL only where that parent key is NULL. For each relationship, either
+    every child row points at the first parent row, or each points at any
+    parent slot. A child that points at an empty slot is empty too. To make
+    rows collide on purpose, DATE columns draw from three dates,
+    `unit_column` columns from three currency codes, numeric columns from the
+    whole numbers −10 to 10 within their bounds, and DOUBLE columns often from
+    0.0, −0.01, 1e-9 and 1e6 (rates from 1e-6, 1.0 and 100). A per-row check
+    of the form `column > n` (or `>=`, `<`, `<=`) narrows a numeric column to
+    the values that pass it (Q7). Every value is finite and bounded, so float
+    rounding cannot break an absolute tolerance (the plan's #21 gives the
+    bounds).
 2.  **Condition.** Register the example's tables as Arrow views on one DuckDB
     connection reused for the whole fuzz run (re-registered each time). Drop
     rows that break a per-row check, then drop child rows whose parent was
@@ -618,7 +626,8 @@ for which `condition` is true, or raises `NoSuchExample`.
     breaks an assumption is discarded the same way, so a witness always
     satisfies the contract's assumptions. Otherwise run the SQL and every
     invariant plus the always-run output checks. The condition is true if
-    anything fails, including a SQL error on generated data.
+    anything fails, including a SQL error on generated data, which fails
+    every invariant and output check with the error text.
     **Shrink cap.** Once a failure has been found, each later call counts as a
     shrink run. After `max_shrink_runs` (default 500, tuned in the first fuzzer
     test) the condition returns false for any example it has not run before,
@@ -626,7 +635,7 @@ for which `condition` is true, or raises `NoSuchExample`.
     already ran returns its stored result, and `find` keeps and returns the
     smallest failing case found so far. The cap counts runs, not
     seconds, so every machine returns the same witness.
-3.  **Forced cases.** Before calling `find`, evaluate the condition on two
+3.  **Forced cases.** Before calling `find`, evaluate the condition on these
     fixed databases: every input empty, and each input empty in turn, with the
     inputs that reference it also empty and the others holding one row (the
     plan's #22 gives the values). These are tried first, since Hypothesis may not
@@ -634,16 +643,21 @@ for which `condition` is true, or raises `NoSuchExample`.
 4.  **Settings.** `max_examples = fuzz_cases` (default 50), `database = None`,
     `deadline = None`, `phases = [generate, shrink]`, and the `too_slow`,
     `data_too_large` and `large_base_example` health checks suppressed.
+    Discarded cases, and cases that repeat an earlier database, count toward
+    `max_examples`.
 5.  **Result.** `NoSuchExample` means the fuzz check passed. Otherwise the
     `CounterexampleWitness` holds the rows per input after per-row deletions,
-    the output those rows produce, and every failing check with its values.
-    The evidence records the Hypothesis version, seed, examples run, cases
-    discarded, the shrink cap and the shrink runs used.
+    the output those rows produce (none after a SQL error), and every failing
+    check with its values. The evidence records the Hypothesis version, seed,
+    examples run, cases discarded, the shrink cap and the shrink runs used.
+    `examples_run` counts each database the condition ran, forced cases and
+    shrink runs included. Cache answers and the final witness run do not
+    count. `discarded` counts the cases an assumption rejected.
 
-Hypothesis shrinks by deleting rows and simplifying values, so a witness
-usually reads as one order of 0.0 or 1.0 with two refunds, not random
-amounts. If shrinking is slow, the step cap above decides what gives way
-(Q14).
+Hypothesis shrinks by emptying slots and simplifying values, so a witness
+reads in small whole numbers, not random amounts: at seed 42, one order of
+1.0 at a rate of 2.0 with two refunds of 1.0. If shrinking is slow, the step
+cap above decides what gives way (Q14).
 
 ### Layer 3a: Row-level provenance (`runtime/provenance.py`)
 
@@ -1622,7 +1636,9 @@ closed" rule requires.
 #### 19. `./src/verielt/verification/input_checks.py` (Create)
 
 *   **Type / Scope**: Checks on input data.
-*   **Proposed Changes**: `check_inputs(conn, contract) -> list[CheckResult]`
+*   **Proposed Changes**: Every `contract` argument in `verification` is a
+    `LoadedContract` (#12).
+    `check_inputs(conn, contract) -> list[CheckResult]`
     runs, per input in relationship order, the schema check, then the grain,
     non-null, relationship and per-row checks, then the multi-input
     assumptions (Layer 2b). The schema check (`input_schema:<input>`) passes
@@ -1636,8 +1652,11 @@ closed" rule requires.
     input as the rows that pass every per-row check, then drops child rows whose
     parent is gone, in relationship order, all through `run_into`, since the
     connection has no base tables to delete from) and
-    `assumptions_hold(conn, contract) -> bool`. Every query error becomes a
-    failed `CheckResult` with the error text.
+    `assumptions_hold(conn, contract) -> bool`. In `check_inputs`, every query
+    error becomes a failed `CheckResult` with the error text. The two fuzzer
+    helpers raise `ContractError` instead, since a discard on error would let
+    a broken assumption pass every run. A count query must return an integer.
+    The shared `Check` type, which `invariants.py` also uses, lives here.
 
 #### 20. `./src/verielt/verification/invariants.py` (Create)
 
@@ -1651,16 +1670,25 @@ closed" rule requires.
     trip, so the two compare like for like. NULL and non-finite values fail,
     as Layer 2b states. `assertion` needs one row with one column, and passes
     when that value equals `expected`: numbers compare as numbers (`0` equals
-    `0.0`); strings and booleans compare exactly.
+    `0.0`, but `FALSE` does not equal `0`); strings and booleans compare
+    exactly; other types compare by their text.
 
 #### 21. `./src/verielt/verification/strategies.py` (Create)
 
 *   **Type / Scope**: Hypothesis strategies.
 *   **Proposed Changes**:
     `database_strategy(contract) -> SearchStrategy[dict[str, list[dict]]]`
-    per Layer 2b, fuzzer step 1: inputs in relationship order, grain-unique
-    rows, child keys drawn from parent keys, 0–15 rows per input, NULL only
-    where the column is nullable. Every value is finite:
+    per Layer 2b, fuzzer step 1: inputs in relationship order, 15 slots per
+    input, grain-unique rows, child keys copied from a parent row, NULL only
+    where the column is nullable. Slots depart from a list of 0 to 15 rows.
+    Hypothesis 6.170 removes at most five neighbouring choices in one shrink
+    step, too few to delete a row of several columns, and deleting a parent
+    row would shift the index each child row holds. One changed choice
+    empties a slot and moves nothing. Each numeric type also draws the whole
+    numbers −10 to 10 within its bounds, listed first so a witness shrinks to
+    them. A per-row check `column > n`, `>=`, `<` or `<=`, with the number on
+    either side, narrows that column's bounds. A check that leaves no value
+    raises `ContractError` before fuzzing starts. Every value is finite:
     *   DOUBLE: `floats(-1e6, 1e6, allow_nan=False, allow_infinity=False)`,
         mixed with the pool 0.0, −0.01, 1e-9 and 1e6. A `converts` column (a
         rate) draws instead from `floats(1e-6, 100)` and the pool 1e-6, 1.0
@@ -1686,23 +1714,29 @@ closed" rule requires.
 *   **Type / Scope**: Fuzzer.
 *   **Proposed Changes**:
     `fuzz(contract, sql, num_cases=50, seed=42, max_shrink_runs=500) -> FuzzResult`.
-    Opens one connection and locks it down. `evaluate(example) -> bool` builds
-    the example's typed tables with `build_tables`, registers them with
-    `load_tables`, applies per-row deletions, discards on broken assumptions,
-    and runs the SQL and the checks.
-    *   **Forced cases** run first, through `evaluate`: every input empty;
+    Opens one connection and locks it down. SQL that is not one `SELECT`
+    raises `ContractError`. `fuzz` calls `build_tables` once, with no rows, to
+    read each input's Arrow schema. `_run_case` then runs one example: it
+    builds typed tables with `pa.Table.from_pylist` against those schemas,
+    registers them with `load_tables`, applies per-row deletions, discards on
+    broken assumptions, and runs the SQL and the checks. This departs from
+    calling `build_tables` per case, which opens a DuckDB connection each time,
+    about 10 ms and half the cost of a case. A test checks that both paths
+    type a case the same way.
+    *   **Forced cases** run first, through the condition: every input empty;
         then, for each input in relationship order, that input empty, every
         input that references it (directly or through others) empty, and
         every other input holding one row. That row holds VARCHAR `"a"`,
-        INTEGER and BIGINT `1`, DOUBLE and DECIMAL `1.0`, BOOLEAN `true`, DATE
-        `2026-10-01`, TIMESTAMP `2026-10-01 00:00:00` and, in a
-        `unit_column`, `"USD"`; child key columns copy the parent's row.
-        Identical databases run once. A forced case that fails becomes the
+        INTEGER and BIGINT `1`, DOUBLE `1.0`, DECIMAL `1.0` or its largest
+        value if smaller, BOOLEAN `true`, DATE `2026-10-01`, TIMESTAMP
+        `2026-10-01 00:00:00` and, in a `unit_column`, `"USD"`; child key
+        columns copy the parent's row. Forced values ignore the narrowing in
+        #21. Identical databases run once. A forced case that fails becomes the
         witness at once: `find` is not called and `shrink_runs` is 0. Forced
         cases count toward `examples_run`, and toward `discarded` when an
         assumption rejects them.
     *   **Search.** `hypothesis.find` gets the Layer 2b settings,
-        `random=random.Random(seed)`, and a condition that wraps `evaluate`
+        `random=random.Random(seed)`, and a condition that wraps `_run_case`
         with a cache and the shrink cap. The cache keys each example by
         `json.dumps(example, sort_keys=True, default=str)`. A key seen before
         returns its stored result without running anything and is not a
@@ -1712,8 +1746,9 @@ closed" rule requires.
         Hypothesis replays the example it chose; that example always ran
         before, so the cache answers true and `find` returns instead of
         raising `FlakyFailure`.
-    *   **Witness.** `evaluate` runs once more, without the cap, on the
-        returned example, to collect the rows and the failing checks.
+    *   **Witness.** `_run_case` runs once more, without the cap, on the
+        returned example, to collect the rows and the failing checks. This
+        run does not count toward `examples_run`.
 
 #### 23. `./src/verielt/verification/protocols.py` (Create)
 
@@ -1746,8 +1781,10 @@ closed" rule requires.
     Arrow result as a view named `table`. `check_contract_sql(conn, sql)`
     raises unless the connection is locked down, holds no base tables, and
     DuckDB's parser (`conn.extract_statements`) finds exactly one `SELECT`
-    statement. `run_into` calls it, and so must every later function that runs
-    contract SQL (checks, assumptions, invariants, reference SQL).
+    statement. `run_into` calls it. So does `query(conn, sql) -> list[tuple]`,
+    which then returns every row, for checks that need values rather than a
+    view. Every later function that runs contract SQL (checks, assumptions,
+    invariants, reference SQL) goes through one of the two.
     `fetch_arrow(conn, table) -> pa.Table`. `normalize_type(name) -> str`
     returns the type as DuckDB reports it after an Arrow round trip, the form
     inputs, outputs and published files carry (`FLOAT8` gives `DOUBLE`,
