@@ -121,6 +121,11 @@ DIFFERENT = [
         id="('ab', 'c') versus ('a', 'bc')",
     ),
     pytest.param(
+        pa.table({"x": ["a\x01"], "y": ["b"]}),
+        pa.table({"x": ["a"], "y": ["\x01b"]}),
+        id="values holding the tag byte",
+    ),
+    pytest.param(
         one_column(pa.array([OLD_NULL_MARKER], pa.string())),
         one_column(pa.array([None], pa.string())),
         id="old NULL marker versus NULL",
