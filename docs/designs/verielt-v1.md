@@ -360,7 +360,9 @@ in-memory database.
     first, then sets `enable_external_access = false`, turns off extension
     auto-install and auto-load, and sets `lock_configuration = true` before
     any contract SQL runs. Results leave DuckDB as Arrow tables, and pyarrow
-    writes the Parquet files.
+    writes the Parquet files. Locking down blocks file and network access but
+    not writes inside the connection, so contract SQL must also be exactly one
+    `SELECT` statement, checked with DuckDB's own parser before it runs.
 
 ### Layer 1: Contract (`contracts/`)
 
@@ -1701,7 +1703,11 @@ closed" rule requires.
     parameter-bound inserts, for the fuzzer. `lock_down(conn)` turns external
     access off and locks the configuration; every caller runs it after loading
     inputs and before any contract SQL. `run_into(conn, sql, table)` creates a
-    table from a query. `fetch_arrow(conn, table) -> pa.Table`.
+    table from a query. `require_single_select(conn, sql)` raises
+    `ContractError` unless DuckDB's parser (`conn.extract_statements`) finds
+    exactly one `SELECT` statement. `run_into` calls it, and so must every
+    later function that runs contract SQL (checks, assumptions, invariants,
+    reference SQL). `fetch_arrow(conn, table) -> pa.Table`.
     `normalize_type(name) -> str` returns DuckDB's name for a type
     (`typeof(CAST(NULL AS <name>))`, so `FLOAT8` gives `DOUBLE`) on its own
     locked-down in-memory connection, and raises `ContractError` for an

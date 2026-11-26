@@ -62,7 +62,22 @@ def insert_rows(
     )
 
 
+def require_single_select(conn: duckdb.DuckDBPyConnection, sql: str) -> None:
+    try:
+        statements = conn.extract_statements(sql)
+    except duckdb.Error as exc:
+        raise ContractError(f"contract SQL does not parse: {str(exc).splitlines()[0]}") from exc
+    if len(statements) != 1:
+        raise ContractError(
+            f"contract SQL must be exactly one SELECT statement, found {len(statements)}"
+        )
+    kind = statements[0].type
+    if kind != duckdb.StatementType.SELECT:
+        raise ContractError(f"contract SQL must be a SELECT statement, found {kind.name}")
+
+
 def run_into(conn: duckdb.DuckDBPyConnection, sql: str, table: str) -> None:
+    require_single_select(conn, sql)
     conn.execute(f"CREATE OR REPLACE TABLE {quote_identifier(table)} AS {sql}")
 
 
