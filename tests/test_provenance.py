@@ -330,3 +330,65 @@ def test_rewritten_query_that_errors_fails_the_check() -> None:
     assert not result.check.passed
     assert result.check.error is not None
     assert "no_such_column" in result.check.error
+
+
+def test_self_join_merges_both_sides_into_one_list(tmp_path: Path) -> None:
+    sql = """
+SELECT a.order_id, b.order_id AS earlier_order
+FROM orders a JOIN orders b ON b.order_date = a.order_date AND b.order_id < a.order_id
+"""
+    _, result = capture(contract_for(tmp_path, sql, {"order_id": "VARCHAR"}))
+
+    assert result.check.passed, result.check
+    assert {k: row["_prov_orders"] for k, row in sidecar(result, "order_id").items()} == {
+        "o3": ["o1", "o3"]
+    }
+
+
+def test_input_read_twice_through_a_cte_merges_lists(tmp_path: Path) -> None:
+    sql = """
+WITH daily AS (SELECT order_date, SUM(gross_amount) AS gross FROM orders GROUP BY order_date)
+SELECT a.order_date, a.gross - b.gross AS change
+FROM daily a JOIN daily b ON b.order_date + 1 = a.order_date
+"""
+    _, result = capture(contract_for(tmp_path, sql, {"order_date": "DATE"}))
+
+    assert result.check.passed, result.check
+    assert sidecar(result, "order_date")[OCT_2]["_prov_orders"] == ["o1", "o2", "o3"]
+
+
+def test_select_distinct_merges_the_lists_of_rows_it_collapses(tmp_path: Path) -> None:
+    sql = "SELECT DISTINCT order_date FROM orders"
+    _, result = capture(contract_for(tmp_path, sql, {"order_date": "DATE"}))
+
+    assert result.check.passed, result.check
+    assert {k: row["_prov_orders"] for k, row in sidecar(result, "order_date").items()} == {
+        OCT_1: ["o1", "o3"],
+        OCT_2: ["o2"],
+    }
+
+
+def test_distinct_on_keeps_the_list_of_the_row_it_keeps(tmp_path: Path) -> None:
+    sql = """
+SELECT DISTINCT ON (order_date) order_date, order_id FROM orders ORDER BY order_date, order_id
+"""
+    _, result = capture(contract_for(tmp_path, sql, {"order_date": "DATE"}))
+
+    assert result.check.passed, result.check
+    assert {k: row["_prov_orders"] for k, row in sidecar(result, "order_date").items()} == {
+        OCT_1: ["o1"],
+        OCT_2: ["o2"],
+    }
+
+
+@pytest.mark.parametrize("projection", ["*", "o.*, e.earlier_id", "* EXCLUDE (currency)"])
+def test_star_does_not_copy_provenance_lists(tmp_path: Path, projection: str) -> None:
+    sql = f"""
+WITH earlier AS (SELECT order_id AS earlier_id, order_date AS day FROM orders)
+SELECT {projection}
+FROM orders o JOIN earlier e ON e.day = o.order_date AND e.earlier_id < o.order_id
+"""
+    _, result = capture(contract_for(tmp_path, sql, {"order_id": "VARCHAR"}))
+
+    assert result.check.passed, result.check
+    assert sidecar(result, "order_id")["o3"]["_prov_orders"] == ["o1", "o3"]

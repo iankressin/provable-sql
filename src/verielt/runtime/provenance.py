@@ -108,9 +108,19 @@ def _instrument(
     if not isinstance(select, exp.Select):
         return ()
     aggregated = _aggregates(view)
+    distinct = select.args.get("distinct")
+    if distinct is not None and distinct.args.get("on") is None and not aggregated:
+        # Grouping by every projection keeps the rows DISTINCT keeps and lets the lists merge.
+        select.set("distinct", None)
+        select.set("group", exp.Group(all=True))
+        aggregated = True
+    reads = {
+        alias: _source_inputs(source, exposed, inputs) for alias, source in view.sources.items()
+    }
+    _exclude_from_stars(select, reads)
     lists: dict[str, list[exp.Expr]] = {}
-    for alias, source in view.sources.items():
-        for name in _source_inputs(source, exposed, inputs):
+    for alias, names in reads.items():
+        for name in names:
             lists.setdefault(name, []).append(exp.column(prov_column(name), alias, quoted=True))
     traced = tuple(name for name in inputs if name in lists)
     for name in traced:
@@ -150,11 +160,32 @@ def _scan(table: exp.Table, input_name: str, grain: Sequence[str]) -> exp.Subque
     return exp.Subquery(this=scan.from_(inner), alias=alias.copy())
 
 
+def _exclude_from_stars(select: exp.Select, reads: Mapping[str, tuple[str, ...]]) -> None:
+    # DuckDB binds a repeated column name to its first column, so a star that copied a
+    # source's list would hide the merged list added after it.
+    by_alias = {alias.lower(): names for alias, names in reads.items()}
+    for projection in select.expressions:
+        if isinstance(projection, exp.Star):
+            star, covered = projection, list(by_alias.values())
+        elif isinstance(projection, exp.Column) and isinstance(projection.this, exp.Star):
+            star, covered = projection.this, [by_alias.get(projection.table.lower(), ())]
+        else:
+            continue
+        columns = sorted({prov_column(name) for names in covered for name in names})
+        if columns:
+            excluded = star.args.get("except_") or []
+            star.set("except_", [*excluded, *(exp.column(c, quoted=True) for c in columns)])
+
+
 def _merge(lists: list[exp.Expr], aggregated: bool) -> exp.Expr:
-    row = lists[0]
+    row = lists[0] if len(lists) == 1 else _call("list_concat", *lists)
     if aggregated:
-        return _call("list_sort", _call("list_distinct", _call("flatten", _call("list", row))))
-    return row
+        return _sorted_set(_call("flatten", _call("list", row)))
+    return row if len(lists) == 1 else _sorted_set(row)
+
+
+def _sorted_set(node: exp.Expr) -> exp.Expr:
+    return _call("list_sort", _call("list_distinct", node))
 
 
 def _aggregates(view: ScopeView) -> bool:
