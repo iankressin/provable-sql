@@ -195,9 +195,8 @@ evidence about itself.
 
 ## Open Questions
 
-Whether the loader should reject an input grain column declared
-`nullable: true` is open; see Layer 3a, "Known limits". Q1–Q15 were settled
-while drafting; see "Decisions" at the end of
+None open. Q1–Q15 were settled while drafting, and Q16 after WP-4; see
+"Decisions" at the end of
 the Technical Plan. One fact had to be measured, not decided: the shrink cap
 that gets the fan-out witness to 4 rows (Q14). WP-2 measured it, and
 "Decisions" gives the numbers.
@@ -752,7 +751,9 @@ since the copy can sum in another order. With none declared, and for every
 other type, cells must be equal. `observed` counts unmatched rows; a pair
 whose cells differ counts once. The check passes at 0. Before the copy runs,
 the check fails if an input the query reads has a NULL in any grain column.
-A one-column NULL grain gives a NULL ID, which a merged list drops. If the
+A one-column NULL grain gives a NULL ID, which a merged list drops. Grain
+columns cannot be nullable (Layer 1, Q16), so the input checks stop such a
+row first, and this is a second layer. If the
 check fails, the run fails.
 
 **Rewrite rules.** The rewriter walks the query scope by scope and appends, for
@@ -866,11 +867,6 @@ These fail the check on valid SQL, so the run fails closed:
     generated databases, the copy of `ref_daily_revenue.sql` differed from
     the output by up to 4.66e-10, so the check failed. At the example's 0.01
     it passed on all 3,000.
-*   A NULL in the grain of an input the query reads. The input checks let it
-    through when the grain column is declared `nullable: true`, since the
-    grain check allows one NULL key, and the loader accepts such a contract.
-    Whether the loader should reject a nullable grain column is an open
-    question.
 
 ### Layer 3b: Fingerprints and signing (`runtime/hashing.py`, `runtime/attestation.py`)
 
@@ -1138,6 +1134,10 @@ Made by the author:
     at most 1.82.
 *   **Q15 – Replay tolerance:** exact match only, unless the consumer passes
     `--accept-tolerance`.
+*   **Q16 – Nullable grain columns:** the loader refuses them, as SQL refuses
+    a NULL primary key. A grain column that leaves `nullable` unset loads as
+    `nullable: false`. Without this rule, a NULL key passed the input checks
+    and dropped its row from a provenance list.
 *   **Git commit (from reconciling with `docs/sota.md`):** recorded as optional
     `git_commit` and `git_dirty` in `execution_env`, for information only.
 
