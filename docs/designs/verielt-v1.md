@@ -196,9 +196,9 @@ evidence about itself.
 ## Open Questions
 
 None open. Q1–Q15 were settled while drafting; see "Decisions" at the end of
-the Technical Plan. One fact must be measured early, not decided: the shrink
-cap that gets the fan-out witness to 4 rows (Q14). The first fuzzer test sets
-it.
+the Technical Plan. One fact had to be measured, not decided: the shrink cap
+that gets the fan-out witness to 4 rows (Q14). WP-2 measured it, and
+"Decisions" gives the numbers.
 
 ## Critical User Journeys (CUJs)
 
@@ -666,8 +666,8 @@ for which `condition` is true, or raises `NoSuchExample`.
     anything fails, including a SQL error on generated data, which fails
     every invariant and output check with the error text.
     **Shrink cap.** Once a failure has been found, each later call counts as a
-    shrink run. After `max_shrink_runs` (default 500, tuned in the first fuzzer
-    test) the condition returns false for any example it has not run before,
+    shrink run. After `max_shrink_runs` (default 500, measured under Q14) the
+    condition returns false for any example it has not run before,
     without running it. Results are cached by example, so an example that
     already ran returns its stored result, and `find` keeps and returns the
     smallest failing case found so far. The cap counts runs, not
@@ -1005,6 +1005,10 @@ Made by the author:
 *   **Q13 – Cross-table value rules:** multi-input `assumptions`, checked on
     real inputs and obeyed by the fuzzer by discarding cases.
 *   **Q14 – Slow shrinking:** cap the number of shrink runs, not the time.
+    The default of 500 stays. On `buggy_fanout.sql` at 50 cases over seeds 0
+    to 199, the fuzzer finds the bug in 190 of 200 seeds. Shrinking takes 39
+    to 84 runs (57 at seed 42), so the cap never binds. Every witness has 3
+    rows, one order and two refunds.
 *   **Q15 – Replay tolerance:** exact match only, unless the consumer passes
     `--accept-tolerance`.
 *   **Git commit (from reconciling with `docs/sota.md`):** recorded as optional
@@ -1378,7 +1382,7 @@ If 500 is not enough, raise the cap in steps of 500, up to 2,000, and keep the
 smallest cap that reaches 4 rows. If that cap makes the `perf` test take more
 than 2 seconds, keep the largest cap that stays under 2 seconds, change the
 witness-size test to the size that cap reaches, and record both numbers under
-Q14.
+Q14. WP-2 found 500 enough, and Q14 gives the numbers.
 
 **Import rules.** A module imports only from its own layer or a lower one:
 (1) `errors`, `results`, `evidence`; (2) `contracts`, `runtime.engine`,
