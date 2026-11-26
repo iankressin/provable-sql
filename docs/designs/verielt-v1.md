@@ -709,8 +709,8 @@ NULL with an error message. `payload` keeps `first-draft.md`'s fields and adds:
     them.
 *   `proofs: []`, reserved for a later `ProofBackend`.
 
-`verify_bundle_signature(bundle, public_key) -> bool` takes the key as an
-argument; it never reads `signature.public_key_pem` from the bundle.
+`verify_bundle_signature(bundle, public_key, raw_payload) -> bool` takes the
+key as an argument; it never reads `signature.public_key_pem` from the bundle.
 
 ### Layer 3c: Write-audit-publish runner (`runtime/wap_runner.py`)
 
@@ -1291,9 +1291,11 @@ Q14.
 `runtime.attestation`, `runtime.hashing`, `runtime.layout`; (3)
 `static_analysis`, `verification`, `runtime.provenance`; (4)
 `runtime.wap_runner`; (5) `consumer`; (6) `cli` and the package root. A
-subpackage `__init__.py` re-exports only from layers 1–3, so importing
-`verielt.runtime.engine` never loads the runner. No module inside the package
-imports from the root `verielt` namespace.
+subpackage `__init__.py` re-exports only from layers 1–3, and no module inside
+the package imports from the root `verielt` namespace, so no import cycle can
+form. The root `__init__.py` imports the whole public API, so importing any
+submodule also loads the rest of the package; that costs load time, not
+correctness.
 
 **Where this plan departs from the Technical Plan.** The plan wins in these
 places: `run_pipeline` also takes `sql_path` and `seed`, and returns
@@ -1508,7 +1510,10 @@ closed" rule requires.
     `engine.normalize_type` (#25), for ODCS conflicts and relationship types
     alike. Load also fails on an ID that is not a plain identifier, or that
     equals a built-in check ID (`output_grain`, `output_not_null`,
-    `output_types`, `provenance`).
+    `output_types`, `provenance`). After ODCS columns are merged, every input
+    and the output must have a non-empty grain. Input names must differ
+    ignoring case, since DuckDB identifiers are case-insensitive, and must not
+    start with `__`, which verielt's own tables use.
     `load_policy(path) -> LoadedPolicy(spec, keys: dict[str, Ed25519PublicKey])`
     resolves each `public_key_path` against the policy file's folder, loads
     the key, recomputes its `key_id` with `attestation.key_id_for` and fails
@@ -1518,7 +1523,9 @@ closed" rule requires.
     contract's fingerprint as the only approved one, the key, and the
     `Requirements()` defaults, except that `required_invariant_ids` lists
     every invariant ID in the contract. It writes `public_key_path` relative
-    to the policy file's folder and refuses to overwrite an existing file.
+    to the policy file's folder and refuses to overwrite an existing file. It
+    raises `PolicyError` when `product` differs from the contract's
+    `metadata.name`, since that policy would reject every run.
     Failures raise `ContractError`, `PolicyError` or `KeyFileError` with the
     file path and the field path in the message.
 
@@ -1698,7 +1705,10 @@ closed" rule requires.
     `normalize_type(name) -> str` returns DuckDB's name for a type
     (`typeof(CAST(NULL AS <name>))`, so `FLOAT8` gives `DOUBLE`) on its own
     locked-down in-memory connection, and raises `ContractError` for an
-    unknown type. `column_types(conn, table) -> dict[str, str]` reads
+    unknown type. It first checks `name` against
+    `^[A-Za-z][A-Za-z0-9_ ]*(\([0-9, ]+\))?(\[\])?$`, so a contract's type
+    string never reaches SQL unchecked, and `create_tables` writes only
+    normalized types. `column_types(conn, table) -> dict[str, str]` reads
     `DESCRIBE <table>`.
 
 #### 26. `./src/verielt/runtime/hashing.py` (Create)
@@ -1753,8 +1763,9 @@ closed" rule requires.
     `load_private_key`, `load_public_key`,
     `key_id_for(public_key) -> str` (SHA-256 of the raw bytes).
     `sign_payload(payload, private_key) -> EvidenceBundle`.
-    `verify_bundle_signature(bundle, public_key) -> bool` returns false on any
-    exception.
+    `verify_bundle_signature(bundle, public_key, raw_payload) -> bool` checks
+    the signature over `canonical_payload_bytes(raw_payload)`, the payload as
+    read from the file (#8), and returns false on any exception.
 
 #### 29. `./src/verielt/runtime/layout.py` (Create)
 
