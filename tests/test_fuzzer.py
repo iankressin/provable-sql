@@ -315,14 +315,22 @@ def test_run_out_of_new_databases_passes_with_the_true_count(tmp_path: Path) -> 
     assert (result.passed, result.checked, result.discarded) == (True, 5, 0)
 
 
-def test_run_whose_every_case_breaks_an_assumption_passes_with_none_checked(
-    tmp_path: Path,
-) -> None:
-    contract = contract_with(tmp_path, {"flags": FLAGS}, assumptions=[NEVER])
+def test_run_whose_every_case_breaks_an_assumption_raises_with_each_count(tmp_path: Path) -> None:
+    no_true_flag = {
+        "id": "no_true_flag",
+        "description": "No flag is true.",
+        "sql": "SELECT COUNT(*) FROM flags WHERE flag",
+    }
+    contract = contract_with(tmp_path, {"flags": FLAGS}, assumptions=[no_true_flag, NEVER])
 
-    result = fuzz(contract, contract.sql_text)
-
-    assert (result.passed, result.checked, result.discarded) == (True, 0, 5)
+    # no_true_flag runs first and turns away the three tables that hold true. never turns
+    # away the other two.
+    with pytest.raises(
+        ContractError,
+        match=r"^assumptions discarded all 5 generated databases, so the fuzzer checked none "
+        r"\(no_true_flag discarded 3, never discarded 2\)$",
+    ):
+        fuzz(contract, contract.sql_text)
 
 
 def test_error_on_some_generated_databases_is_raised(

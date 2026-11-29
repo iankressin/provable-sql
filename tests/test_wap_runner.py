@@ -86,6 +86,27 @@ def test_fuzz_failure_writes_nothing(
     assert not publish_dir.exists()
 
 
+def test_assumption_no_generated_database_meets_raises_before_anything_is_written(
+    tmp_path: Path, contract_path: Path, keys: KeyInfo
+) -> None:
+    contract = yaml.safe_load(contract_path.read_text(encoding="utf-8"))
+    contract["assumptions"].append(
+        {
+            "id": "at_least_100_orders",
+            "description": "The orders table holds at least 100 rows.",
+            "sql": "SELECT CASE WHEN COUNT(*) < 100 THEN 1 ELSE 0 END FROM orders",
+        }
+    )
+    contract_path.write_text(yaml.safe_dump(contract, sort_keys=False), encoding="utf-8")
+    publish_dir = tmp_path / "published"
+
+    # The example's 1000 orders meet the assumption. A generated table holds at most 15 rows.
+    with pytest.raises(ContractError, match="at_least_100_orders discarded"):
+        run_pipeline(contract_path, publish_dir, keys.private_path)
+
+    assert not publish_dir.exists()
+
+
 def test_missing_private_key_raises_before_anything_is_written(
     tmp_path: Path, contract_path: Path
 ) -> None:
