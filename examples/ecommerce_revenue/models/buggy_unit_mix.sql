@@ -1,3 +1,7 @@
+-- BUG: unit mismatch (SEM002_UNIT_MISMATCH).
+-- net_revenue subtracts refunds, which are in USD, from gross_amount, which is
+-- in the order's own currency (USD, EUR or BRL). It never applies fx_rate.
+-- Fix: convert first, as in gross_amount * fx_rate - refund_total.
 WITH refund_totals AS (
   SELECT order_id, SUM(refund_amount) AS refund_total
   FROM refunds

@@ -14,10 +14,8 @@ inputs:
       order_id:     { type: VARCHAR, nullable: false }
       order_date:   { type: DATE,    nullable: false }
       currency:     { type: VARCHAR, nullable: false }
-      gross_amount: { type: DOUBLE,  nullable: false, additivity: additive,
-                      unit_column: currency }
-      fx_rate:      { type: DOUBLE,  nullable: false, additivity: non_additive,
-                      converts: { unit_column: currency, to: USD } }
+      gross_amount: { type: DOUBLE,  nullable: false, additivity: additive, unit_column: currency }
+      fx_rate:      { type: DOUBLE,  nullable: false, additivity: non_additive, converts: { unit_column: currency, to: USD } }
     checks:
       - { id: gross_non_negative, sql: "gross_amount >= 0" }
       - { id: fx_positive,        sql: "fx_rate > 0" }

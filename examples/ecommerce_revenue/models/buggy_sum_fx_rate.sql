@@ -1,3 +1,8 @@
+-- BUG: sum of a rate (SEM001_NON_ADDITIVE_AGG, SEM007_MIXED_UNIT_AGG).
+-- SUM(gross_amount) * SUM(fx_rate) multiplies two totals. fx_rate is a rate
+-- and its sum means nothing; a day's revenue is the sum of each order's
+-- gross_amount * fx_rate. The first SUM also adds mixed currencies.
+-- Fix: SUM(gross_amount * fx_rate).
 WITH refund_totals AS (
   SELECT order_id, SUM(refund_amount) AS refund_total
   FROM refunds

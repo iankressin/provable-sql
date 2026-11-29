@@ -1,3 +1,7 @@
+-- BUG: sum over mixed currencies (SEM007_MIXED_UNIT_AGG).
+-- SUM(gross_amount) adds USD, EUR and BRL amounts as if they were one unit,
+-- so gross_revenue and net_revenue are not in USD.
+-- Fix: sum gross_amount * fx_rate instead.
 WITH refund_totals AS (
   SELECT order_id, SUM(refund_amount) AS refund_total
   FROM refunds

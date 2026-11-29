@@ -1,3 +1,7 @@
+-- BUG: join fan-out (SEM003_UNSAFE_JOIN_FANOUT).
+-- The query joins each order to its raw refund rows before it sums. An order
+-- with two refunds appears twice, so its gross amount counts twice.
+-- Fix: sum refunds per order_id in a CTE first, as mart_daily_revenue.sql does.
 SELECT
   o.order_date,
   SUM(o.gross_amount * o.fx_rate) AS gross_revenue,
