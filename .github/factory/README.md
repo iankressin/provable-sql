@@ -57,6 +57,7 @@ Each run is one turn. The action exits when the model ends it, so nothing that w
 - Only `claim` and `publish` hold a token that can write. Never give the `work` job one, and never run `factory.py measure` or any of the model's code in `publish`.
 - `publish` uses only `factory.py` from the default branch. Steps that run after the model in `work` use the copy saved before it.
 - Upload or post a file only after the scrub that covers it has succeeded.
+- The `work` job never saves a cache. The model can write to it, and CI would restore it.
 - When the model step gets a new secret, add its name to every `scrub` call in that workflow.
 - Pass anything a person typed, such as a title or a branch name, to a script through `env:`, never inside `run:`.
 

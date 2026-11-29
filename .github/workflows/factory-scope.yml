@@ -69,10 +69,12 @@ jobs:
         with:
           persist-credentials: false
 
+      # The cache is read and never saved: the model can write to it, and CI restores the same cache.
       - uses: astral-sh/setup-uv@v10.4.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
           enable-cache: true
+          save-cache: false
 
       - name: Install packages
         run: uv sync --locked
