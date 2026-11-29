@@ -19,30 +19,38 @@ import subprocess
 import sys
 
 # An entry that ends in a slash covers everything under that folder. Any other names one file.
-# pyproject.toml and uv.lock set what ruff, mypy and pytest check and which libraries run.
-PROTECTED = (".github/", "evals/", "tools/", "AGENTS.md", "CLAUDE.md", "pyproject.toml", "uv.lock")
-# Protected in any folder. A conftest.py can skip or change every test near it, and each of the
-# others overrides the settings in pyproject.toml when its tool finds it.
+PROTECTED = (".github/", "evals/", "tools/", "AGENTS.md", "CLAUDE.md", "uv.lock")
+# Protected in any folder. Each sets what ruff, mypy or pytest checks, or runs before any test: a
+# conftest.py can skip or change every test near it, and the customize modules run at startup.
 PROTECTED_NAMES = frozenset(
     {
         "conftest.py",
+        "pyproject.toml",
         "pytest.ini",
+        ".pytest.ini",
+        "pytest.toml",
+        ".pytest.toml",
         "tox.ini",
         "setup.cfg",
         "mypy.ini",
         ".mypy.ini",
         "ruff.toml",
         ".ruff.toml",
+        "uv.toml",
         ".python-version",
+        "sitecustomize.py",
+        "usercustomize.py",
     }
 )
+# A .pth file adds to the import path, or runs code, when Python starts.
+PROTECTED_SUFFIX = ".pth"
 # New eval cases and suites arrive as new files here.
 OPEN_TO_NEW_FILES = "evals/suites/"
 LABEL = "protected-ok"
 
 
 def needs_owner(status: str, path: str) -> bool:
-    if path.rpartition("/")[2] in PROTECTED_NAMES:
+    if path.rpartition("/")[2] in PROTECTED_NAMES or path.endswith(PROTECTED_SUFFIX):
         return True
     listed = any(
         path.startswith(entry) if entry.endswith("/") else path == entry for entry in PROTECTED
