@@ -1,5 +1,6 @@
 import json
 import random
+from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from functools import partial
@@ -12,6 +13,7 @@ from hypothesis import HealthCheck, Phase, find, settings
 from hypothesis.errors import NoSuchExample
 
 from verielt.contracts import LoadedContract
+from verielt.errors import ContractError
 from verielt.results import CheckResult, CounterexampleWitness, FuzzResult
 from verielt.runtime.engine import (
     build_tables,
@@ -22,7 +24,7 @@ from verielt.runtime.engine import (
     run_into,
 )
 from verielt.verification.input_checks import (
-    assumptions_hold,
+    broken_assumption,
     drop_rows_failing_row_checks,
     relationship_order,
 )
@@ -43,6 +45,7 @@ SEARCH_BUDGET = 10
 class _Case:
     reached: Literal["assumptions", "sql", "checks"]
     failures: list[CheckResult]
+    broken_assumption: str | None = None
 
 
 class _Enough(BaseException):
@@ -60,10 +63,14 @@ class _Search:
     max_shrink_runs: int
     results: dict[str, bool] = field(default_factory=dict)
     examples_run: int = 0
-    discarded: int = 0
+    discarded_by: Counter[str] = field(default_factory=Counter)
     shrink_runs: int = 0
     failed: bool = False
     errored: bool = False
+
+    @property
+    def discarded(self) -> int:
+        return self.discarded_by.total()
 
     @property
     def checked(self) -> int:
@@ -86,7 +93,8 @@ class _Search:
             self.errored = True
             raise
         self.examples_run += 1
-        self.discarded += case.reached == "assumptions"
+        if case.broken_assumption is not None:
+            self.discarded_by[case.broken_assumption] += 1
         self.results[key] = bool(case.failures)
         self.failed = self.failed or bool(case.failures)
         return bool(case.failures)
@@ -118,6 +126,16 @@ def fuzz(
         example = next(forced, None)
         if example is None:
             example = _find(strategy, search, seed)
+        if search.checked == 0:
+            breakdown = ", ".join(
+                f"{assumption} discarded {count}"
+                for assumption, count in search.discarded_by.most_common()
+            )
+            # A pass would rest on no database, and a failure needs a witness that reached the SQL.
+            raise ContractError(
+                f"assumptions discarded all {search.discarded} generated databases, "
+                f"so the fuzzer checked none ({breakdown})"
+            )
         witness = None if example is None else _witness(conn, contract, run_case(example))
     return FuzzResult(
         passed=witness is None,
@@ -200,8 +218,9 @@ def _run_case(
 ) -> _Case:
     load_tables(conn, typed_tables(schemas, database))
     drop_rows_failing_row_checks(conn, contract)
-    if not assumptions_hold(conn, contract):
-        return _Case("assumptions", [])
+    broken = broken_assumption(conn, contract)
+    if broken is not None:
+        return _Case("assumptions", [], broken)
     try:
         run_into(conn, sql, OUTPUT_TABLE)
     except duckdb.Error as exc:

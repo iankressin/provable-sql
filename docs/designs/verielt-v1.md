@@ -700,10 +700,12 @@ for which `condition` is true, or raises `NoSuchExample`.
     with `assume(False)` instead would change a database's answer once it
     had run, and `find` raises `FlakyFailure` when shrinking re-runs a case
     and gets a new answer.
-5.  **Result.** `NoSuchExample`, or the stop at `fuzz_cases`, means the fuzz
-    check passed. Otherwise the `CounterexampleWitness` holds the rows per
-    input after per-row deletions, the output those rows produce (none after
-    a SQL error), and every failing check with its values. The evidence
+5.  **Result.** `NoSuchExample`, or the stop at `fuzz_cases`, means no
+    database failed. The fuzz check then passes if at least one database
+    reached the SQL. When a database fails, the `CounterexampleWitness`
+    holds the rows per input after per-row deletions, the output those rows
+    produce (none after a SQL error), and every failing check with its
+    values. The evidence
     records the Hypothesis version, seed, examples run, cases discarded,
     databases checked, the shrink cap and the shrink runs used.
     `examples_run` counts each database the condition ran, forced cases and
@@ -712,7 +714,13 @@ for which `condition` is true, or raises `NoSuchExample`.
     counts the rest, the distinct databases that reached the SQL, so
     `examples_run` is `checked` plus `discarded`. A pass checks `fuzz_cases`
     databases, unless the forced cases alone exceed that or the search gives
-    up first. A run that gives up still passes (see Known limits).
+    up first. A run that gives up after it checked at least one database
+    still passes (see Known limits). When the assumptions discard every
+    database, the run checked none, and `fuzz` raises `ContractError`. A
+    pass would rest on no database, and a failure needs a witness that
+    reached the SQL. The error names each assumption and the number of
+    databases it discarded, largest first. A database that breaks several
+    assumptions counts toward the first one the contract lists.
 
 Hypothesis shrinks by emptying slots and simplifying values, so a witness
 reads in small whole numbers, not random amounts: at seed 42, one order of
@@ -725,8 +733,14 @@ cases, so it falls short when more than nine cases in ten repeat a database
 or break an assumption. A table whose only column is a BOOLEAN key, for
 example, can hold just five distinct contents, so its run checks 5. Such a
 run still passes, since every database it reached passed, and `checked`
-records the count. With the example SQL and 50 cases, no seed from 0 to 199
-gives up: reaching 50 databases takes 69 to 237 cases (median 136.5), and
+records the count. A run that reaches none does not pass. When every
+database breaks an assumption, `fuzz` raises `ContractError`, which names
+each assumption and its discard count (step 5). Each input holds at most
+15 rows, so `fuzz` raises on every run of a contract that assumes more,
+such as a minimum of 100 orders. `run_pipeline` accepts such a contract
+only with `run_fuzzer=False`, and the evidence then records
+`fuzz_checks: null`. With the example SQL and 50 cases, no seed from 0 to
+199 gives up: reaching 50 databases takes 69 to 237 cases (median 136.5), and
 `refunds_within_order` discards 2 to 143 of them. At 50 cases the fuzzer
 finds the example fan-out bug in 199 of 200 seeds (0 to 199). Seed 120
 checks 50 databases and passes. A run of the corrected SQL takes a median
@@ -959,6 +973,8 @@ run_fuzzer=True, fuzz_cases=50, seed=42, now=None) -> RunResult`.**
     (`blocked_static`); nothing is written.
 2.  If `run_fuzzer`, run the fuzzer. Stop on a counterexample
     (`blocked_fuzz`); nothing is written.
+    If every generated database breaks an assumption, the fuzzer raises
+    `ContractError` (Layer 2b), and the run writes nothing.
 3.  Check the product name again, and check that the product folder
     resolves directly under `publish_dir`. Either failure raises
     `VerieltError` before anything is written. Create `.staging/<run_id>/`.
@@ -1886,8 +1902,10 @@ the "Fail closed" rule requires.
     input as the rows that pass every per-row check, then drops child rows whose
     parent is gone, in relationship order, all through `run_into`, since the
     connection has no base tables to delete from) and
-    `assumptions_hold(conn, contract) -> bool`. In `check_inputs`, every query
-    error becomes a failed `CheckResult` with the error text. The two fuzzer
+    `broken_assumption(conn, contract) -> str | None` (the ID of the first
+    assumption that fails, in contract order, or `None` when all hold). In
+    `check_inputs`, every query error becomes a failed `CheckResult` with the
+    error text. The two fuzzer
     helpers raise `ContractError` instead, since a discard on error would let
     a broken assumption pass every run. A count query must return an integer.
     The shared `Check` type, which `invariants.py` also uses, lives here.
@@ -1990,6 +2008,14 @@ the "Fail closed" rule requires.
         run, the stop is off, so `find` shrinks the error and raises it. No
         database ever gets two different answers, which Hypothesis needs when
         it re-runs a case.
+    *   **No database checked.** `_run_case` names the assumption that
+        discarded a case, and the search counts the discards for each
+        assumption. After the forced cases and `find`, if `checked` is 0,
+        `fuzz` raises `ContractError` with the message
+        `assumptions discarded all <n> generated databases, so the fuzzer checked none (<id> discarded <count>, ...)`,
+        largest count first. A failing example always reached the SQL, so
+        such a run has no witness. `blocked_fuzz` does not fit. It blames
+        the SQL, and a failed `FuzzResult` needs a witness.
     *   **Witness.** `_run_case` runs once more, without the cap, on the
         returned example, to collect the rows and the failing checks. This
         run does not count toward `examples_run`.
@@ -2701,8 +2727,10 @@ the "Fail closed" rule requires.
     the #21 bounds. A query that fails only on empty input is caught by the
     forced cases, with `shrink_runs == 0`, and no forced case holds a child
     row without its parent. A contract whose assumption rejects some cases
-    reports `discarded > 0`. `max_shrink_runs=1` returns normally, without
-    `FlakyFailure`, with a failing witness and `shrink_runs <= 1`; examples
+    reports `discarded > 0`. A contract whose assumptions reject every case
+    raises `ContractError` with each assumption's discard count.
+    `max_shrink_runs=1` returns normally, without `FlakyFailure`, with a
+    failing witness and `shrink_runs <= 1`; examples
     answered from the cache do not count toward `shrink_runs`.
 
 #### 53. `./tests/test_hashing_attestation.py` (Create)
@@ -2790,8 +2818,10 @@ the "Fail closed" rule requires.
     output equals the output of the unmodified SQL. A missing private key
     (`KeyFileError`), the product name `../escape` (`ContractError`) and a
     `now` without a time zone (`VerieltError`) each raise before anything is
-    written. The evidence records a `now` in another zone in UTC. A
-    `TIMESTAMP_S` output column fails `output_types` on the file read back.
+    written. So does an assumption that the example data meets and that no
+    generated database can meet (`ContractError`). The evidence records a
+    `now` in another zone in UTC. A `TIMESTAMP_S` output column fails
+    `output_types` on the file read back.
 
 #### 56. `./tests/test_consumer_verifier.py` (Create)
 

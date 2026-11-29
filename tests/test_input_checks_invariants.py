@@ -14,7 +14,7 @@ from verielt.errors import ContractError
 from verielt.results import CheckResult, Scalar
 from verielt.runtime.engine import build_tables, connect, fetch_arrow, load_tables, lock_down
 from verielt.verification import check_inputs, evaluate_invariants
-from verielt.verification.input_checks import assumptions_hold, drop_rows_failing_row_checks
+from verielt.verification.input_checks import broken_assumption, drop_rows_failing_row_checks
 
 Row = dict[str, Any]
 Change = Callable[[dict[str, Any]], None]
@@ -366,13 +366,18 @@ def test_dropping_rows_that_fail_a_check_drops_their_child_rows(
     assert fetch_arrow(conn, "refunds").to_pylist() == [refund("r1", order_id="o1")]
 
 
-@pytest.mark.parametrize(("refund_amount", "hold"), [(100.0, True), (100.01, False)])
-def test_assumptions_hold_unless_a_row_breaks_one(
-    conn: duckdb.DuckDBPyConnection, contract: LoadedContract, refund_amount: float, hold: bool
+@pytest.mark.parametrize(
+    ("refund_amount", "broken"), [(100.0, None), (100.01, "refunds_within_order")]
+)
+def test_broken_assumption_is_the_one_a_row_breaks(
+    conn: duckdb.DuckDBPyConnection,
+    contract: LoadedContract,
+    refund_amount: float,
+    broken: str | None,
 ) -> None:
     register(conn, contract, [order()], [refund(refund_amount=refund_amount)])
 
-    assert assumptions_hold(conn, contract) is hold
+    assert broken_assumption(conn, contract) == broken
 
 
 def test_assumption_that_cannot_run_raises_instead_of_discarding(
@@ -385,7 +390,7 @@ def test_assumption_that_cannot_run_raises_instead_of_discarding(
     register(conn, contract, [order()], [])
 
     with pytest.raises(ContractError, match="refunds_within_order.*no_such_table"):
-        assumptions_hold(conn, contract)
+        broken_assumption(conn, contract)
 
 
 @pytest.mark.parametrize("sql", ["SELECT FALSE", "SELECT NULL"])

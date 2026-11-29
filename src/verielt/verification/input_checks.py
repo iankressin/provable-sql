@@ -86,15 +86,15 @@ def drop_rows_failing_row_checks(conn: duckdb.DuckDBPyConnection, contract: Load
             raise ContractError(f"inputs.{name}.checks: cannot run: {exc}") from exc
 
 
-def assumptions_hold(conn: duckdb.DuckDBPyConnection, contract: LoadedContract) -> bool:
+def broken_assumption(conn: duckdb.DuckDBPyConnection, contract: LoadedContract) -> str | None:
     for check in _assumption_checks(contract.spec):
         result = check.run(conn)
         # A discard on error would let a broken assumption pass every fuzz run.
         if result.error is not None:
             raise ContractError(f"assumption {result.id}: {result.error}")
         if not result.passed:
-            return False
-    return True
+            return result.id
+    return None
 
 
 def relationship_order(spec: DataProductContract) -> list[str]:

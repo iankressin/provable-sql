@@ -322,7 +322,8 @@ rm -rf data keys published .hypothesis __pycache__ policy.yaml
    `ContractError`, and a bad key file raises `KeyFileError`.
 2. It runs the static checks. If one fails, it returns `blocked_static`.
 3. It runs the fuzzer, unless you pass `run_fuzzer=False`. If the fuzzer finds
-   a counterexample, the run returns `blocked_fuzz`.
+   a counterexample, the run returns `blocked_fuzz`. If every database the
+   fuzzer generates breaks an assumption, the fuzzer raises `ContractError`.
 4. It creates a staging folder, `.staging/<run_id>/`, in the product folder.
 5. It reads each input once, then runs the input checks and the assumptions.
 6. It runs the SQL, writes the output to Parquet and reads the file back.
