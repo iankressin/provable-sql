@@ -21,8 +21,9 @@ env:
   PYTHON_VERSION: "3.13"
 
 jobs:
+  # A ruleset on main requires this job by name, so the name says nothing about its steps.
   checks:
-    name: Checks (ruff, mypy and pytest)
+    name: Checks
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
