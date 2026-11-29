@@ -44,7 +44,7 @@ jobs:
         run: uv run ruff format --check
 
       - name: mypy
-        run: uv run mypy src evals
+        run: uv run mypy src evals tools
 
       - name: pytest
         run: uv run pytest
