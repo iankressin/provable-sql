@@ -1,0 +1,64 @@
+# The factory
+
+How a research ticket becomes a pull request without a person at the keyboard. This page is the operating contract: the labels, the runs, and the files that cross between them. `.github/factory/README.md` says how the workflows are built.
+
+## Labels
+
+| Label | Who sets it | What happens |
+|---|---|---|
+| `scope` | the owner | a scope run starts |
+| `ready-for-human` | a run that stopped | nothing. The owner reads the ticket |
+
+A run's first write removes the label that started it. That is the claim. A second run on the same ticket queues behind the first, finds the label gone and exits at once.
+
+Only the owner's label starts a run. A label from anyone else does nothing.
+
+Never add `scope` from inside a run. A run that needs a human ends with `ready-for-human` and a comment.
+
+## Runs
+
+**Scope run.** It reads the ticket and checks the finding against the code. For a finding about what verielt blocks or allows, it writes eval cases: the query that shows the finding, with what verielt must report for it after the change, and a few correct queries that look like it and must stay allowed. It shows that each query it calls buggy gives a wrong answer on a small input. The workflow then measures the cases on `main` and posts one scope comment. The run writes nothing in the repo.
+
+The run is on GitHub Actions, in `.github/workflows/factory-scope.yml`. Its prompt and glue are under `.github/factory/`.
+
+## The scope comment
+
+The build run will read it by machine, so its shape is fixed:
+
+1. The marker `<!-- factory:scope -->`.
+2. Prose for the owner: the finding, the evidence, the cases, the change, what is out of scope, and what the owner must decide.
+3. `## What verielt reports today`: the scorer's output on `main` with the scoped cases added. The workflow measures it. A line under "measurements that differ from their pins" is a gap the build run must close.
+4. `## The scope`: one fenced block for each file, under a heading with its path.
+
+The first block is `scope.yaml`:
+
+| Key | Meaning |
+|---|---|
+| `slug` | Lower-case words joined by `-`. It names the branch. |
+| `summary` | One sentence: what verielt does after the change that it does not do today. |
+| `suite` | The eval suite the cases join. Left out when the scope adds no case. |
+
+The other blocks are the files the build run adds to `evals/suites/<suite>/`. A case is `cases/<id>.sql` with `cases/<id>.yaml`, as the README's Develop section describes. A pin in a scope says what verielt must report after the change, so it can differ from what verielt reports today.
+
+The checks on a scope:
+
+- A file path is lower-case folders and a name that ends in `.sql` or `.yaml`.
+- Every case has both of its files, and its pin is valid.
+- A scope for an existing suite adds files under `cases/` only, and never a file that exists.
+- A scope for a new suite adds its `contract.yaml`.
+
+A scope that fails a check is not posted as a scope. The ticket gets the check's error, the model's prose and `ready-for-human`.
+
+To change a scope, edit the ticket or reply to the comment, then add `scope` again. The newest scope comment wins. You can also edit the comment's blocks by hand.
+
+## What the owner does
+
+1. File a ticket with the finding: what verielt gets wrong, why it matters, and a query or a source if you have one.
+2. Add `scope`.
+3. Read the scope comment. Check the evidence, the cases and each pin. Reply and add `scope` again until it is right.
+
+## Secrets and setup
+
+One repository secret: `CLAUDE_CODE_OAUTH_TOKEN`, from `claude setup-token`. Make it for the factory alone, so you can revoke it without touching anything else.
+
+The runs act as `github-actions[bot]`, through the token GitHub gives each job. They need no App.
