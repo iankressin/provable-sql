@@ -15,6 +15,7 @@ import pytest
 import yaml
 from conftest import PRODUCT, PublishedProduct, resign_evidence
 
+import verielt
 from verielt import generate_keypair, write_policy
 from verielt.contracts import LoadedContract
 from verielt.errors import VerieltError
@@ -113,7 +114,7 @@ def files_under(root: Path) -> dict[str, bytes | None]:
 
 
 def test_untouched_run_is_reproduced(published: PublishedProduct, policy: Path) -> None:
-    report = replay(published, policy)
+    report = verielt.replay(published.contract_path, published.artifacts.evidence, policy)
 
     assert (report.outcome, report.exit_code) == ("reproduced", 0)
     assert report.differences == []
@@ -121,6 +122,7 @@ def test_untouched_run_is_reproduced(published: PublishedProduct, policy: Path) 
     assert report.versions == {"duckdb": VersionPair(duckdb.__version__, duckdb.__version__)}
     env = load_evidence(published.artifacts.evidence)[0].payload.execution_env
     assert (report.git_commit, report.git_dirty) == (env.git_commit, env.git_dirty)
+    assert verielt.consumer.replay is verielt.replay is replay_module.replay
 
 
 def test_replay_writes_only_inside_a_temporary_folder(
