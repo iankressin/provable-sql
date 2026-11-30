@@ -1,4 +1,6 @@
 import shutil
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -413,3 +415,22 @@ def test_verify_escapes_control_characters_from_the_evidence(published_project: 
     assert result.exit_code == 1, result.output
     assert "\x1b" not in result.stdout
     assert "[bold]\\x1b[2Jfake" in result.stdout
+
+
+def test_python_dash_m_verielt_shows_every_command() -> None:
+    completed = subprocess.run(
+        [sys.executable, "-m", "verielt", "--help"], capture_output=True, text=True, check=False
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    for command in (
+        "init-keys",
+        "init-policy",
+        "check",
+        "run",
+        "verify",
+        "replay",
+        "trace",
+        "report",
+    ):
+        assert command in completed.stdout
