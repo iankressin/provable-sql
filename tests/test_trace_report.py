@@ -196,6 +196,54 @@ def test_a_whole_number_grain_takes_only_the_exact_value(tmp_path: Path, keys: K
         trace_output_row(tmp_path / "publish", "totals", {"number": "1.5"})
 
 
+def publish_numbers(
+    root: Path, keys: KeyInfo, sql: str, seen: pa.Array, contract: str = NUMBERS_CONTRACT
+) -> Path:
+    """Publishes the numbers product with one more input column, which the contract omits."""
+    (root / "contract.yaml").write_text(contract, encoding="utf-8")
+    (root / "totals.sql").write_text(sql, encoding="utf-8")
+    items = pa.table({"item_id": [1, 2], "number": [1, 1], "seen": seen})
+    pq.write_table(items, root / "items.parquet")
+    publish(root, root / "publish", keys)
+    return root / "publish"
+
+
+def test_nanosecond_timestamps_come_back_as_text(tmp_path: Path, keys: KeyInfo) -> None:
+    publish_dir = publish_numbers(
+        tmp_path,
+        keys,
+        "SELECT number, COUNT(*) AS items, MIN(seen) AS first_seen FROM items GROUP BY number",
+        pa.array([1, 1000], pa.timestamp("ns")),
+        NUMBERS_CONTRACT.replace(
+            "invariants:", "    first_seen: { type: TIMESTAMP_NS, nullable: false }\ninvariants:"
+        ),
+    )
+
+    result = trace_output_row(
+        publish_dir, "totals", {"number": "1"}, contract_path=tmp_path / "contract.yaml"
+    )
+
+    assert result.output_row["first_seen"] == "1970-01-01 00:00:00.000000001"
+    assert [row["seen"] for row in result.raw_rows["items"]] == [
+        "1970-01-01 00:00:00.000000001",
+        "1970-01-01 00:00:00.000001000",
+    ]
+
+
+def test_a_raw_value_python_cannot_hold_raises(tmp_path: Path, keys: KeyInfo) -> None:
+    publish_dir = publish_numbers(
+        tmp_path,
+        keys,
+        "SELECT number, COUNT(*) AS items FROM items GROUP BY number",
+        pa.array([[1], [1]], pa.list_(pa.timestamp("ns"))),
+    )
+
+    with pytest.raises(TraceError, match="items.parquet"):
+        trace_output_row(
+            publish_dir, "totals", {"number": "1"}, contract_path=tmp_path / "contract.yaml"
+        )
+
+
 def test_a_date_grain_refuses_a_value_with_a_time(published: PublishedProduct) -> None:
     message = r"order_date \(DATE\): '2026-10-01 13:00:00' becomes '2026-10-01'"
 

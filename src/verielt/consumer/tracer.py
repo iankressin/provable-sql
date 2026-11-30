@@ -61,7 +61,8 @@ def trace_output_row(
     inputs = bundle.payload.artifacts.inputs
     output = _read_published(paths.data, bundle.payload.artifacts.output.logical_digest_sha256)
     sidecar = _read_published(paths.provenance, provenance.logical_digest_sha256)
-    output_row, source_ids = _find_row(output, sidecar, list(inputs), grain_filter)
+    row, source_ids = _find_row(output, sidecar, list(inputs), grain_filter)
+    output_row = _python_rows(row, paths.data)[0]
     if contract is None:
         return TraceResult(output_row, source_ids, {}, {}, [])
     raw_paths = _raw_paths(contract, raw_input_paths or {})
@@ -74,11 +75,10 @@ def trace_output_row(
             changed.append(name)
         grain = contract.spec.inputs[name].grain or []
         try:
-            raw_rows[name], raw_totals[name] = _raw_rows(
-                table, grain, source_ids[name], max_raw_rows
-            )
+            rows, raw_totals[name] = _raw_rows(table, grain, source_ids[name], max_raw_rows)
         except duckdb.Error as exc:
             raise TraceError(f"{path}: cannot find the rows of input {name}: {exc}") from exc
+        raw_rows[name] = _python_rows(rows, path)
     return TraceResult(output_row, source_ids, raw_rows, raw_totals, changed)
 
 
@@ -114,7 +114,8 @@ def _find_row(
     sidecar: pa.Table,
     inputs: Sequence[str],
     grain_filter: Mapping[str, str],
-) -> tuple[dict[str, Any], dict[str, list[str]]]:
+) -> tuple[pa.Table, dict[str, list[str]]]:
+    """The output row, as a one-row table, and the source IDs the sidecar lists for it."""
     lists = {name: prov_column(name) for name in inputs}
     grain = [column for column in sidecar.column_names if column not in lists.values()]
     if set(grain_filter) != set(grain):
@@ -135,13 +136,25 @@ def _find_row(
             conn.sql(f"SELECT * FROM {table} WHERE {where}", params=values).to_arrow_table()
             for table in ("output", "sidecar")
         ]
-    row, traced = (table.to_pylist() for table in rows)
+    row, traced = rows
     wanted = ", ".join(f"{column}={grain_filter[column]}" for column in grain)
-    if not row:
+    if not row.num_rows:
         raise TraceError(f"no output row has {wanted}")
-    if not traced:
+    if not traced.num_rows:
         raise TraceError(f"the provenance sidecar has no row with {wanted}")
-    return row[0], {name: traced[0][column] for name, column in lists.items()}
+    return row, {name: traced.column(column)[0].as_py() for name, column in lists.items()}
+
+
+def _python_rows(table: pa.Table, source: Path) -> list[dict[str, Any]]:
+    # Without pandas, pyarrow cannot turn a nanosecond timestamp into a datetime.
+    for index, field in enumerate(table.schema):
+        if pa.types.is_timestamp(field.type) and field.type.unit == "ns":
+            table = table.set_column(index, field.name, table.column(index).cast(pa.string()))
+    try:
+        rows: list[dict[str, Any]] = table.to_pylist()
+    except (ValueError, OverflowError) as exc:
+        raise TraceError(f"{source}: cannot read a value as Python data: {exc}") from exc
+    return rows
 
 
 def _require_exact_value(
@@ -191,7 +204,7 @@ def _changed(path: Path, table: pa.Table, signed: str) -> bool:
 
 def _raw_rows(
     table: pa.Table, grain: Sequence[str], ids: Sequence[str], limit: int
-) -> tuple[list[dict[str, Any]], int]:
+) -> tuple[pa.Table, int]:
     """The raw rows with these source IDs, in ID order, at most limit of them, and the count."""
     row_id = source_row_id(SOURCE_ALIAS, grain).sql(dialect=DIALECT)
     matched = f"FROM raw AS {SOURCE_ALIAS} WHERE {row_id} IN (SELECT id FROM wanted)"
@@ -201,4 +214,4 @@ def _raw_rows(
         rows = conn.sql(
             f"SELECT {SOURCE_ALIAS}.* {matched} ORDER BY {row_id} LIMIT ?", params=[limit]
         ).to_arrow_table()
-    return rows.to_pylist(), total
+    return rows, total
