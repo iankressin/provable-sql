@@ -81,7 +81,7 @@ To change a scope, edit the ticket or reply to the comment, then add `scope` aga
 
 ## What the owner does
 
-1. File a ticket with the finding: what verielt gets wrong, why it matters, and a query or a source if you have one.
+1. File a ticket. There is a template each for a bug, a feature and a refactor, under `.github/ISSUE_TEMPLATE/`. Each asks for what the scope run needs. Leave its hints in place: they sit in HTML comments, which no run reads. A blank ticket works too: say what verielt gets wrong or should do, why it matters, and give a query or a source if you have one.
 2. Add `scope`.
 3. Read the scope comment. Check the evidence, the cases and each pin. Reply and add `scope` again until it is right.
 4. Add `ready-for-agent`.
