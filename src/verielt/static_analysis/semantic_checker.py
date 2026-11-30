@@ -353,36 +353,48 @@ def _scope_shape(
 def _set_operation_shape(scope: Scope, shapes: Mapping[Scope, TableShape]) -> TableShape:
     query = scope.expression
     assert isinstance(query, exp.SetOperation)
-    names = list(query.named_selects)
     # EXCEPT and INTERSECT return only rows of the left branch, so only its values flow out.
     branches = scope.set_operation_scopes
     if not isinstance(query, exp.Union):
         branches = branches[:1]
-    found = [(branch, shapes.get(branch)) for branch in branches]
+    found = [(branch.expression, shapes.get(branch)) for branch in branches]
+    known = [(branch, shape) for branch, shape in found if shape is not None]
+    by_name = bool(query.args.get("by_name"))
+    # The left branch's shape has a star expanded, which named_selects does not.
+    names = (
+        list(dict.fromkeys(name for _, shape in known for name in shape.columns))
+        if by_name
+        else list(known[0][1].columns)
+        if known
+        else []
+    ) or list(query.named_selects)
+    # Without ALL, duplicate rows are removed, as SELECT DISTINCT does, so no row repeats.
+    dedup = query.args.get("distinct") is True
     readable = [
-        (branch.expression, shape)
-        for branch, shape in found
-        if shape is not None and len(shape.columns) == len(names)
+        (branch, shape) for branch, shape in known if by_name or len(shape.columns) == len(names)
     ]
-    if query.args.get("by_name") or len(readable) != len(found):
-        # Columns cannot be matched by position, so no unit is vouched for, and every
-        # column keeps any fan-out a branch carries.
+    if len(readable) != len(found):
+        # Columns cannot be matched, so no unit is vouched for, and every column keeps
+        # any fan-out a branch carries.
         repeated = {
             fanout: frozenset(names)
-            for _, shape in found
-            if shape is not None
+            for _, shape in ([] if dedup else known)
             for fanout in shape.repeated
         }
         return TableShape({name: OPAQUE for name in names}, None, repeated)
     columns: dict[str, list[ColumnMeta]] = {name: [] for name in names}
     carried: defaultdict[Fanout, set[str]] = defaultdict(set)
     for branch, shape in readable:
-        rename = dict(zip(shape.columns, names, strict=True))
+        rename = (
+            {name: name for name in shape.columns}
+            if by_name
+            else dict(zip(shape.columns, names, strict=True))
+        )
         for index, (name, meta) in enumerate(shape.columns.items()):
             # A constant such as 0.0 fills a column for the other branches and has no unit.
             if not _is_constant(branch, index):
                 columns[rename[name]].append(meta.map_varies(partial(_renamed, rename)))
-        for fanout, repeats in shape.repeated.items():
+        for fanout, repeats in ({} if dedup else shape.repeated).items():
             carried[fanout].update(rename[name] for name in repeats)
     merged = {name: _merged(metas) for name, metas in columns.items()}
     return TableShape(merged, None, {fanout: frozenset(n) for fanout, n in carried.items()})
@@ -405,6 +417,9 @@ def _merged(metas: list[ColumnMeta]) -> ColumnMeta:
 
 def _is_constant(query: exp.Expr, index: int) -> bool:
     if isinstance(query, exp.SetOperation):
+        # BY NAME branches do not line up by position, so the index says nothing.
+        if query.args.get("by_name"):
+            return False
         return _is_constant(query.this, index) and (
             not isinstance(query, exp.Union) or _is_constant(query.expression, index)
         )
