@@ -66,4 +66,4 @@ Never add either label yourself, and never work around a guard. If one blocks a 
 
 ## Factory runs
 
-Unattended GitHub Actions runs turn research tickets into pull requests. The owner's `scope` label on a ticket starts a scope run, and `ready-for-agent` starts a build run, which opens a pull request and starts a review run on it. See `docs/factory.md` for the labels and the files, and `.github/factory/README.md` for how the workflows are built. A factory run is one turn with no git, no gh and no background jobs. Its prompt in `.github/factory/` wins where it differs from this file.
+Unattended GitHub Actions runs turn research tickets into pull requests. The owner's `scope` label on a ticket starts a scope run, and `ready-for-agent` starts a build run, which opens a pull request and starts a review run on it. A failed review sends the change back for rework, twice at most. See `docs/factory.md` for the labels and the files, and `.github/factory/README.md` for how the workflows are built. A factory run is one turn with no git, no gh and no background jobs. Its prompt in `.github/factory/` wins where it differs from this file.

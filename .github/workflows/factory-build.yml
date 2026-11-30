@@ -1,4 +1,7 @@
-# The factory's build run (docs/factory.md). The owner's `ready-for-agent` label starts it. Three jobs, so the
+# The factory's build run (docs/factory.md). The owner's `ready-for-agent` label starts it. A rework starts
+# it too, by workflow_dispatch with the ticket's number: from the review run after a failed review, or from
+# factory-rework.yml when the owner asks for changes. The branch then has a pull request, and the model gets
+# the rework prompt after the build prompt. Three jobs, so the
 # model never shares a machine with a token that can write. `claim` removes the label. `work`, with read-only
 # access, reads the newest scope comment, checks out factory/<issue>-<slug>, copies the scope's eval cases into
 # the suite, has the model build the change, scores the evals and runs the repo's checks, and saves the
@@ -9,6 +12,12 @@ name: Factory build
 on:
   issues:
     types: [labeled]
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: The number of a ticket whose pull request to rework
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -20,22 +29,28 @@ env:
   # The login GITHUB_TOKEN posts as. A scope counts only when this login posted it.
   BOT: github-actions[bot]
   GH_REPO: ${{ github.repository }}
-  ISSUE: ${{ github.event.issue.number }}
+  ISSUE: ${{ github.event.issue.number || inputs.issue }}
   RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
 jobs:
   # The run's first write. A run that finds the label gone does nothing else. Only the owner's label counts:
-  # anyone with triage rights can add one.
+  # anyone with triage rights can add one. A rework has no label: only the owner and the factory's own runs
+  # may start one, and only for a ticket that has an open pull request.
   claim:
-    if: github.event.label.name == 'ready-for-agent' && github.event.sender.login == github.repository_owner
+    if: >-
+      (github.event_name == 'issues' && github.event.label.name == 'ready-for-agent'
+      && github.event.sender.login == github.repository_owner)
+      || (github.event_name == 'workflow_dispatch'
+      && (github.actor == github.repository_owner || github.actor == 'github-actions[bot]'))
     # On each job, not the workflow, so a run for any other label never joins the queue and bumps a waiting job.
     concurrency:
-      group: factory-${{ github.event.issue.number }}
+      group: factory-${{ github.event.issue.number || inputs.issue }}
       cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       issues: write
+      pull-requests: read
     outputs:
       claimed: ${{ steps.claim.outputs.claimed }}
     steps:
@@ -43,7 +58,23 @@ jobs:
         id: claim
         env:
           GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
         run: |
+          if [ "$EVENT" = workflow_dispatch ]; then
+            if ! [[ "$ISSUE" =~ ^[0-9]+$ ]]; then
+              echo "::error::the ticket must be a number"
+              exit 1
+            fi
+            open=$(gh pr list --state open --limit 200 --json headRefName,isCrossRepository \
+              | jq --arg prefix "factory/$ISSUE-" \
+                '[.[] | select((.isCrossRepository | not) and (.headRefName | startswith($prefix)))] | length')
+            if [ "$open" = 0 ]; then
+              echo "ticket #$ISSUE has no open pull request from the factory, so there is nothing to rework"
+              exit 0
+            fi
+            echo "claimed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           labels=$(gh issue view "$ISSUE" --json labels --jq '.labels[].name')
           if ! grep -qx ready-for-agent <<<"$labels"; then
             echo "already claimed"
@@ -63,7 +94,7 @@ jobs:
     needs: claim
     if: needs.claim.outputs.claimed == 'true'
     concurrency:
-      group: factory-${{ github.event.issue.number }}
+      group: factory-${{ github.event.issue.number || inputs.issue }}
       cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 240
@@ -190,6 +221,10 @@ jobs:
           {
             echo "text<<FACTORY_PROMPT_END"
             cat "$FACTORY/build.md"
+            if [ -n "$PR" ]; then
+              echo
+              cat "$FACTORY/rework.md"
+            fi
             echo
             echo "## This run"
             echo
@@ -203,6 +238,8 @@ jobs:
       # The checks below decide, not the model's exit, so the PR opens even when this step fails.
       # The run is one turn, and the action exits when the model ends it. So the model gets no background jobs
       # and no tool that waits for a later turn: neither would ever report back. One command gets ten minutes.
+      # A rework is started with GITHUB_TOKEN, so its actor is a bot, and the action runs for no bot it is
+      # not told about. With a bot allowed it sets no permission mode, so the mode is given here.
       - name: Build the change
         id: claude
         continue-on-error: true
@@ -213,6 +250,7 @@ jobs:
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ github.token }}
+          allowed_bots: github-actions[bot]
           prompt: ${{ steps.prompt.outputs.text }}
           claude_args: |
             --model ${{ env.FACTORY_MODEL }}
@@ -295,7 +333,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always() && steps.transcript.outcome == 'success'
         with:
-          name: factory-build-${{ github.event.issue.number }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: factory-build-${{ github.event.issue.number || inputs.issue }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/transcript
           include-hidden-files: true
           retention-days: 7
@@ -303,7 +341,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: steps.transcript.outcome == 'success'
         with:
-          name: factory-build-${{ github.event.issue.number }}-${{ github.run_id }}-out
+          name: factory-build-${{ github.event.issue.number || inputs.issue }}-${{ github.run_id }}-out
           path: ${{ runner.temp }}/out
           overwrite: true
           retention-days: 7
@@ -315,7 +353,7 @@ jobs:
     needs: [claim, work]
     if: always() && needs.claim.outputs.claimed == 'true'
     concurrency:
-      group: factory-${{ github.event.issue.number }}
+      group: factory-${{ github.event.issue.number || inputs.issue }}
       cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -385,7 +423,7 @@ jobs:
       - uses: actions/download-artifact@v8
         if: needs.work.result == 'success'
         with:
-          name: factory-build-${{ github.event.issue.number }}-${{ github.run_id }}-out
+          name: factory-build-${{ github.event.issue.number || inputs.issue }}-${{ github.run_id }}-out
           path: ${{ runner.temp }}/out
 
       # Trusted code on a runner the model never touched masks the secret in the PR body. The work job's
@@ -473,6 +511,7 @@ jobs:
           if ! git diff --cached --quiet; then
             git -c core.hooksPath=/dev/null -c user.name="$BOT" -c user.email="41898282+$BOT@users.noreply.github.com" \
               commit --no-verify -q -m "Build the scope of #$ISSUE: $SLUG" -m "Co-Authored-By: Claude <noreply@anthropic.com>"
+            echo "committed=true" >> "$GITHUB_OUTPUT"
           fi
           # The token travels in a header, as actions/checkout sends it, never in the URL git prints.
           auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
@@ -490,9 +529,10 @@ jobs:
         if: needs.work.result == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
-          TITLE: ${{ github.event.issue.title }}
           BRANCH: ${{ steps.scope.outputs.branch }}
         run: |
+          # From the ticket, not the event: a rework's event carries no title.
+          TITLE=$(gh issue view "$ISSUE" --json title --jq .title)
           body="$RUNNER_TEMP/pr-body.md"
           status=failed
           if [ "$EVALS $RUFF $FORMAT $MYPY $PYTEST" = "success success success success success" ]; then status=passed; fi
@@ -544,8 +584,10 @@ jobs:
 
       # A push made with GITHUB_TOKEN starts no pull_request run, so the checks would never appear on the PR.
       # The review run reads the branch as it is now, and joins this ticket's queue behind this job.
+      # Only for a new commit. A rework that changed nothing has nothing new to check, and its review
+      # would end at once, since the commit has one already.
       - name: Start CI, the guards and the review
-        if: needs.work.result == 'success' && steps.pr.outputs.url != ''
+        if: needs.work.result == 'success' && steps.pr.outputs.url != '' && steps.push.outputs.committed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           BRANCH: ${{ steps.scope.outputs.branch }}
@@ -562,6 +604,7 @@ jobs:
           PR_URL: ${{ steps.pr.outputs.url }}
           NOTHING: ${{ steps.pr.outputs.nothing }}
           STATUS: ${{ steps.pr.outputs.status }}
+          COMMITTED: ${{ steps.push.outputs.committed }}
         run: |
           checks="evals $EVALS, ruff $RUFF, format $FORMAT, mypy $MYPY, pytest $PYTEST"
           model=""
@@ -570,6 +613,13 @@ jobs:
           fi
           if [ "$NOTHING" = true ]; then
             gh issue comment "$ISSUE" --body "Build run $RUN_URL changed nothing, so no PR opened. Checks: $checks.$model"
+            gh issue edit "$ISSUE" --add-label ready-for-human
+            exit 0
+          fi
+          if [ "$COMMITTED" != true ]; then
+            # A rework that changed nothing. Without this the loop would end in silence: no new commit, so no
+            # new review, so nobody is told.
+            gh issue comment "$ISSUE" --body "Build run $RUN_URL changed nothing on $PR_URL, so the review's findings stand. Checks: $checks.$model"
             gh issue edit "$ISSUE" --add-label ready-for-human
             exit 0
           fi

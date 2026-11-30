@@ -564,3 +564,31 @@ def test_a_review_counts_only_with_one_clear_word_and_a_review_behind_it(
     code = factory.main(["verdict", str(tmp_path)])
 
     assert (code, capsys.readouterr().out) == ((0, expected) if expected else (1, ""))
+
+
+def review_comment(verdict: str, commit: str = "abc123") -> str:
+    """A review as the review run's publish job posts it."""
+    return f"<!-- factory:review {commit} -->\n## Automated review: {verdict}\n\nOf commit ...\n"
+
+
+def test_only_the_factorys_own_failed_reviews_count_toward_the_cap(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    quoted = "The last review said:\n\n" + review_comment("fail")
+    comments = write_json(
+        tmp_path / "pull_comments.json",
+        [
+            [
+                bot_comment(review_comment("fail", "aaa")),
+                bot_comment(review_comment("pass", "bbb")),
+            ],
+            [
+                human_comment(review_comment("fail", "ccc"), "NONE", "stranger"),
+                bot_comment(quoted),
+                bot_comment(review_comment("fail", "ddd")),
+            ],
+        ],
+    )
+
+    assert factory.main(["reviews", str(comments), BOT]) == 0
+    assert capsys.readouterr().out == "failed=2\n"

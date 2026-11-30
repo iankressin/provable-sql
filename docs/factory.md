@@ -14,7 +14,7 @@ A run's first write removes the label that started it. That is the claim. A seco
 
 Only the owner's label starts a run. A label from anyone else does nothing.
 
-Never add `scope` or `ready-for-agent` from inside a run. A run that needs a human ends with `ready-for-human` and a comment.
+Never add `scope` or `ready-for-agent` from inside a run. A run that needs a human ends with `ready-for-human` and a comment. The one loop the factory runs by itself, review then rework, has a cap of two reworks.
 
 ## Runs
 
@@ -30,7 +30,15 @@ A build run's push starts no CI by itself, because GitHub starts no run for a pu
 
 To review a PR again, push to its branch or start the run by hand: Actions, "Factory review", "Run workflow", with the ticket's number.
 
-The runs are on GitHub Actions, in `.github/workflows/factory-scope.yml`, `factory-build.yml` and `factory-review.yml`. Their prompts and glue are under `.github/factory/`.
+**Rework.** A rework is a build run on a branch that has a PR. The model gets the build prompt and then the rework prompt, which narrows its task to what the newest review says must change. Three things start one:
+
+- A failed automated review, twice at most for a PR. After the third failed review the factory stops, and the ticket gets `ready-for-human`.
+- The owner's review with "Request changes" on the PR.
+- The owner adding `ready-for-agent` to the ticket again.
+
+A rework that changes nothing ends with `ready-for-human`, since the review's findings then stand. Each rework that pushes a commit gets a new review.
+
+The runs are on GitHub Actions, in `.github/workflows/factory-scope.yml`, `factory-build.yml`, `factory-review.yml` and `factory-rework.yml`. Their prompts and glue are under `.github/factory/`.
 
 ## The scope comment
 
@@ -68,7 +76,7 @@ To change a scope, edit the ticket or reply to the comment, then add `scope` aga
 2. Add `scope`.
 3. Read the scope comment. Check the evidence, the cases and each pin. Reply and add `scope` again until it is right.
 4. Add `ready-for-agent`.
-5. Review the draft PR: the automated review, the scorer's output before and after, the checks, the diff. The automated review is a second reader, not a replacement for you. To have the agent address review comments, comment on the PR or the ticket and add `ready-for-agent` to the ticket again. To fix by hand, push to the branch.
+5. Review the draft PR: the automated review, the scorer's output before and after, the checks, the diff. The automated review is a second reader, not a replacement for you. To have the agent fix what you found, submit your review with "Request changes". To fix by hand, push to the branch.
 6. Merge.
 
 A guard on the PR may wait for you. "Protected files" fails when the change touches a file only you may change, and "New tests" fails when a new test passes without the change. Read what the guard printed. Add `protected-ok` or `tests-ok` to the PR when the change is right, and the guard runs again.
