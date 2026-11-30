@@ -404,7 +404,7 @@ in the published files as a `FAIL` line. A wrong command line exits 2.
 
 | Outcome | Meaning |
 | --- | --- |
-| `reproduced` | Fingerprints and check results match. |
+| `reproduced` | The replay's own checks all passed, and its fingerprints and check results match the evidence. |
 | `reproduced_within_tolerance` | Only floats differ, by no more than `--accept-tolerance`. |
 | `not_reproduced` | Something else differs. Each difference is listed. |
 | `inconclusive` | The DuckDB version, or the Hypothesis version with `--fuzz`, differs from the evidence. |

@@ -41,7 +41,7 @@ accepts DuckDB SQL only.
 | The output file is the file the producer published. | Yes | The output's fingerprint is in the signed evidence. Any edit changes it. |
 | The holder of a key the consumer trusts signed the evidence. | Yes | The Ed25519 signature is checked against a key from the consumer's own policy. |
 | The output was built under a contract the consumer accepted. | Yes | The consumer's policy lists the contract fingerprints it accepts. |
-| The listed checks ran and passed. | Only for a consumer who has the inputs and runs `verielt replay`. For everyone else, no: the producer says so and signs it. | Replay re-runs the SQL and checks on the same inputs and compares fingerprints. Without the inputs, the consumer trusts the producer's machine. |
+| The listed checks ran and passed. | Only for a consumer who has the inputs and runs `verielt replay`. For everyone else, no: the producer says so and signs it. | Replay re-runs the SQL and checks on the same inputs, requires each check to pass, and compares fingerprints and results. Without the inputs, the consumer trusts the producer's machine. |
 | The SQL is correct for every possible input. | No | The fuzzer searched a fixed number of small generated databases. A pass means it found no counterexample. |
 | The numbers match business intent. | Only the intent written as invariants in the contract. | A rule nobody wrote is a rule nobody checks. |
 | A business owner approved the invariants. | No | The policy records which contract the consumer accepted, not who reviewed it. |
@@ -128,8 +128,8 @@ evidence about itself.
     the evidence.
 5.  **Let a consumer with the inputs reproduce a run.** `verielt replay`
     reports the run as reproduced when the input, SQL and contract fingerprints
-    match the evidence and re-running gives the signed output fingerprint, on
-    the same DuckDB version. A match only within a float tolerance passes when
+    match the evidence, every check passes again and re-running gives the
+    signed output fingerprint, on the same DuckDB version. A match only within a float tolerance passes when
     the consumer asks for it with `--accept-tolerance`.
 6.  **Trace any output row of a supported query to its exact source rows.** For
     queries built from select, filter, join, group-by and CTEs, `verielt trace`
@@ -284,7 +284,8 @@ that gets the fan-out witness to 4 rows (Q14). WP-2 measured it, and
 *   **When**: They run
     `verielt replay contract.yaml --evidence ./published/mart_daily_revenue/runs/<run_id>/mart_daily_revenue.evidence.json --policy policy.yaml`.
 *   **Then**: Exit 0 with `reproduced` when the input, SQL and contract
-    fingerprints match and the re-run output fingerprint equals the signed one.
+    fingerprints match, every check passes again and the re-run output
+    fingerprint equals the signed one.
     Exit 1 with `not_reproduced` and each difference otherwise. If floats are
     all that separate the runs (say, a replay on Linux of a macOS run), the
     output includes the largest relative float difference, and the consumer can
@@ -1105,7 +1106,8 @@ evidence exactly `max_age_hours` old passes.
     folder. With `--fuzz`, re-run the fuzzer with the recorded seed, case count
     and shrink cap.
 5.  Compare the output and provenance fingerprints, the static result and each
-    check result with the evidence.
+    check result with the evidence. A check that fails in the replay is a
+    difference, whatever the evidence records.
 
 When the output fingerprints differ, replay reads the published output beside
 the evidence file. If that file's fingerprint is the signed one, replay joins
@@ -1117,7 +1119,8 @@ is one of:
 
 *   `rejected`: the signature, product or contract-approval check failed;
     nothing ran.
-*   `reproduced`: fingerprints and check results match exactly.
+*   `reproduced`: the replay's own checks all passed, and its fingerprints
+    and check results match the evidence exactly.
 *   `reproduced_within_tolerance`: only when `accept_tolerance` is set, every
     difference is between two finite floats and the largest relative difference
     is at most `accept_tolerance`.
@@ -2332,8 +2335,8 @@ the "Fail closed" rule requires.
     for `inconclusive`; `exit_code` is a property of `outcome`. `name` is the
     evidence field, such as `artifacts.inputs.<name>`, `artifacts.output`,
     `static_checks`, `fuzz_checks.<field>` or
-    `runtime_invariants.<id>.<field>`; for `rejected` it is the verifier's
-    check name. No step reads the clock, so there is no `now`. It reuses
+    `runtime_invariants.<id>.<field>`; `audit` when the replay's audit
+    stopped at a stage; for `rejected` it is the verifier's check name. No step reads the clock, so there is no `now`. It reuses
     `check_signature` and `check_product_and_contract` from `verifier.py` and
     `audit` from `wap_runner.py`, and writes nothing outside a temporary
     folder. It raises `MalformedEvidence` for malformed evidence, and
@@ -2351,6 +2354,11 @@ the "Fail closed" rule requires.
         with the comparison still shown. Otherwise the comparison decides
         between `reproduced`, `reproduced_within_tolerance` and
         `not_reproduced`.
+    *   **Own checks.** The replay fails closed on its own results: static
+        checks that fail, a re-run fuzzer that fails, or an audit that stops at
+        a stage (named in the detail) each give a difference with no float
+        value, so the outcome is `not_reproduced` even when the evidence
+        records the same failure.
     *   **Comparison.** In this order: output fingerprint, provenance
         fingerprint, static checks (`passed` and the set of violated rule
         IDs, so new message wording is no difference), fuzz counts, then
@@ -2957,7 +2965,10 @@ the "Fail closed" rule requires.
     `importlib.import_module("verielt.consumer.replay")`, so one output cell
     moves by 1e-12 relative. A bad signature or an unapproved contract gives
     `rejected` and exit 1, before any SQL runs. Nothing is written to the
-    publish folder. Each check result is compared. A missing row, an
+    publish folder. Each check result is compared. A signed run whose audit
+    failed, and static checks or a fuzzer that fail in the replay, are
+    `not_reproduced` even when the evidence records the same failure. A
+    missing row, an
     unreadable or unsigned published output and a grain shared by two rows are
     `not_reproduced`. The fuzzer re-run is reproduced, another Hypothesis
     version is `inconclusive`, and a bad tolerance or an unknown input name

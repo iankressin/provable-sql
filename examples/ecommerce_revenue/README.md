@@ -305,9 +305,10 @@ duckdb: <version> in the evidence, <version> here
 git commit: <commit>; dirty: <true-or-false>
 ```
 
-Outside a git work tree the last line reads
-`git commit: none recorded; dirty: unknown`. Every replay below ends with the
-same version and git lines, unless it prints `rejected`.
+`reproduced` means that the replay's own checks all passed, and that its
+fingerprints and check results match the evidence. Outside a git work tree the
+last line reads `git commit: none recorded; dirty: unknown`. Every replay below
+ends with the same version and git lines, unless it prints `rejected`.
 
 ## 6. Replay names a changed input
 
