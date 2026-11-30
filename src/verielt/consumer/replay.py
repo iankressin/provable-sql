@@ -24,7 +24,7 @@ from verielt.evidence import (
     load_evidence,
 )
 from verielt.results import CheckResult, StaticCheckResult
-from verielt.runtime.hashing import fold_type, read_parquet, type_name
+from verielt.runtime.hashing import fold_type, read_parquet, table_digest, type_name
 from verielt.runtime.wap_runner import AuditOutcome, audit, read_inputs
 from verielt.static_analysis import check_sql
 from verielt.verification import fuzz
@@ -202,8 +202,15 @@ def _output_differences(
         return []
     try:
         published_table = read_parquet(published)
+        _, on_disk = table_digest(published_table)
     except VerieltError as exc:
         detail = f"replay: {ours}; signed: {theirs}; cannot read the published output: {exc}"
+        return [Difference(name, detail)]
+    if on_disk != theirs:
+        detail = (
+            f"replay: {ours}; signed: {theirs}; the published output, {on_disk}, does not match "
+            "the signed fingerprint either, so replay cannot compare cells"
+        )
         return [Difference(name, detail)]
     replayed_table = read_parquet(out_dir / outcome.output.path)
     return [_join_on_grain(name, replayed_table, published_table, grain)]
@@ -217,6 +224,9 @@ def _join_on_grain(
     if columns[0] != columns[1]:
         return Difference(name, f"columns differ; replay: {columns[0]}; signed: {columns[1]}")
     ours, theirs = _rows_by_grain(replayed, grain), _rows_by_grain(published, grain)
+    for side, rows, table in (("replayed", ours, replayed), ("published", theirs, published)):
+        if len(rows) != table.num_rows:
+            return Difference(name, f"the grain does not identify each row of the {side} output")
     cells: list[Difference] = []
     for key in dict.fromkeys([*theirs, *ours]):
         where = ", ".join(f"{column}={value}" for column, value in zip(grain, key, strict=True))

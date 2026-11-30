@@ -368,13 +368,24 @@ def drifting(edit: Callable[[pa.Table], pa.Table]) -> Audit:
     return audit
 
 
-def move_one_cell(table: pa.Table) -> pa.Table:
-    """Moves the first net_revenue cell by 1e-12 relative."""
-    return edited(table, "net_revenue", lambda values: [values[0] * (1 + 1e-12), *values[1:]])
+def moving_first_cell(column: str) -> Callable[[pa.Table], pa.Table]:
+    """Moves the first cell of column by 1e-12 relative."""
+
+    def edit(table: pa.Table) -> pa.Table:
+        return edited(table, column, lambda values: [values[0] * (1 + 1e-12), *values[1:]])
+
+    return edit
+
+
+move_one_cell = moving_first_cell("net_revenue")
 
 
 def move_one_cell_and_drop_the_last_row(table: pa.Table) -> pa.Table:
     return move_one_cell(table).slice(0, table.num_rows - 1)
+
+
+def add_a_moved_copy_of_the_first_row(table: pa.Table) -> pa.Table:
+    return pa.concat_tables([table, move_one_cell(table.slice(0, 1))])
 
 
 @pytest.mark.parametrize(
@@ -428,6 +439,35 @@ def test_unreadable_published_output_is_not_reproduced(
     assert names(report) == ["artifacts.output"]
     assert report.max_float_rel_diff is None
     assert "cannot read" in report.differences[0].detail
+
+
+def test_row_that_shares_its_grain_with_another_is_not_reproduced(
+    published: PublishedProduct, policy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(replay_module, "audit", drifting(add_a_moved_copy_of_the_first_row))
+
+    report = replay(published, policy, accept_tolerance=1e-9)
+
+    assert report.outcome == "not_reproduced"
+    assert names(report) == ["artifacts.output"]
+    assert report.max_float_rel_diff is None
+    assert "grain" in report.differences[0].detail
+
+
+def test_published_output_that_is_not_the_signed_one_is_not_compared(
+    published_copy: PublishedProduct, policy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file swapped in near the replay's output must not pass for the signed output."""
+    monkeypatch.setattr(replay_module, "audit", drifting(move_one_cell))
+    data = published_copy.artifacts.data
+    pq.write_table(moving_first_cell("gross_revenue")(pq.read_table(data)), data)
+
+    report = replay(published_copy, policy, accept_tolerance=1e-9)
+
+    assert report.outcome == "not_reproduced"
+    assert names(report) == ["artifacts.output"]
+    assert report.max_float_rel_diff is None
+    assert "signed fingerprint" in report.differences[0].detail
 
 
 @pytest.mark.parametrize("tolerance", [-1e-9, math.nan, math.inf])
