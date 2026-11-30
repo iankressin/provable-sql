@@ -52,8 +52,11 @@ jobs:
     steps:
       # A commit gets one review. A second run for the same commit, started by hand or twice by mistake,
       # ends here.
+      # An explicit bash runs with pipefail, so a failed `gh` fails the step. Without it jq would read
+      # nothing, and the empty answer would pass for "no pull request" or "reviewed already".
       - name: Find the ticket's pull request
         id: find
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

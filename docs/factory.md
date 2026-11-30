@@ -26,9 +26,9 @@ The cases in the PR are always the ones in the scope comment. The job that pushe
 
 A build run's push starts no CI by itself, because GitHub starts no run for a push made with the job's own token. So the run starts CI and the guards on the branch by hand. Their results show on the PR like any other.
 
-**Review run.** The build run starts it once its PR exists. A model that did not write the change, and is not the model that did, reads it cold against the scope and `CLAUDE.md`. It runs the evals and the checks itself, tries correct queries near the bug to see whether the change blocks them, and tries the bug in other forms. The workflow posts its review as one comment on the PR, headed "Automated review: pass" or "fail". A fail puts `ready-for-human` on the ticket. A commit gets one review: a second run for the same commit does nothing.
+**Review run.** The build run starts it once its PR exists. A model that did not write the change, and is not the model that did, reads it cold against the scope and `CLAUDE.md`. It runs the evals and the checks itself, tries correct queries near the bug to see whether the change blocks them, and tries the bug in other forms. The workflow posts its review as one comment on the PR, headed "Automated review: pass" or "fail". A fail starts a rework, as below. A commit gets one review: a second run for the same commit does nothing.
 
-To review a PR again, push to its branch or start the run by hand: Actions, "Factory review", "Run workflow", with the ticket's number.
+A push of your own to the branch starts no review. To get one for the new commit, start the run by hand: Actions, "Factory review", "Run workflow", with the ticket's number.
 
 **Rework.** A rework is a build run on a branch that has a PR. The model gets the build prompt and then the rework prompt, which narrows its task to what the newest review says must change. Three things start one:
 

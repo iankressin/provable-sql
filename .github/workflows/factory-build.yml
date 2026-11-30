@@ -54,8 +54,11 @@ jobs:
     outputs:
       claimed: ${{ steps.claim.outputs.claimed }}
     steps:
+      # An explicit bash runs with pipefail, so a failed `gh` fails the step. Without it jq would read
+      # nothing, print nothing, and the empty answer would pass for "this ticket has a pull request".
       - name: Claim the ticket
         id: claim
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
@@ -230,7 +233,11 @@ jobs:
             echo
             echo "- Ticket: #$ISSUE"
             echo "- Slug: \`$SLUG\`"
-            echo "- Suite: ${SUITE:+\`evals/suites/$SUITE/\`}${SUITE:-none, the scope adds no eval case}"
+            if [ -n "$SUITE" ]; then
+              echo "- Suite: \`evals/suites/$SUITE/\`"
+            else
+              echo "- Suite: none, the scope adds no eval case"
+            fi
             echo "- Branch: \`$BRANCH\`${PR:+, with open PR #$PR}"
             echo "FACTORY_PROMPT_END"
           } >> "$GITHUB_OUTPUT"
@@ -578,16 +585,25 @@ jobs:
             echo "nothing=true" >> "$GITHUB_OUTPUT"
             exit 0
           else
-            gh pr create --draft --base "$BASE" --head "$BRANCH" --title "$TITLE" --body-file "$body"
+            # GitHub refuses this until the repo setting "Allow GitHub Actions to create and approve pull
+            # requests" is on. The hand-off then says so, since the branch is pushed and only this is left.
+            if ! gh pr create --draft --base "$BASE" --head "$BRANCH" --title "$TITLE" --body-file "$body"; then
+              echo "refused=true" >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
+            echo "opened=true" >> "$GITHUB_OUTPUT"
           fi
           echo "url=$(gh pr view "$BRANCH" --json url --jq .url)" >> "$GITHUB_OUTPUT"
 
       # A push made with GITHUB_TOKEN starts no pull_request run, so the checks would never appear on the PR.
       # The review run reads the branch as it is now, and joins this ticket's queue behind this job.
-      # Only for a new commit. A rework that changed nothing has nothing new to check, and its review
-      # would end at once, since the commit has one already.
+      # For a new commit, or a pull request opened just now on a commit an earlier run pushed. A rework
+      # that changed nothing has nothing new to check, and its review would end at once, since the
+      # commit has one already.
       - name: Start CI, the guards and the review
-        if: needs.work.result == 'success' && steps.pr.outputs.url != '' && steps.push.outputs.committed == 'true'
+        if: >-
+          needs.work.result == 'success' && steps.pr.outputs.url != ''
+          && (steps.push.outputs.committed == 'true' || steps.pr.outputs.opened == 'true')
         env:
           GH_TOKEN: ${{ github.token }}
           BRANCH: ${{ steps.scope.outputs.branch }}
@@ -605,6 +621,7 @@ jobs:
           NOTHING: ${{ steps.pr.outputs.nothing }}
           STATUS: ${{ steps.pr.outputs.status }}
           COMMITTED: ${{ steps.push.outputs.committed }}
+          OPENED: ${{ steps.pr.outputs.opened }}
         run: |
           checks="evals $EVALS, ruff $RUFF, format $FORMAT, mypy $MYPY, pytest $PYTEST"
           model=""
@@ -616,7 +633,7 @@ jobs:
             gh issue edit "$ISSUE" --add-label ready-for-human
             exit 0
           fi
-          if [ "$COMMITTED" != true ]; then
+          if [ "$COMMITTED" != true ] && [ "$OPENED" != true ]; then
             # A rework that changed nothing. Without this the loop would end in silence: no new commit, so no
             # new review, so nobody is told.
             gh issue comment "$ISSUE" --body "Build run $RUN_URL changed nothing on $PR_URL, so the review's findings stand. Checks: $checks.$model"
@@ -635,6 +652,7 @@ jobs:
           SCOPED: ${{ needs.work.outputs.scoped }}
           BRANCH: ${{ needs.work.outputs.branch }}
           REJECTED: ${{ steps.push.outputs.rejected }}
+          REFUSED: ${{ steps.pr.outputs.refused }}
           LEAKED: ${{ steps.secrets.outputs.leaked || steps.apply.outputs.leaked }}
           FORBIDDEN: ${{ steps.apply.outputs.forbidden }}
           SCRUBBED: ${{ steps.secrets.outcome }}
@@ -645,6 +663,8 @@ jobs:
             message="The build run's changes touched what the factory never pushes ($FORBIDDEN), so nothing was pushed. See run $RUN_URL."
           elif [ "$REJECTED" = true ]; then
             message="The build run did not push: \`$BRANCH\` moved while the run worked, and the run never forces a push. See run $RUN_URL."
+          elif [ "$REFUSED" = true ]; then
+            message="The build run pushed \`$BRANCH\`, and GitHub refused to open a pull request for it. Check the repo setting \"Allow GitHub Actions to create and approve pull requests\" (Settings, Actions, General), then add \`ready-for-agent\` again. See run $RUN_URL."
           elif [ "$SCOPED" = false ]; then
             message="The build run found no valid scope comment from the factory, so the ticket needs a scope run first: add \`scope\`. See run $RUN_URL."
           else

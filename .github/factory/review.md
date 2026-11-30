@@ -54,6 +54,8 @@ uv run python .github/factory/factory.py measure .factory/probe --code .factory/
 
 Compare the two to tell what the change did from what verielt did before it.
 
+When the pull request adds its suite, the default branch does not have it, and one probe folder cannot suit both: the branch takes only new cases for a suite it has, and the default branch needs the suite's contract. Then make the probe a suite of its own. Give it a new `suite` name, and copy the suite's `contract.yaml` and every file it names into `.factory/probe/suite/`, beside your cases. That folder measures on both.
+
 Run code as `uv run python <file>`, with your scripts under `.factory/`. Every command starts with `uv run`: do not pipe it into another program or chain a second command after it. Do not run git or gh.
 
 ## Verdict
