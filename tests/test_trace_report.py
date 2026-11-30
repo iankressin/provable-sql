@@ -157,6 +157,52 @@ def test_a_bad_grain_filter_raises(
         trace(published, where)
 
 
+NUMBERS_CONTRACT = """
+apiVersion: "verielt/v1"
+kind: "DataProductContract"
+metadata: { name: totals, version: "1.0.0", owner: tests, description: Totals by number. }
+inputs:
+  items:
+    path: ./items.parquet
+    grain: [item_id]
+    columns:
+      item_id: { type: BIGINT, nullable: false }
+      number: { type: BIGINT, nullable: false }
+transformation: { dialect: duckdb, sql_path: ./totals.sql }
+output:
+  grain: [number]
+  columns:
+    number: { type: BIGINT, nullable: false }
+    items: { type: BIGINT, nullable: false }
+invariants: []
+"""
+
+
+def test_a_whole_number_grain_takes_only_the_exact_value(tmp_path: Path, keys: KeyInfo) -> None:
+    (tmp_path / "contract.yaml").write_text(NUMBERS_CONTRACT, encoding="utf-8")
+    (tmp_path / "totals.sql").write_text(
+        "SELECT number, COUNT(*) AS items FROM items GROUP BY number", encoding="utf-8"
+    )
+    pq.write_table(
+        pa.table({"item_id": [1, 2, 3], "number": [1, 2, 2]}), tmp_path / "items.parquet"
+    )
+    publish(tmp_path, tmp_path / "publish", keys)
+
+    exact = trace_output_row(tmp_path / "publish", "totals", {"number": "2"})
+    assert exact.source_ids == {"items": ["2", "3"]}
+
+    # DuckDB casts '1.5' to 2, which would answer for a row nobody asked about.
+    with pytest.raises(TraceError, match=r"number \(BIGINT\): '1\.5' becomes '2'"):
+        trace_output_row(tmp_path / "publish", "totals", {"number": "1.5"})
+
+
+def test_a_date_grain_refuses_a_value_with_a_time(published: PublishedProduct) -> None:
+    message = r"order_date \(DATE\): '2026-10-01 13:00:00' becomes '2026-10-01'"
+
+    with pytest.raises(TraceError, match=message):
+        trace(published, {"order_date": "2026-10-01 13:00:00"})
+
+
 def test_a_run_with_table_level_provenance_raises(
     example_dir: Path, tmp_path: Path, keys: KeyInfo
 ) -> None:

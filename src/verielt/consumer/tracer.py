@@ -126,14 +126,7 @@ def _find_row(
         load_tables(conn, {"output": output, "sidecar": sidecar})
         types = column_types(conn, "output")
         for column in grain:
-            try:
-                conn.execute(
-                    f"SELECT CAST(? AS {types[column]})", [grain_filter[column]]
-                ).fetchall()
-            except duckdb.Error as exc:
-                raise TraceError(
-                    f"{grain_filter[column]!r} is not a {types[column]}, the type of {column}"
-                ) from exc
+            _require_exact_value(conn, column, types[column], grain_filter[column])
         where = " AND ".join(
             f"{quote_identifier(column)} = CAST(? AS {types[column]})" for column in grain
         )
@@ -149,6 +142,21 @@ def _find_row(
     if not traced:
         raise TraceError(f"the provenance sidecar has no row with {wanted}")
     return row[0], {name: traced[0][column] for name, column in lists.items()}
+
+
+def _require_exact_value(
+    conn: duckdb.DuckDBPyConnection, column: str, kind: str, value: str
+) -> None:
+    # DuckDB rounds '1.5' to a whole number and drops the time from a date, so a loose cast
+    # would find a row the user did not ask for.
+    try:
+        rows = conn.execute(f"SELECT CAST(CAST(? AS {kind}) AS VARCHAR)", [value]).fetchall()
+    except duckdb.Error as exc:
+        raise TraceError(f"{column} ({kind}): {value!r} cannot be cast to {kind}") from exc
+    if rows[0][0] != value:
+        raise TraceError(
+            f"{column} ({kind}): {value!r} becomes {rows[0][0]!r}; give the value exactly"
+        )
 
 
 def _raw_paths(contract: LoadedContract, overrides: Mapping[str, Path]) -> dict[str, Path]:
