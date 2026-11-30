@@ -396,8 +396,9 @@ The table lists what a consumer can and cannot prove from a run's evidence.
 | `report TARGET --policy FILE --out FILE [--evidence FILE]` | Verifies and writes the HTML summary. | It wrote the page, verified or not. |
 
 `TARGET` is a product folder, such as `published/mart_daily_revenue`, or a
-published Parquet file together with `--evidence`. A problem in your files or
-arguments prints `error: ...` and exits 1. A wrong command line exits 2.
+published Parquet file together with `--evidence`. A bad contract, policy, key
+or argument value prints `error: ...` and exits 1. `verify` reports a problem
+in the published files as a `FAIL` line. A wrong command line exits 2.
 
 `replay` reports one of these outcomes:
 
