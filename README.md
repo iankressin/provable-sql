@@ -533,7 +533,7 @@ the SQL does not force every consumer to approve the contract again.
 uv run pytest
 uv run ruff check
 uv run ruff format --check
-uv run mypy src evals tools
+uv run mypy src evals tools .github/factory/factory.py
 uv run python -m evals
 ```
 

@@ -9,7 +9,7 @@ Run these from the repo root.
 - Install: `uv sync`
 - Tests: `uv run pytest`, or one file with `uv run pytest tests/test_fuzzer.py`. The whole suite takes about 40 seconds and skips one timing test.
 - Lint and format: `uv run ruff check` and `uv run ruff format --check`. `uv run ruff format` rewrites the files.
-- Types: `uv run mypy src evals tools`. mypy runs in strict mode.
+- Types: `uv run mypy src evals tools .github/factory/factory.py`. mypy runs in strict mode.
 - Evals: `uv run python -m evals`.
 
 A change is done when all five pass. CI (`.github/workflows/ci.yml`) runs them on every pull request, and `.github/workflows/guards.yml` runs the two guards below.
@@ -22,6 +22,7 @@ A change is done when all five pass. CI (`.github/workflows/ci.yml`) runs them o
 - `src/verielt/runtime/` runs the SQL in DuckDB, records provenance, hashes, signs and publishes. `wap_runner.py` has `run_pipeline`, which ties the steps together.
 - `evals/` holds the scorer and the eval suites.
 - `tools/` holds the two guards CI runs.
+- `.github/factory/` holds the factory's prompts and glue, and `docs/factory.md` says how to drive it.
 - `examples/ecommerce_revenue/` is the README's walkthrough. Many tests read it.
 
 ## Evidence
@@ -62,3 +63,7 @@ Never add either label yourself, and never work around a guard. If one blocks a 
 - Write the subject as one imperative sentence in sentence case, with no type prefix: `Raise when assumptions discard every fuzzed database`. The body says what changed and why.
 - Keep the `Co-Authored-By:` trailer on commits. Never put a Claude session link in a commit message or a pull request.
 - The repo is public. Keep hosts, keys, private URLs and client names out of code, docs, commits and pull requests.
+
+## Factory runs
+
+Unattended GitHub Actions runs turn research tickets into pull requests. The owner's `scope` label on a ticket starts a scope run. See `docs/factory.md` for the labels and the files, and `.github/factory/README.md` for how the workflows are built. A factory run is one turn with no git, no gh and no background jobs. Its prompt in `.github/factory/` wins where it differs from this file.
