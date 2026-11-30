@@ -1,0 +1,4 @@
+truth: buggy
+bug: It joins rates on the date alone, so each order is multiplied by the rate of every currency that day.
+static: [SEM002_UNIT_MISMATCH]
+fuzz: [inv_money_conservation, inv_reference_equivalence]

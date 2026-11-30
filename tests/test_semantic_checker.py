@@ -159,6 +159,22 @@ def test_sem002_converted_amount_is_in_the_target_unit(
     assert violation.message == "output column amount is in USD, but the contract says EUR"
 
 
+def test_sem002_names_the_unit_columns_a_rate_join_leaves_unequated(
+    contract: DataProductContract,
+) -> None:
+    rest = "JOIN orders r ON r.order_date = o.order_date"
+    sql = daily("SUM(o.gross_amount * r.fx_rate)", rest)
+
+    [violation] = check_sql(with_flags(contract, allow_fanout=True), sql).violations
+
+    assert violation.rule_id == SEM002
+    assert violation.sql_snippet == "o.gross_amount * r.fx_rate"
+    assert violation.message == (
+        "multiplies a value in the unit named by o.currency by a rate that converts from "
+        "the unit named by r.currency, but no join or filter makes the two equal"
+    )
+
+
 @pytest.mark.parametrize(
     ("sql", "expected"),
     [

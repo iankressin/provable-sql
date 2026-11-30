@@ -1,5 +1,5 @@
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 
 from sqlglot import exp
@@ -75,6 +75,8 @@ class Env:
     sources: Mapping[str, Mapping[str, ColumnMeta]]
     grouped: frozenset[Varies] = frozenset()
     mixed_units_allowed: bool = False
+    # Maps each unit column that a join or filter equates to another to one shared column.
+    equated: Mapping[Varies, Varies] = field(default_factory=dict)
 
     def resolve(self, column: exp.Column) -> tuple[str, str] | None:
         name, table = column.name, column.table
@@ -89,6 +91,14 @@ class Env:
 
     def aliases(self, node: exp.Expr) -> set[str]:
         return {found[0] for column in node.find_all(exp.Column) if (found := self.resolve(column))}
+
+    def same_unit(self, one: Unit, other: Unit) -> bool:
+        if isinstance(one, Varies) and isinstance(other, Varies):
+            return self.equated.get(one, one) == self.equated.get(other, other)
+        return one == other
+
+    def visible(self, unit: Unit) -> bool:
+        return isinstance(unit, Varies) and unit.column in self.sources.get(unit.alias, {})
 
     def mixes_units(self, unit: Unit) -> bool:
         return (
@@ -113,9 +123,11 @@ def column_meta(alias: str, spec: ColumnSpec) -> ColumnMeta:
 def build_env(
     sources: Mapping[str, Mapping[str, ColumnMeta]],
     where_terms: Iterable[exp.Expr],
+    join_terms: Iterable[exp.Expr],
     group_by: Iterable[exp.Expr],
     mixed_units_allowed: bool,
 ) -> Env:
+    where_terms = list(where_terms)
     visible = Env(sources)
     fixed = dict(_narrowings(visible, where_terms))
     narrowed = {
@@ -130,7 +142,8 @@ def build_env(
         for key in group_by
         if isinstance(key, exp.Column) and (found := visible.resolve(key))
     )
-    return Env(narrowed, grouped, mixed_units_allowed)
+    equated = _equated(visible, [*where_terms, *join_terms])
+    return Env(narrowed, grouped, mixed_units_allowed, equated)
 
 
 def aggregate_argument(aggregate: exp.Expr) -> exp.Expr:
@@ -219,9 +232,21 @@ def _multiply(node: exp.Mul, env: Env) -> tuple[ColumnMeta, list[SemanticViolati
         return ColumnMeta(UNKNOWN, left.additivity), found
     if _is_literal(node.left):
         return ColumnMeta(UNKNOWN, right.additivity), found
-    for amount, rate in ((left, right), (right, left)):
-        if rate.converts is not None and amount.unit == rate.converts.source:
+    pairs = ((left, right), (right, left))
+    for amount, rate in pairs:
+        if rate.converts is not None and env.same_unit(amount.unit, rate.converts.source):
             return ColumnMeta(rate.converts.to, amount.additivity), found
+    for amount, rate in pairs:
+        source = rate.converts.source if rate.converts is not None else UNKNOWN
+        # Both unit columns are in scope, so the query could have equated them and did not:
+        # each amount may meet the rate of another unit.
+        if env.visible(amount.unit) and env.visible(source):
+            message = (
+                f"multiplies a value in {amount.unit} by a rate that converts from {source}, "
+                "but no join or filter makes the two equal"
+            )
+            found.append(finding(UNIT_MISMATCH, message, node))
+            break
     return OPAQUE, found
 
 
@@ -260,6 +285,25 @@ def _narrowings(env: Env, terms: Iterable[exp.Expr]) -> Iterator[tuple[Varies, F
                 and (found := env.resolve(column))
             ):
                 yield Varies(*found), Fixed(value.this)
+
+
+def _equated(env: Env, terms: Iterable[exp.Expr]) -> dict[Varies, Varies]:
+    parent: dict[Varies, Varies] = {}
+
+    def root(unit: Varies) -> Varies:
+        while parent.get(unit, unit) != unit:
+            unit = parent[unit]
+        return unit
+
+    for term in terms:
+        if not isinstance(term, exp.EQ):
+            continue
+        this, other = term.this.unnest(), term.expression.unnest()
+        if not (isinstance(this, exp.Column) and isinstance(other, exp.Column)):
+            continue
+        if (one := env.resolve(this)) and (two := env.resolve(other)):
+            parent[root(Varies(*one))] = root(Varies(*two))
+    return {unit: root(unit) for unit in parent}
 
 
 def _is_literal(node: exp.Expr) -> bool:

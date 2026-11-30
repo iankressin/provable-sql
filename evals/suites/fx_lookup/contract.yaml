@@ -1,0 +1,62 @@
+apiVersion: "verielt/v1"
+kind: "DataProductContract"
+metadata:
+  name: mart_daily_revenue_fx
+  version: "1.0.0"
+  owner: finance-data-team
+  description: "Daily gross revenue in USD, converted through a separate FX rate table."
+
+inputs:
+  orders:
+    path: ./data/raw/orders.parquet
+    grain: [order_id]
+    columns:
+      order_id:     { type: VARCHAR, nullable: false }
+      order_date:   { type: DATE,    nullable: false }
+      currency:     { type: VARCHAR, nullable: false }
+      gross_amount: { type: DOUBLE,  nullable: false, additivity: additive, unit_column: currency }
+    relationships:
+      - columns: [currency, order_date]
+        references: { input: fx_rates, columns: [currency, rate_date] }
+        cardinality: many_to_one
+    checks:
+      - { id: gross_non_negative, sql: "gross_amount >= 0" }
+
+  fx_rates:
+    path: ./data/raw/fx_rates.parquet
+    grain: [currency, rate_date]
+    columns:
+      currency:    { type: VARCHAR, nullable: false }
+      rate_date:   { type: DATE,    nullable: false }
+      rate_to_usd: { type: DOUBLE,  nullable: false, additivity: non_additive, converts: { unit_column: currency, to: USD } }
+      rate_to_eur: { type: DOUBLE,  nullable: false, additivity: non_additive, converts: { unit_column: currency, to: EUR } }
+    checks:
+      - { id: usd_rate_positive, sql: "rate_to_usd > 0" }
+      - { id: eur_rate_positive, sql: "rate_to_eur > 0" }
+
+transformation:
+  dialect: duckdb
+  sql_path: ./cases/fx_join.sql
+  allow_fanout: true
+  allow_mixed_units: false
+
+output:
+  grain: [order_date]
+  columns:
+    order_date:    { type: DATE,   nullable: false }
+    gross_revenue: { type: DOUBLE, nullable: false, unit: USD, additivity: additive }
+
+invariants:
+  - id: inv_money_conservation
+    description: "Gross revenue equals each order's amount times its currency's USD rate on its date, within one cent."
+    type: conservation
+    lhs: "SELECT COALESCE(SUM(gross_revenue), 0) FROM __output__"
+    rhs: >
+      SELECT COALESCE(SUM(o.gross_amount * f.rate_to_usd), 0)
+      FROM orders o JOIN fx_rates f ON f.currency = o.currency AND f.rate_date = o.order_date
+    tolerance: 0.01
+  - id: inv_reference_equivalence
+    description: "Matches a simple reference query, day by day."
+    type: reference_equivalence
+    reference_sql_path: ./cases/fx_reference.sql
+    tolerance: 0.01

@@ -108,6 +108,7 @@ class Context:
             env = build_env(
                 {alias: _lift(alias, shape) for alias, shape in sources.items()},
                 view.where_terms,
+                _join_terms(view, sources),
                 view.group_by,
                 self.contract.transformation.allow_mixed_units,
             )
@@ -414,6 +415,27 @@ def _source_grain(
     if not all(column in exposed for column in columns):
         return None
     return frozenset(exposed[column] for column in columns)
+
+
+def _join_terms(view: ScopeView, sources: Mapping[str, TableShape]) -> list[exp.Expr]:
+    # A product of two joined columns is not NULL only on rows the join matched, and on
+    # those rows each ON equality holds, whatever the join's side.
+    terms: list[exp.Expr] = []
+    for step in view.joins:
+        if step.join.kind in ("SEMI", "ANTI"):
+            continue
+        terms += and_terms(step.join.args.get("on"))
+        for identifier in step.join.args.get("using") or []:
+            name = identifier.name
+            owners = [alias for alias in step.before if name in sources[alias].columns]
+            if len(owners) == 1:
+                terms.append(
+                    exp.EQ(
+                        this=exp.column(name, table=owners[0]),
+                        expression=exp.column(name, table=step.alias),
+                    )
+                )
+    return terms
 
 
 def _join_keys(
