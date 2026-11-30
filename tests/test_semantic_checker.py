@@ -260,6 +260,11 @@ def test_sem003_off_when_fanout_allowed(contract: DataProductContract) -> None:
 
 
 USD = "WITH usd AS (SELECT * FROM orders WHERE currency = 'USD')"
+# SELECT * keeps refund_id, the grain of refunds, beside the order_id that QUALIFY makes a key.
+LATEST_REFUND = (
+    "WITH latest AS (SELECT * FROM refunds "
+    "QUALIFY ROW_NUMBER() OVER (PARTITION BY order_id ORDER BY refund_id) = 1)"
+)
 STAGED_NET_REVENUE = (
     "SELECT o.order_date, MIN(o.gross_amount) AS gross_revenue, "
     "SUM(r.refund_amount) AS total_refunds, 0.0 AS net_revenue {joined} GROUP BY o.order_date"
@@ -317,6 +322,17 @@ def test_sem003_staging_cte_keeps_the_grain_of_its_source(
             + daily("SUM(r.refund_amount)", FANOUT, "long"),
             [SEM003],
         ),
+        (
+            LATEST_REFUND
+            + daily("SUM(o.gross_amount * o.fx_rate)", "JOIN latest r ON r.order_id = o.order_id"),
+            [],
+        ),
+        (
+            LATEST_REFUND
+            + ", kept AS (SELECT order_id, refund_amount FROM latest) "
+            + daily("SUM(o.gross_amount * o.fx_rate)", "JOIN kept r ON r.order_id = o.order_id"),
+            [],
+        ),
     ],
     ids=[
         "subquery",
@@ -326,6 +342,8 @@ def test_sem003_staging_cte_keeps_the_grain_of_its_source(
         "sums-the-staged-side",
         "unnest-in-projection",
         "unpivot",
+        "deduplicated-beside-source-grain",
+        "deduplicated-then-source-grain-dropped",
     ],
 )
 def test_sem003_staging_scope_grain(

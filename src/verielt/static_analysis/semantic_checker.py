@@ -49,10 +49,13 @@ class JoinSide:
     aliases: frozenset[str]
     keys: frozenset[str]
     grain: frozenset[str] | None
+    others: tuple[frozenset[str], ...] = ()
 
     @property
     def covered(self) -> bool:
-        return self.grain is not None and self.grain <= self.keys
+        return self.grain is not None and any(
+            grain <= self.keys for grain in (self.grain, *self.others)
+        )
 
 
 @dataclass(frozen=True)
@@ -70,6 +73,13 @@ class TableShape:
     # Each column that holds ROW_NUMBER() OVER (PARTITION BY ...), with the names of the
     # partition columns, so a scope that keeps only rows where it is 1 knows its grain.
     numbered: dict[str, frozenset[str]] = field(default_factory=dict)
+    # Other column sets that also hold one row each, such as k beside the source's grain in
+    # a scope that keeps ROW_NUMBER() OVER (PARTITION BY k) = 1. Empty when grain is None.
+    others: tuple[frozenset[str], ...] = ()
+
+    @property
+    def grains(self) -> tuple[frozenset[str], ...]:
+        return () if self.grain is None else (self.grain, *self.others)
 
 
 UNSEEN = TableShape({}, None)
@@ -183,7 +193,11 @@ def unsafe_join_fanout(context: Context) -> list[SemanticViolation]:
             inflated = _inflated_aggregate(scope, columns)
             if inflated is not None:
                 keyed = fanout.keyed
-                grain = _listed(keyed.grain) if keyed.grain is not None else "unknown"
+                grain = (
+                    "] or [".join(_listed(key) for key in (keyed.grain, *keyed.others))
+                    if keyed.grain is not None
+                    else "unknown"
+                )
                 message = (
                     f"joining {fanout.step.alias} on [{_listed(keyed.keys)}] of "
                     f"{_listed(keyed.aliases)} does not cover its grain [{grain}], so rows of "
@@ -309,18 +323,26 @@ def _sides(
         return
     # Until a join repeats the left side, each left row is one row of the first source.
     [first] = view.joins[0].before
-    grain = sources.get(first, UNSEEN).grain
+    grains = sources.get(first, UNSEEN).grains
     for step in view.joins:
         joined = frozenset({step.alias})
-        left = JoinSide(step.before, _join_keys(view, env, step, first, step.before), grain)
-        right = JoinSide(
+        left = _join_side(step.before, _join_keys(view, env, step, first, step.before), grains)
+        right = _join_side(
             joined,
             _join_keys(view, env, step, step.alias, joined),
-            sources.get(step.alias, UNSEEN).grain,
+            sources.get(step.alias, UNSEEN).grains,
         )
         yield step, left, right
         if not right.covered:
-            grain = None
+            grains = ()
+
+
+def _join_side(
+    aliases: frozenset[str], keys: frozenset[str], grains: tuple[frozenset[str], ...]
+) -> JoinSide:
+    if not grains:
+        return JoinSide(aliases, keys, None)
+    return JoinSide(aliases, keys, grains[0], grains[1:])
 
 
 def _scope_shape(
@@ -344,9 +366,12 @@ def _scope_shape(
         name: meta.map_varies(lambda unit: Varies(SELF, exposed.get(unit, unit.column)))
         for name, meta in columns.items()
     }
-    grain = _grain(view, named, sources, env, exposed)
+    grains = _grains(view, named, sources, env, exposed)
     numbered = _numbered(view, named, sources, env, exposed)
-    return TableShape(own, grain, _carried(view, env, named, repeated), numbered)
+    carried = _carried(view, env, named, repeated)
+    if not grains:
+        return TableShape(own, None, carried, numbered)
+    return TableShape(own, grains[0], carried, numbered, grains[1:])
 
 
 def _carried(
@@ -387,37 +412,41 @@ def _expand(projection: exp.Expr, env: Env) -> list[tuple[str, exp.Expr]]:
     ]
 
 
-def _grain(
+def _grains(
     view: ScopeView,
     named: list[tuple[str, exp.Expr]],
     sources: Mapping[str, TableShape],
     env: Env,
     exposed: Mapping[Varies, str],
-) -> frozenset[str] | None:
+) -> tuple[frozenset[str], ...]:
     if view.distinct:
-        return frozenset(name for name, _ in named)
+        return (frozenset(name for name, _ in named),)
     if not view.group_by:
-        grain = _source_grain(view, sources, exposed)
-        return grain if grain is not None else _deduplicated_grain(view, sources, env, exposed)
+        # Each source key the scope projects still holds, and a ROW_NUMBER() = 1 filter adds
+        # one more, so a join on any of them counts as covered.
+        grains = list(_source_grains(view, sources, exposed))
+        deduplicated = _deduplicated_grain(view, sources, env, exposed)
+        # A key that holds another key adds nothing.
+        if deduplicated is not None and not any(grain <= deduplicated for grain in grains):
+            grains.append(deduplicated)
+        return tuple(grains)
     by_expression = {node.unalias(): name for name, node in named}
     keys = [by_expression.get(key) for key in view.group_by]
     if None in keys:
-        return None
-    return frozenset(key for key in keys if key is not None)
+        return ()
+    return (frozenset(key for key in keys if key is not None),)
 
 
-def _source_grain(
+def _source_grains(
     view: ScopeView, sources: Mapping[str, TableShape], exposed: Mapping[Varies, str]
-) -> frozenset[str] | None:
+) -> Iterator[frozenset[str]]:
     if not _filters_one_source(view, sources):
-        return None
+        return
     [(alias, shape)] = sources.items()
-    if shape.grain is None:
-        return None
-    columns = [Varies(alias, column) for column in shape.grain]
-    if not all(column in exposed for column in columns):
-        return None
-    return frozenset(exposed[column] for column in columns)
+    for grain in shape.grains:
+        columns = [Varies(alias, column) for column in grain]
+        if all(column in exposed for column in columns):
+            yield frozenset(exposed[column] for column in columns)
 
 
 def _filters_one_source(view: ScopeView, sources: Mapping[str, TableShape]) -> bool:
