@@ -125,12 +125,16 @@ def write_policy(product: str, contract_path: Path, public_key_path: Path, out_p
             required_invariant_ids=[invariant.id for invariant in contract.spec.invariants]
         ),
     )
-    out_path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        with out_path.open("x", encoding="utf-8") as handle:
-            yaml.safe_dump(policy.model_dump(mode="json"), handle, sort_keys=False)
-    except FileExistsError as exc:
-        raise PolicyError(f"{out_path}: already exists; refusing to overwrite") from exc
+        # Outside the inner try: mkdir raises FileExistsError too, when a parent is a file.
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with out_path.open("x", encoding="utf-8") as handle:
+                yaml.safe_dump(policy.model_dump(mode="json"), handle, sort_keys=False)
+        except FileExistsError as exc:
+            raise PolicyError(f"{out_path}: already exists; refusing to overwrite") from exc
+    except OSError as exc:
+        raise PolicyError(f"{out_path}: cannot write the policy: {exc}") from exc
     return out_path
 
 

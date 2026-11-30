@@ -527,6 +527,16 @@ def test_private_key_file_has_mode_0600(keys: KeyInfo) -> None:
     assert stat.S_IMODE(keys.private_path.stat().st_mode) == 0o600
 
 
+@pytest.mark.parametrize("below", ["", "keys"], ids=["a file", "under a file"])
+def test_generate_keypair_into_a_folder_it_cannot_create_raises(tmp_path: Path, below: str) -> None:
+    blocker = tmp_path / "blocker"
+    blocker.write_text("in the way", encoding="utf-8")
+    out_dir = blocker / below
+
+    with pytest.raises(KeyFileError, match=re.escape(f"{out_dir}: cannot write the key pair")):
+        generate_keypair(out_dir)
+
+
 def test_generate_keypair_refuses_to_overwrite(keys: KeyInfo) -> None:
     before = (keys.private_path.read_bytes(), keys.public_path.read_bytes())
 

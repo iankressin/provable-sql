@@ -370,6 +370,45 @@ def test_init_keys_refuses_to_overwrite(project: Project) -> None:
     assert result.stdout == ""
 
 
+def test_init_keys_into_a_folder_it_cannot_create_exits_1(tmp_path: Path) -> None:
+    blocker = tmp_path / "blocker"
+    blocker.write_text("in the way", encoding="utf-8")
+
+    result = cli("init-keys", "--out", blocker / "keys")
+
+    assert result.exit_code == 1
+    # An uncaught OSError would reach the runner as the exception, with nothing on stderr.
+    assert isinstance(result.exception, SystemExit)
+    assert result.stderr.startswith("error: ")
+    assert "cannot write the key pair" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert result.stdout == ""
+
+
+def test_init_policy_into_a_folder_it_cannot_create_exits_1(project: Project) -> None:
+    project.init_keys()
+    blocker = project.keys_dir / "producer.pub"
+
+    result = cli(
+        "init-policy",
+        "--product",
+        PRODUCT,
+        "--contract",
+        project.contract,
+        "--key",
+        blocker,
+        "--out",
+        blocker / "policy.yaml",
+    )
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert result.stderr.startswith("error: ")
+    assert "cannot write the policy" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert result.stdout == ""
+
+
 def test_init_policy_for_another_product_exits_1(project: Project) -> None:
     project.init_keys()
     key = project.keys_dir / "producer.pub"
