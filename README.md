@@ -16,22 +16,12 @@ For each run, verielt does four things:
 4. If every check passes, it signs an evidence file with an Ed25519 key and
    publishes the output.
 
+A consumer of the data can then check the evidence against a policy of their
+own, re-run the pipeline, trace an output row to its source rows and write an
+HTML summary.
+
 Everything runs on one machine, with no server. verielt accepts DuckDB SQL
-only.
-
-## Status
-
-The Python library covers the producer side. You can load a contract, check
-and fuzz SQL, and run the full cycle that checks, signs and publishes. Two
-parts are not built yet:
-
-- The `verielt` command. `pyproject.toml` declares it, but `uv run verielt`
-  fails with `ModuleNotFoundError: No module named 'verielt.cli'`.
-- The consumer tools. They verify a dataset against a policy, re-run a
-  pipeline to confirm its evidence, trace one output row to its source rows,
-  and write an HTML summary.
-
-The design, including the plan for both parts, is in
+only. The design is in
 [docs/designs/verielt-v1.md](docs/designs/verielt-v1.md).
 
 ## Install
@@ -40,7 +30,10 @@ You need Python 3.12 or later and [uv](https://docs.astral.sh/uv/).
 
 ```sh
 uv sync
+uv run verielt --help
 ```
+
+`uv run python -m verielt` runs the same command.
 
 DuckDB comes in as a Python package. If git 2.45 or later is on your `PATH`,
 the evidence records the git commit of the SQL file and whether the contract's
@@ -49,11 +42,14 @@ goes on.
 
 ## Try the example
 
-The example builds `mart_daily_revenue`, a table of daily revenue in USD. It
-reads orders in three currencies and the refunds against them. The folder
-holds the contract, a correct query, a reference query and four buggy queries.
-In this walkthrough you publish the correct query, watch verielt block each
-buggy one, and then break an input on purpose.
+The example builds `mart_daily_revenue`, a table of daily revenue in USD, from
+orders in three currencies and the refunds against them. The folder holds the
+contract, a correct query, a reference query and four buggy queries.
+
+The output below comes from a terminal 100 columns wide. Words in angle
+brackets, such as `<run-id>`, stand for values that differ on your machine.
+[The example's README](examples/ecommerce_revenue/README.md) shows the failure
+cases too.
 
 ### Make the input data
 
@@ -65,229 +61,141 @@ uv run python make_data.py
 The script writes 1,000 orders to `data/raw/orders.parquet` and 50 refunds to
 `data/raw/refunds.parquet`.
 
-### Create a signing key
+### Check a buggy query
 
-Start Python in the same folder. Run every later step in this one session.
+`check` runs the static checks, then the fuzzer. It reads no input data. The
+`--sql` option checks another SQL file against the same contract.
 
 ```sh
-uv run python
+uv run verielt check contract.yaml --sql models/buggy_fanout.sql
 ```
-
-```python
-from pathlib import Path
-from verielt import generate_keypair, run_pipeline
-
-key = generate_keypair(Path("keys"))
-print(key.key_id)
-```
-
-`generate_keypair` writes `keys/producer.key`, which only you can read, and
-`keys/producer.pub`. It refuses to overwrite either file. The key ID is the
-SHA-256 of the raw public key.
-
-### Publish the correct query
-
-```python
-result = run_pipeline(Path("contract.yaml"), Path("published"), key.private_path)
-print(result.status, result.provenance_mode)
-for check in result.input_checks + result.invariants:
-    print(check.passed, check.id)
-```
-
-The run takes a few seconds, most of it in the fuzzer. You see:
 
 ```text
-published tuple_level
-True input_schema:orders
-True input_schema:refunds
-True input_grain:orders
-True input_not_null:orders
-True gross_non_negative
-True fx_positive
-True input_grain:refunds
-True input_not_null:refunds
-True relationship:refunds:0
-True refund_positive
-True refunds_within_order
-True inv_money_conservation
-True inv_non_negative_gross
-True inv_reference_equivalence
-True output_grain
-True output_not_null
-True output_types
-True provenance
+┏━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+┃ rule                      ┃ severity ┃ message                     ┃ SQL                         ┃
+┡━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┩
+│ SEM003_UNSAFE_JOIN_FANOUT │ ERROR    │ joining r on [order_id] of  │ LEFT JOIN refunds AS r ON   │
+│                           │          │ r does not cover its grain  │ r.order_id = o.order_id     │
+│                           │          │ [refund_id], so rows of o   │                             │
+│                           │          │ can repeat and              │                             │
+│                           │          │ SUM(o.gross_amount *        │                             │
+│                           │          │ o.fx_rate) counts them more │                             │
+│                           │          │ than once                   │                             │
+└───────────────────────────┴──────────┴─────────────────────────────┴─────────────────────────────┘
+static checks failed
+fuzzer failed: 68 databases checked, seed 42
+witness input orders:
+┏━━━━━━━━━━┳━━━━━━━━━━━━┳━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━┓
+┃ order_id ┃ order_date ┃ currency ┃ gross_amount ┃ fx_rate ┃
+┡━━━━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━┩
+│ 0        │ 2026-10-01 │ USD      │ 1.0          │ 2.0     │
+└──────────┴────────────┴──────────┴──────────────┴─────────┘
+witness input refunds:
+┏━━━━━━━━━━━┳━━━━━━━━━━┳━━━━━━━━━━━━━━━┓
+┃ refund_id ┃ order_id ┃ refund_amount ┃
+┡━━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━━━━━━┩
+│ 0         │ 0        │ 1.0           │
+│ 00        │ 0        │ 1.0           │
+└───────────┴──────────┴───────────────┘
+witness output:
+┏━━━━━━━━━━━━┳━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━┓
+┃ order_date ┃ gross_revenue ┃ total_refunds ┃ net_revenue ┃
+┡━━━━━━━━━━━━╇━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━┩
+│ 2026-10-01 │ 4.0           │ 2.0           │ 2.0         │
+└────────────┴───────────────┴───────────────┴─────────────┘
+failed checks:
+┏━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━┓
+┃ check                     ┃ values          ┃
+┡━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━┩
+│ inv_money_conservation    │ lhs: 4.0        │
+│                           │ rhs: 2.0        │
+│                           │ delta: 2.0      │
+│                           │ tolerance: 0.01 │
+├───────────────────────────┼─────────────────┤
+│ inv_reference_equivalence │ tolerance: 0.01 │
+│                           │ observed: 1     │
+│                           │ expected: 0     │
+└───────────────────────────┴─────────────────┘
 ```
 
-The first eleven checks ran on the inputs, before the SQL. The other seven ran
-on the output. `tuple_level` means that verielt traced each output row to the
-source rows that fed it.
+The command exits 1. The join repeats an order that has two refunds, so the
+smallest failing database has one order and two refunds, and gross revenue
+comes out as 4.0 when it should be 2.0.
 
-### Watch verielt block the buggy queries
+The other buggy queries fail the same way:
 
-The buggy queries share the contract. The `sql_path` argument runs a different
-SQL file against it.
+| Query | Rules | Bug |
+| --- | --- | --- |
+| `buggy_fanout` | `SEM003` | It joins each order to its refunds, so an order with two refunds counts twice. |
+| `buggy_unit_mix` | `SEM002` | It subtracts refunds in USD from order amounts in the order's own currency. |
+| `buggy_unconverted_currency` | `SEM007` | It sums order amounts in USD, EUR and BRL without converting them. |
+| `buggy_sum_fx_rate` | `SEM001`, `SEM007` | It multiplies the sum of the amounts by the sum of the exchange rates. |
 
-```python
-for name in ["buggy_fanout", "buggy_unit_mix", "buggy_unconverted_currency", "buggy_sum_fx_rate"]:
-    bad = run_pipeline(
-        Path("contract.yaml"),
-        Path("published"),
-        key.private_path,
-        sql_path=Path(f"models/{name}.sql"),
-    )
-    print(name, bad.status)
-    for violation in bad.static.violations:
-        print("   ", violation.rule_id)
+### Check the correct query
+
+```sh
+uv run verielt check contract.yaml
 ```
-
-You see:
 
 ```text
-buggy_fanout blocked_static
-    SEM003_UNSAFE_JOIN_FANOUT
-buggy_unit_mix blocked_static
-    SEM002_UNIT_MISMATCH
-buggy_unconverted_currency blocked_static
-    SEM007_MIXED_UNIT_AGG
-buggy_sum_fx_rate blocked_static
-    SEM001_NON_ADDITIVE_AGG
-    SEM007_MIXED_UNIT_AGG
+static checks passed
+fuzzer passed: 50 databases checked, seed 42
 ```
 
-`blocked_static` means that the run stopped before it read any data. verielt
-staged and published nothing. Each query has one bug:
+A pass means that the fuzzer found no counterexample among those databases. It
+does not mean that the SQL is correct. `--fuzz-cases` and `--seed` change the
+count and the seed.
 
-| Query | Bug |
-| --- | --- |
-| `buggy_fanout` | It joins each order to its refunds, so an order with two refunds counts twice. |
-| `buggy_unit_mix` | It subtracts refunds in USD from order amounts in the order's own currency. |
-| `buggy_unconverted_currency` | It sums order amounts in USD, EUR and BRL without converting them. |
-| `buggy_sum_fx_rate` | It multiplies the sum of the amounts by the sum of the exchange rates. |
+### Create a signing key
 
-Each violation also has a `message` that explains the finding in terms of the
-query.
-
-### Find a counterexample with the fuzzer
-
-The static checks caught the fan-out bug by reading the SQL. The fuzzer
-catches it by running the SQL. Call `fuzz` on its own:
-
-```python
-from verielt import fuzz, load_contract
-
-loaded = load_contract(Path("contract.yaml"), sql_override=Path("models/buggy_fanout.sql"))
-found = fuzz(loaded, loaded.sql_text)
-print(found.passed)
-print(found.witness.inputs)
-print([failure.id for failure in found.witness.failures])
+```sh
+uv run verielt init-keys --out keys
 ```
-
-You see:
 
 ```text
-False
-{'orders': [{'order_id': '0', 'order_date': datetime.date(2026, 10, 1), 'currency': 'USD', 'gross_amount': 1.0, 'fx_rate': 2.0}], 'refunds': [{'refund_id': '0', 'order_id': '0', 'refund_amount': 1.0}, {'refund_id': '00', 'order_id': '0', 'refund_amount': 1.0}]}
-['inv_money_conservation', 'inv_reference_equivalence']
+key ID: <key-id>
+private key: keys/producer.key
+public key: keys/producer.pub
 ```
 
-The smallest failing database has one order and two refunds against it. The
-join repeats the order, so gross revenue comes out as 4.0 when it should be
-2.0. `found.witness.output` holds the wrong output rows.
+Only you can read `producer.key`. The command refuses to overwrite either file.
+The key ID is the SHA-256 of the raw public key.
 
-By default `fuzz` checks 50 generated databases with seed 42. The
-`num_cases` and `seed` arguments change both. A pass means that the fuzzer
-found no counterexample among those databases. It does not mean that the SQL
-is correct.
+### Publish
 
-### Look at what verielt published
-
-```python
-import duckdb
-
-run = result.run_dir
-duckdb.sql(f"SELECT * FROM '{run}/mart_daily_revenue.parquet' ORDER BY order_date LIMIT 3").show()
-duckdb.sql(
-    f"SELECT order_date, _prov_refunds FROM '{run}/mart_daily_revenue.provenance.parquet' ORDER BY order_date LIMIT 3"
-).show()
+```sh
+uv run verielt run contract.yaml --publish-dir published --key keys/producer.key
 ```
-
-You see the output, then its provenance:
 
 ```text
-┌────────────┬───────────────────┬───────────────────┬───────────────────┐
-│ order_date │   gross_revenue   │   total_refunds   │    net_revenue    │
-│    date    │      double       │      double       │      double       │
-├────────────┼───────────────────┼───────────────────┼───────────────────┤
-│ 2026-10-01 │          6060.482 │          397.4126 │         5663.0694 │
-│ 2026-10-02 │         6958.2756 │             21.57 │         6936.7056 │
-│ 2026-10-03 │ 7199.903800000001 │ 78.85000000000001 │ 7121.053800000001 │
-└────────────┴───────────────────┴───────────────────┴───────────────────┘
-
-┌────────────┬────────────────────────────────┐
-│ order_date │         _prov_refunds          │
-│    date    │           varchar[]            │
-├────────────┼────────────────────────────────┤
-│ 2026-10-01 │ [r001, r002, r021, r027, r028] │
-│ 2026-10-02 │ [r032, r046]                   │
-│ 2026-10-03 │ [r026, r035, r049]             │
-└────────────┴────────────────────────────────┘
+published
+run folder: published/mart_daily_revenue/runs/<run-id>
 ```
 
-The provenance file repeats the output grain and adds one `_prov_<input>`
-column for each input. Each value lists the grain keys of the source rows that
-fed that output row. Five refunds fed the total for 1 October.
-
-### Break an input on purpose
-
-With `break_assumption=True`, `make_data` adds a refund that is larger than its
-order. That breaks the contract's `refunds_within_order` assumption.
-
-```python
-from make_data import make_data
-
-make_data(Path("."), break_assumption=True)
-broken = run_pipeline(Path("contract.yaml"), Path("published"), key.private_path)
-print(broken.status, broken.stage)
-print([check.id for check in broken.input_checks if not check.passed])
-print(Path("published/mart_daily_revenue/CURRENT").read_text().strip() == result.run_id)
-make_data(Path("."))
-```
-
-You see:
-
-```text
-audit_failed input_checks
-['refunds_within_order']
-True
-```
-
-verielt stopped before the SQL ran. It wrote an unsigned record of the failure
-to `broken.evidence_path`, under `published/mart_daily_revenue/.staging/`.
-`CURRENT` still names the good run, so a reader who follows `CURRENT` never
-sees the bad data. The last line of the block restores the good data.
+`run` checks the SQL as `check` does, runs it, checks the inputs and the
+output, signs the evidence and publishes. It exits 1 and publishes nothing if
+any check fails.
 
 ### Write a consumer policy
 
-A consumer lists the contract fingerprints and producer keys it trusts in a
-policy file. `write_policy` writes one from the contract and the public key:
+A consumer lists the contract fingerprints and producer keys they trust in a
+policy file. `init-policy` writes one from the contract and the public key:
 
-```python
-from verielt import write_policy
-
-write_policy("mart_daily_revenue", Path("contract.yaml"), key.public_path, Path("policy.yaml"))
-print(Path("policy.yaml").read_text())
+```sh
+uv run verielt init-policy --product mart_daily_revenue --contract contract.yaml \
+  --key keys/producer.pub --out policy.yaml
+cat policy.yaml
 ```
 
-You see:
-
-```yaml
+```text
+wrote <example-folder>/policy.yaml
 apiVersion: verielt/v1
 kind: ConsumerTrustPolicy
 product_name: mart_daily_revenue
 approved_contract_sha256:
 - 032e2de1d2554e7936e2117300aaa3dbd068e48b5a8f2a76d778405505bfca06
 trusted_keys:
-- key_id: 5caa6fff57a9339cbb5eec4d52ca5e94b6fb46cf4fdc76cbd9592e9495de54e1
+- key_id: <key-id>
   public_key_path: keys/producer.pub
 requirements:
   require_static_checks_passed: true
@@ -301,29 +209,140 @@ requirements:
   max_age_hours: 24.0
 ```
 
-Your `key_id` differs. The policy approves the contract's current fingerprint
-and requires every invariant that the contract lists. The tool that checks a
-dataset against a policy is one of the consumer tools that are not built yet.
+### Verify
+
+A consumer runs `verify` before reading the data:
+
+```sh
+uv run verielt verify published/mart_daily_revenue --policy policy.yaml
+```
+
+```text
+ok   current_run: CURRENT names run <run-id>
+ok   evidence: published/mart_daily_revenue/runs/<run-id>/mart_daily_revenue.evidence.json
+ok   key: key <key-id> is in the policy
+ok   signature: valid under the policy's key <key-id>
+ok   product: evidence is for 'mart_daily_revenue'; the policy is for 'mart_daily_revenue'
+ok   contract: contract 032e2de1d2554e7936e2117300aaa3dbd068e48b5a8f2a76d778405505bfca06 is approved by the policy
+ok   data: published/mart_daily_revenue/runs/<run-id>/mart_daily_revenue.parquet
+ok   data: published/mart_daily_revenue/runs/<run-id>/mart_daily_revenue.provenance.parquet
+ok   output_digest: mart_daily_revenue.parquet: <fingerprint>; signed: <fingerprint>
+ok   provenance_digest: mart_daily_revenue.provenance.parquet: <fingerprint>; signed: <fingerprint>
+ok   static_checks: passed: True; rules violated: none
+ok   input_checks: all 11 passed
+ok   invariants: all 7 passed
+ok   required_invariants: inv_money_conservation passed
+ok   required_invariants: inv_non_negative_gross passed
+ok   required_invariants: inv_reference_equivalence passed
+ok   provenance_mode: provenance mode: tuple_level
+ok   freshness: signed at <time>, checked at <time>
+verified
+```
+
+It exits 0 when every line is `ok`. Otherwise each failed line starts with
+`FAIL` and a reason code, the last line is `NOT verified`, and it exits 1. The
+policy above accepts evidence for 24 hours.
+
+### Trace one output row
+
+```sh
+uv run verielt trace published mart_daily_revenue --where order_date=2026-10-01 \
+  --contract contract.yaml
+```
+
+```text
+output row:
+┏━━━━━━━━━━━━┳━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━┓
+┃ order_date ┃ gross_revenue ┃ total_refunds ┃ net_revenue ┃
+┡━━━━━━━━━━━━╇━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━┩
+│ 2026-10-01 │ 6060.482      │ 397.4126      │ 5663.0694   │
+└────────────┴───────────────┴───────────────┴─────────────┘
+source IDs of orders (34): o0001, o0031, o0061, ..., o0991
+source IDs of refunds (5): r001, r002, r021, r027, r028
+raw rows of orders (34 of 34):
+┏━━━━━━━━━━┳━━━━━━━━━━━━┳━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━┓
+┃ order_id ┃ order_date ┃ currency ┃ gross_amount ┃ fx_rate ┃
+┡━━━━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━┩
+│ o0001    │ 2026-10-01 │ EUR      │ 474.19       │ 1.08    │
+│ o0031    │ 2026-10-01 │ USD      │ 250.08       │ 1.0     │
+│ o0061    │ 2026-10-01 │ EUR      │ 342.95       │ 1.08    │
+...
+│ o0931    │ 2026-10-01 │ USD      │ 48.35        │ 1.0     │
+│ o0961    │ 2026-10-01 │ BRL      │ 341.58       │ 0.18    │
+│ o0991    │ 2026-10-01 │ EUR      │ 340.06       │ 1.08    │
+└──────────┴────────────┴──────────┴──────────────┴─────────┘
+raw rows of refunds (5 of 5):
+┏━━━━━━━━━━━┳━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━┓
+┃ refund_id ┃ order_id ┃ refund_amount      ┃
+┡━━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━┩
+│ r001      │ o0001    │ 128.03130000000002 │
+│ r002      │ o0001    │ 128.03130000000002 │
+│ r021      │ o0241    │ 0.18               │
+│ r027      │ o0331    │ 138.91             │
+│ r028      │ o0271    │ 2.26               │
+└───────────┴──────────┴────────────────────┘
+```
+
+Each `...` marks rows or IDs cut here: the trace prints all 34 orders. Give one `--where` for each column
+of the output grain, with the value written as DuckDB prints it. Without
+`--contract`, `trace` prints the output row and the source IDs but no raw rows.
+`trace` checks that the output and provenance files match the evidence, but
+checks no signature, so run `verify` first on data you do not trust.
+
+### Write a summary page
+
+```sh
+uv run verielt report published/mart_daily_revenue --policy policy.yaml --out card.html
+```
+
+```text
+wrote card.html
+verified
+```
+
+`card.html` is one page with no scripts or external links. It shows the result
+of `verify`, each invariant with its values, and the checks the run recorded.
+It is a summary and proves nothing on its own. `report` exits 0 once it has
+written the page, even when the page says `Not verified`.
+
+### Replay the run
+
+A consumer who has the contract, the SQL and the inputs can run the pipeline
+again and compare the result with the evidence:
+
+```sh
+RUN=$(cat published/mart_daily_revenue/CURRENT)
+uv run verielt replay contract.yaml \
+  --evidence published/mart_daily_revenue/runs/$RUN/mart_daily_revenue.evidence.json \
+  --policy policy.yaml
+```
+
+```text
+reproduced
+duckdb: <version> in the evidence, <version> here
+git commit: <commit>; dirty: <true-or-false>
+```
+
+Outside a git work tree the last line reads
+`git commit: none recorded; dirty: unknown`.
 
 ### Clean up
 
-`.gitignore` covers every file the walkthrough made except `policy.yaml`. To
-start over, delete them all:
-
 ```sh
-rm -rf data keys published .hypothesis __pycache__ policy.yaml
+rm -rf data keys published .hypothesis __pycache__ policy.yaml card.html
 ```
 
 ## How a run works
 
-`run_pipeline` takes these steps in order and stops at the first failure:
+`verielt run` calls `run_pipeline`, which takes these steps in order and stops
+at the first failure:
 
 1. It loads the contract and the private key. A bad contract raises
    `ContractError`, and a bad key file raises `KeyFileError`.
 2. It runs the static checks. If one fails, it returns `blocked_static`.
-3. It runs the fuzzer, unless you pass `run_fuzzer=False`. If the fuzzer finds
-   a counterexample, the run returns `blocked_fuzz`. If every database the
-   fuzzer generates breaks an assumption, the fuzzer raises `ContractError`.
+3. It runs the fuzzer, unless you pass `--no-fuzz`. If the fuzzer finds a
+   counterexample, the run returns `blocked_fuzz`. If every database the fuzzer
+   generates breaks an assumption, the fuzzer raises `ContractError`.
 4. It creates a staging folder, `.staging/<run_id>/`, in the product folder.
 5. It reads each input once, then runs the input checks and the assumptions.
 6. It runs the SQL, writes the output to Parquet and reads the file back.
@@ -352,13 +371,43 @@ The table lists what a consumer can and cannot prove from a run's evidence.
 | Claim | Proved? |
 | --- | --- |
 | The output file is the file the producer published. | Yes. The signed evidence holds a fingerprint of the output's data, and any change to the data changes it. |
-| A key the consumer trusts signed the evidence. | Yes. The consumer checks the Ed25519 signature against a key in its own policy. |
+| A key the consumer trusts signed the evidence. | Yes. `verify` checks the Ed25519 signature against a key in the consumer's own policy. |
 | The producer built the output under a contract the consumer approved. | Yes. The policy lists the contract fingerprints the consumer accepts. |
-| The listed checks ran and passed. | Only for a consumer who re-runs the pipeline on the same inputs. For anyone else, it is the producer's signed claim. |
+| The listed checks ran and passed. | Only for a consumer who has the inputs and runs `verielt replay`. For anyone else, it is the producer's signed claim. |
 | The SQL is correct for every input. | No. The fuzzer searched a fixed number of small databases. |
 | The numbers match business intent. | Only for the intent that the contract states as invariants. |
 | A business owner approved the invariants. | No. The policy records which contract the consumer accepted, not who reviewed it. |
 | The inputs were complete and correct. | No. The evidence shows which inputs the run used and that they met the contract's assumptions. |
+| The output is the producer's latest run. | No. Anyone who can write the publish folder can point `CURRENT` at an older signed run. `max_age_hours` bounds how old it can be. |
+
+## Commands
+
+`uv run verielt <command> --help` lists every option.
+
+| Command | Does | Exits 0 when |
+| --- | --- | --- |
+| `init-keys --out DIR` | Writes a key pair and prints the key ID. | It wrote the pair. |
+| `init-policy --product NAME --contract FILE --key PUB --out FILE` | Writes a consumer policy. It refuses to overwrite one. | It wrote the policy. |
+| `check CONTRACT [--sql FILE] [--fuzz-cases N] [--seed S]` | Runs the static checks and the fuzzer. | Both pass. |
+| `run CONTRACT --publish-dir DIR --key KEY [--sql FILE] [--no-fuzz]` | Checks, runs, signs and publishes. | It published. |
+| `verify TARGET --policy FILE [--evidence FILE]` | Checks a published dataset against a policy. | Every check passes. |
+| `replay CONTRACT --evidence FILE --policy FILE [--sql FILE] [--input NAME=PATH] [--fuzz] [--accept-tolerance REL]` | Runs a signed run again and compares. | The result is `reproduced` or `reproduced_within_tolerance`. |
+| `trace DIR PRODUCT --where COL=VALUE [--contract FILE] [--raw NAME=PATH] [--run ID]` | Shows the source rows behind one output row. | It found the row. |
+| `report TARGET --policy FILE --out FILE [--evidence FILE]` | Verifies and writes the HTML summary. | It wrote the page, verified or not. |
+
+`TARGET` is a product folder, such as `published/mart_daily_revenue`, or a
+published Parquet file together with `--evidence`. A problem in your files or
+arguments prints `error: ...` and exits 1. A wrong command line exits 2.
+
+`replay` reports one of these outcomes:
+
+| Outcome | Meaning |
+| --- | --- |
+| `reproduced` | Fingerprints and check results match. |
+| `reproduced_within_tolerance` | Only floats differ, by no more than `--accept-tolerance`. |
+| `not_reproduced` | Something else differs. Each difference is listed. |
+| `inconclusive` | The DuckDB version, or the Hypothesis version with `--fuzz`, differs from the evidence. |
+| `rejected` | The signature, product or contract approval failed, so nothing ran. |
 
 ## Contract reference
 
@@ -456,17 +505,22 @@ verielt adds these checks to every run:
 
 ## Python API
 
-The package exports these functions:
+The package exports these functions. They raise a `verielt.errors.VerieltError`
+for a problem in your files or arguments.
 
 | Function | Does |
 | --- | --- |
 | `load_contract(path, sql_override=None)` | Loads and validates a contract and returns a `LoadedContract`. `sql_override` replaces `transformation.sql_path`. |
 | `check_sql(contract, sql)` | Runs the static rules. Pass `loaded.spec` as `contract`. |
-| `fuzz(contract, sql, num_cases=50, seed=42)` | Runs the fuzzer. Pass a `LoadedContract` as `contract`. |
+| `fuzz(contract, sql, num_cases=50, seed=42, max_shrink_runs=500)` | Runs the fuzzer. Pass a `LoadedContract` as `contract`. |
 | `generate_keypair(out_dir)` | Writes `producer.key` and `producer.pub` and returns the key ID and both paths. |
 | `run_pipeline(contract_path, publish_dir, private_key_path, *, sql_path=None, run_fuzzer=True, fuzz_cases=50, seed=42)` | Runs the steps in [How a run works](#how-a-run-works) and returns a `RunResult`. |
 | `write_policy(product, contract_path, public_key_path, out_path)` | Writes a consumer policy. |
 | `load_policy(path)` | Loads and validates a consumer policy. It fails if a key ID does not match its public key file. |
+| `verify_dataset(target, policy_path, evidence_path=None, now=None)` | Runs the checks of `verify` and returns a report with `verified` and `items`. |
+| `replay(contract_path, evidence_path, policy_path, input_overrides=None, sql_path=None, run_fuzzer=False, accept_tolerance=None)` | Runs a signed run again and returns a report with `outcome` and `differences`. |
+| `trace_output_row(published_dir, product_name, grain_filter, raw_input_paths=None, run_id=None, max_raw_rows=100, contract_path=None)` | Returns one output row, its source IDs and, with the contract, the raw rows. |
+| `render_card(target, policy_path, out_path, evidence_path=None, now=None)` | Verifies, writes the HTML summary and returns the verification report. |
 
 ### Run results
 
@@ -507,8 +561,10 @@ the versions of verielt, DuckDB, sqlglot and Python.
 
 ## Policy reference
 
-The consumer tools, which are not built yet, read the policy file. Its
-`requirements` fields say what a consumer demands of a run.
+`verify`, `replay` and `report` read the policy file. `replay` uses its keys,
+product name and approved contracts. `verify` and `report` also apply its
+`requirements`, which say what a consumer demands of a run. `verify` always
+requires every recorded input check to have passed.
 
 | Field | Meaning |
 | --- | --- |
