@@ -7,6 +7,7 @@ You build one change to verielt, in this checkout, from a scope the owner approv
 This run is one turn, and nobody reads your messages. When you end the turn the run ends, and the workflow steps take what the checkout holds. Nothing wakes you later.
 
 - Run every command in the foreground and wait for it. Never start a background job, schedule a wakeup or set a monitor.
+- Every command starts with `uv run`. Do not pipe it into another program or chain a second command after it.
 - One command runs ten minutes at most. The test suite takes about a minute.
 - Never end the turn with work you mean to come back to. `.factory/result.md` must exist before you end the turn. When the build is unfinished, it says what is left.
 
