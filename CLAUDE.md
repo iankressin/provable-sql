@@ -37,13 +37,14 @@ A change is done when all five pass. CI (`.github/workflows/ci.yml`) runs them o
 - Write a test only when a defect someone could plausibly introduce would make it fail. Before you keep it, plant that defect, run the test, see it fail, then remove the defect.
 - Assert what a caller can see: a result, a file, an error message. Not which helper ran.
 - Do not test a library, such as pydantic, DuckDB or sqlglot. Do not add a second test for behaviour that has one. Add a row to a parametrized test before you write a new function.
+- Add a row to a parametrized test at the end of its list, or give the rows ids. pytest numbers rows without ids, so a row in the middle renames the tests after it, and the new-tests guard then takes those old tests for new ones.
 - "verielt blocks this query" and "verielt allows this query" are eval cases, not unit tests.
 
 ## Guards
 
 CI runs two guards on every pull request. Each takes its script from `main`, so a branch cannot pass by editing its own guard.
 
-- **Protected files** (`tools/protected_files.py`). A pull request may add files under `evals/suites/`. Any other change under `.github/`, `evals/` or `tools/`, or to `CLAUDE.md`, `AGENTS.md` or `uv.lock`, fails until the owner adds the `protected-ok` label. So does a change, in any folder, to a `conftest.py`, a `pyproject.toml` or another file that sets what ruff, mypy or pytest checks.
+- **Protected files** (`tools/protected_files.py`). A pull request may add files under `evals/suites/`. Any other change under `.github/`, `.claude/`, `evals/` or `tools/`, or to `uv.lock`, fails until the owner adds the `protected-ok` label. So does a change, in any folder, to a `CLAUDE.md`, an `AGENTS.md` or an `.mcp.json`, which agents read as instructions, and to a `conftest.py`, a `pyproject.toml` or another file that sets what ruff, mypy or pytest checks.
 - **New tests** (`tools/new_tests.py`). Each test a pull request adds runs against the base branch's code. One that passes there does not test the change, and fails the guard until it is fixed or removed, or the owner adds the `tests-ok` label.
 
 Never add either label yourself, and never work around a guard. If one blocks a change that is right, say so in the pull request and leave the label to the owner.
@@ -66,4 +67,4 @@ Never add either label yourself, and never work around a guard. If one blocks a 
 
 ## Factory runs
 
-Unattended GitHub Actions runs turn research tickets into pull requests. The owner's `scope` label on a ticket starts a scope run, and `ready-for-agent` starts a build run. See `docs/factory.md` for the labels and the files, and `.github/factory/README.md` for how the workflows are built. A factory run is one turn with no git, no gh and no background jobs. Its prompt in `.github/factory/` wins where it differs from this file.
+Unattended GitHub Actions runs turn research tickets into pull requests. The owner's `scope` label on a ticket starts a scope run, and `ready-for-agent` starts a build run, which opens a pull request and starts a review run on it. See `docs/factory.md` for the labels and the files, and `.github/factory/README.md` for how the workflows are built. A factory run is one turn with no git, no gh and no background jobs. Its prompt in `.github/factory/` wins where it differs from this file.
