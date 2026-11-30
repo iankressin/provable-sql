@@ -280,6 +280,20 @@ def test_broken_assumption_blocks_run_and_names_it(project: Project) -> None:
     assert not (project.product_dir / "CURRENT").exists()
 
 
+def test_run_into_a_publish_folder_it_cannot_create_exits_1(project: Project) -> None:
+    project.init_keys()
+    project.publish_dir.write_text("in the way", encoding="utf-8")
+
+    result = cli(*project.run_args("--no-fuzz"))
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert result.stderr.startswith("error: ")
+    assert "cannot create the staging folder" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert result.stdout == ""
+
+
 def test_a_fuzz_failure_blocks_run_and_prints_the_witness(project: Project) -> None:
     project.init_keys()
     correct = project.model("mart_daily_revenue.sql").read_text(encoding="utf-8")

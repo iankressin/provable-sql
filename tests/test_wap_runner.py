@@ -48,6 +48,22 @@ def filtered_sql(example_dir: Path, name: str, where: str) -> Path:
     return path
 
 
+def test_a_publish_folder_that_cannot_be_created_raises(
+    tmp_path: Path, contract_path: Path, keys: KeyInfo
+) -> None:
+    blocker = tmp_path / "blocker"
+    blocker.write_text("in the way", encoding="utf-8")
+    publish_dir = blocker / "published"
+
+    with pytest.raises(VerieltError) as raised:
+        run_pipeline(contract_path, publish_dir, keys.private_path, run_fuzzer=False)
+
+    assert str(raised.value).startswith(
+        f"{publish_dir / PRODUCT}: cannot create the staging folder"
+    )
+    assert blocker.read_text(encoding="utf-8") == "in the way"
+
+
 def test_static_failure_writes_nothing(
     tmp_path: Path, contract_path: Path, example_dir: Path, keys: KeyInfo
 ) -> None:

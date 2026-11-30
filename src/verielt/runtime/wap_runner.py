@@ -109,8 +109,13 @@ def run_pipeline(
     if fuzz_result is not None and not fuzz_result.passed:
         return RunResult("blocked_fuzz", static, fuzz_result)
 
-    target = product_dir(Path(publish_dir), loaded.spec.metadata.name)
-    run_id, staging = new_staging_dir(target)
+    name = loaded.spec.metadata.name
+    try:
+        target = product_dir(Path(publish_dir), name)
+        run_id, staging = new_staging_dir(target)
+    except OSError as exc:
+        folder = Path(publish_dir) / name
+        raise VerieltError(f"{folder}: cannot create the staging folder: {exc}") from exc
     run = _StagedRun(loaded, Path(contract_path), static, fuzz_result, run_id, staging, timestamp)
     try:
         tables, inputs = read_inputs(loaded)
