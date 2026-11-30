@@ -26,7 +26,11 @@ The cases in the PR are always the ones in the scope comment. The job that pushe
 
 A build run's push starts no CI by itself, because GitHub starts no run for a push made with the job's own token. So the run starts CI and the guards on the branch by hand. Their results show on the PR like any other.
 
-Both runs are on GitHub Actions, in `.github/workflows/factory-scope.yml` and `factory-build.yml`. Their prompts and glue are under `.github/factory/`.
+**Review run.** The build run starts it once its PR exists. A model that did not write the change, and is not the model that did, reads it cold against the scope and `CLAUDE.md`. It runs the evals and the checks itself, tries correct queries near the bug to see whether the change blocks them, and tries the bug in other forms. The workflow posts its review as one comment on the PR, headed "Automated review: pass" or "fail". A fail puts `ready-for-human` on the ticket. A commit gets one review: a second run for the same commit does nothing.
+
+To review a PR again, push to its branch or start the run by hand: Actions, "Factory review", "Run workflow", with the ticket's number.
+
+The runs are on GitHub Actions, in `.github/workflows/factory-scope.yml`, `factory-build.yml` and `factory-review.yml`. Their prompts and glue are under `.github/factory/`.
 
 ## The scope comment
 
@@ -64,7 +68,7 @@ To change a scope, edit the ticket or reply to the comment, then add `scope` aga
 2. Add `scope`.
 3. Read the scope comment. Check the evidence, the cases and each pin. Reply and add `scope` again until it is right.
 4. Add `ready-for-agent`.
-5. Review the draft PR: the scorer's output before and after, the checks, the diff. To have the agent address review comments, comment on the PR or the ticket and add `ready-for-agent` to the ticket again. To fix by hand, push to the branch.
+5. Review the draft PR: the automated review, the scorer's output before and after, the checks, the diff. The automated review is a second reader, not a replacement for you. To have the agent address review comments, comment on the PR or the ticket and add `ready-for-agent` to the ticket again. To fix by hand, push to the branch.
 6. Merge.
 
 A guard on the PR may wait for you. "Protected files" fails when the change touches a file only you may change, and "New tests" fails when a new test passes without the change. Read what the guard printed. Add `protected-ok` or `tests-ok` to the PR when the change is right, and the guard runs again.

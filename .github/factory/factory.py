@@ -25,6 +25,7 @@ from typing import Any
 from urllib.parse import quote, urlparse
 
 MARKER = "<!-- factory:scope -->"
+VERDICTS = ("pass", "fail")
 KEYS = {"slug", "summary", "suite"}
 # The machine-read part of a scope comment starts at the last line that reads exactly this.
 SECTION = "## The scope"
@@ -554,6 +555,18 @@ def extract_command(comments_path: Path, bot: str, folder: Path, suites: Path) -
     return f"slug={scope.slug}\nsuite={scope.suite or ''}\n"
 
 
+def verdict_command(folder: Path) -> str:
+    """The review run's verdict, from the two files it must write. Anything but one clear word is
+    no verdict, and a verdict with no review behind it is none either: the run then goes to a
+    human, never to a pass."""
+    word = read_text(folder / "verdict").strip().lower()
+    if word not in VERDICTS:
+        raise Invalid(f"{folder / 'verdict'} must hold pass or fail, and holds {word[:40]!r}")
+    if not read_text(folder / "review.md").strip():
+        raise Invalid(f"{folder / 'review.md'} is empty")
+    return f"verdict={word}\n"
+
+
 def ticket_command(folder: Path) -> str:
     pull = None
     if (folder / "pull.json").is_file():
@@ -613,6 +626,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     ticket_parser.add_argument("dir", type=Path)
 
+    verdict_parser = commands.add_parser(
+        "verdict", help="print verdict=pass or verdict=fail from verdict and review.md in <dir>"
+    )
+    verdict_parser.add_argument("dir", type=Path)
+
     model_error_parser = commands.add_parser(
         "model-error", help="print the error a Claude Code run ended with, or nothing"
     )
@@ -665,6 +683,8 @@ def main(argv: list[str] | None = None) -> int:
             return code
         elif args.command == "ticket":
             output = ticket_command(args.dir)
+        elif args.command == "verdict":
+            output = verdict_command(args.dir)
         elif args.command == "model-error":
             output = model_error(args.execution_file)
         elif args.command == "leaks":

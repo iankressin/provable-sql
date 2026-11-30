@@ -3,7 +3,7 @@
 # access, reads the newest scope comment, checks out factory/<issue>-<slug>, copies the scope's eval cases into
 # the suite, has the model build the change, scores the evals and runs the repo's checks, and saves the
 # model's changes as a patch. `publish`, on a fresh runner, reads the scope again, applies the patch, writes
-# the scope's cases over it, commits, pushes and opens or updates a draft PR.
+# the scope's cases over it, commits, pushes and opens or updates a draft PR. Then it starts the review run.
 name: Factory build
 
 on:
@@ -543,7 +543,8 @@ jobs:
           echo "url=$(gh pr view "$BRANCH" --json url --jq .url)" >> "$GITHUB_OUTPUT"
 
       # A push made with GITHUB_TOKEN starts no pull_request run, so the checks would never appear on the PR.
-      - name: Start CI and the guards on the branch
+      # The review run reads the branch as it is now, and joins this ticket's queue behind this job.
+      - name: Start CI, the guards and the review
         if: needs.work.result == 'success' && steps.pr.outputs.url != ''
         env:
           GH_TOKEN: ${{ github.token }}
@@ -551,6 +552,7 @@ jobs:
         run: |
           gh workflow run ci.yml --ref "$BRANCH"
           gh workflow run guards.yml --ref "$BRANCH"
+          gh workflow run factory-review.yml -f issue="$ISSUE"
 
       # A failed check means a human must look before the PR is ready for review.
       - name: Report on the ticket

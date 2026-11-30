@@ -520,3 +520,33 @@ def test_staged_check_refuses_what_git_says_the_patch_did(
         assert code == 0 and "the factory may change" in captured.out
     else:
         assert code == 1 and problem in captured.err
+
+
+@pytest.mark.parametrize(
+    ("verdict", "review", "expected"),
+    [
+        ("pass\n", "No findings.\n", "verdict=pass\n"),
+        ("FAIL", "1. The rule fits the query's own names.\n", "verdict=fail\n"),
+        ("pass with notes\n", "Fine.\n", None),
+        ("", "Fine.\n", None),
+        ("pass\n", " \n", None),
+        (None, "Fine.\n", None),
+        ("pass\n", None, None),
+    ],
+    ids=["pass", "fail", "two words", "empty", "no review text", "no verdict", "no review"],
+)
+def test_a_review_counts_only_with_one_clear_word_and_a_review_behind_it(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    verdict: str | None,
+    review: str | None,
+    expected: str | None,
+) -> None:
+    if verdict is not None:
+        (tmp_path / "verdict").write_text(verdict)
+    if review is not None:
+        (tmp_path / "review.md").write_text(review)
+
+    code = factory.main(["verdict", str(tmp_path)])
+
+    assert (code, capsys.readouterr().out) == ((0, expected) if expected else (1, ""))
