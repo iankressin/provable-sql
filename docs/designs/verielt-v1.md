@@ -51,6 +51,7 @@ accepts DuckDB SQL only.
 "Proof-carrying" fits the first three rows, and the fourth for consumers who
 replay. For the rest, the evidence is a signed claim: the producer cannot deny
 making it and nobody can alter it after signing, but nobody else checked it.
+The signature says nothing about the last row.
 
 ## The Problem
 
@@ -2436,7 +2437,8 @@ the "Fail closed" rule requires.
     even when the static checks fail, so both results print. `replay` prints
     the outcome as #33 names it, such as `not_reproduced`, then each
     difference, note, version pair and the git commit. `trace` prints the
-    output row and source IDs, and says to pass `--contract` for raw rows.
+    output row, the source IDs, any raw rows and a warning for each changed
+    input; without `--contract` it says to pass it for raw rows.
     Evidence and data come from other people, so all output shows control
     characters as escapes and reads no `rich` markup. Typer's traceback
     printer is off. `init-policy`
