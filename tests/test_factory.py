@@ -450,6 +450,12 @@ HEADER = f"diff --git a/{RULE} b/{RULE}"
             CLEAN_PATCH.replace(RULE, "src/.gitattributes"),
             "a file the factory never changes: src/.gitattributes",
         ),
+        (
+            CLEAN_PATCH.replace(HEADER, 'diff --git "a/odd\\nname.sql" "b/odd\\nname.sql"'),
+            "a path git had to quote",
+        ),
+        (CLEAN_PATCH.replace(HEADER, "diff --git something"), "a header this check cannot read"),
+        # New rows go last: a row in the middle renumbers the ids of the rows after it.
         (CLEAN_PATCH.replace(RULE, "CLAUDE.md"), "a file the factory never changes: CLAUDE.md"),
         (
             CLEAN_PATCH.replace(RULE, "src/verielt/CLAUDE.md"),
@@ -464,11 +470,6 @@ HEADER = f"diff --git a/{RULE} b/{RULE}"
             CLEAN_PATCH.replace(RULE, "src/.claude"),
             "a file the factory never changes: src/.claude",
         ),
-        (
-            CLEAN_PATCH.replace(HEADER, 'diff --git "a/odd\\nname.sql" "b/odd\\nname.sql"'),
-            "a path git had to quote",
-        ),
-        (CLEAN_PATCH.replace(HEADER, "diff --git something"), "a header this check cannot read"),
     ],
 )
 def test_patch_check_refuses_what_the_factory_never_pushes(

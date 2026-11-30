@@ -37,6 +37,7 @@ A change is done when all five pass. CI (`.github/workflows/ci.yml`) runs them o
 - Write a test only when a defect someone could plausibly introduce would make it fail. Before you keep it, plant that defect, run the test, see it fail, then remove the defect.
 - Assert what a caller can see: a result, a file, an error message. Not which helper ran.
 - Do not test a library, such as pydantic, DuckDB or sqlglot. Do not add a second test for behaviour that has one. Add a row to a parametrized test before you write a new function.
+- Add a row to a parametrized test at the end of its list, or give the rows ids. pytest numbers rows without ids, so a row in the middle renames the tests after it, and the new-tests guard then takes those old tests for new ones.
 - "verielt blocks this query" and "verielt allows this query" are eval cases, not unit tests.
 
 ## Guards
