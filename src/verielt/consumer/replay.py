@@ -1,0 +1,268 @@
+import hashlib
+import math
+import tempfile
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from functools import partial
+from pathlib import Path
+from typing import Any, Literal
+
+import duckdb
+from pydantic import BaseModel
+
+from verielt.consumer.verifier import check_product_and_contract, check_signature
+from verielt.contracts import LoadedContract, LoadedPolicy, load_contract, load_policy
+from verielt.errors import VerieltError
+from verielt.evidence import (
+    Artifacts,
+    EvidenceBundle,
+    InputArtifact,
+    OutputArtifact,
+    ProvenanceArtifact,
+    load_evidence,
+)
+from verielt.results import CheckResult, StaticCheckResult
+from verielt.runtime.wap_runner import AuditOutcome, audit, read_inputs
+from verielt.static_analysis import check_sql
+
+ReplayOutcome = Literal[
+    "rejected", "reproduced", "reproduced_within_tolerance", "not_reproduced", "inconclusive"
+]
+
+_CHECK_FIELDS = ("passed", "lhs", "rhs", "observed")
+
+
+@dataclass(frozen=True)
+class Difference:
+    name: str
+    detail: str
+    # Set when two finite floats are all that differ, so a tolerance can accept the difference.
+    float_rel_diff: float | None = None
+
+
+@dataclass(frozen=True)
+class VersionPair:
+    recorded: str
+    local: str
+
+
+@dataclass(frozen=True)
+class ReplayReport:
+    outcome: ReplayOutcome
+    differences: list[Difference]
+    max_float_rel_diff: float | None = None
+    versions: dict[str, VersionPair] = field(default_factory=dict)
+    notes: list[str] = field(default_factory=list)
+    git_commit: str | None = None
+    git_dirty: bool | None = None
+
+    @property
+    def exit_code(self) -> int:
+        return 0 if self.outcome in ("reproduced", "reproduced_within_tolerance") else 1
+
+
+def replay(
+    contract_path: Path,
+    evidence_path: Path,
+    policy_path: Path,
+    input_overrides: Mapping[str, Path] | None = None,
+    sql_path: Path | None = None,
+    run_fuzzer: bool = False,
+    accept_tolerance: float | None = None,
+) -> ReplayReport:
+    """Re-runs a signed run on the consumer's machine and compares the result with the evidence.
+
+    Raises for a problem in the arguments, the policy, the evidence file, the contract or the
+    inputs. Writes nothing outside a temporary folder.
+    """
+    _check_tolerance(accept_tolerance)
+    policy = load_policy(policy_path)
+    bundle, raw_payload = load_evidence(evidence_path)
+    failed = _failed_trust_checks(bundle, raw_payload, policy)
+    if failed:
+        return ReplayReport("rejected", failed)
+
+    payload = bundle.payload
+    env = payload.execution_env
+    report = partial(ReplayReport, git_commit=env.git_commit, git_dirty=env.git_dirty)
+    versions = {"duckdb": VersionPair(env.duckdb_version, duckdb.__version__)}
+    loaded = load_contract(contract_path, sql_override=sql_path)
+    tables, inputs = read_inputs(loaded, input_overrides)
+    changed = _fingerprint_differences(loaded, inputs, payload.artifacts)
+    if changed:
+        return report("not_reproduced", changed, versions=versions)
+
+    static = _static_differences(check_sql(loaded.spec, loaded.sql_text), payload.static_checks)
+    with tempfile.TemporaryDirectory(prefix="verielt-replay-") as folder:
+        outcome = audit(loaded, tables, Path(folder))
+    output = _output_differences(outcome, payload.artifacts.output)
+    differences = [
+        *output,
+        *_sidecar_differences(outcome.sidecar, payload.artifacts.provenance),
+        *static,
+        *_check_differences("input_checks", outcome.input_checks, payload.input_checks),
+        *_check_differences("runtime_invariants", outcome.invariants, payload.runtime_invariants),
+    ]
+    result, largest = _decide(differences, accept_tolerance)
+    notes = _version_notes(versions)
+    if notes:
+        result = "inconclusive"
+    return report(result, differences, largest, versions, notes)
+
+
+def _check_tolerance(tolerance: float | None) -> None:
+    if tolerance is not None and not (math.isfinite(tolerance) and tolerance >= 0):
+        raise VerieltError(f"accept_tolerance must be finite and at least 0, got {tolerance}")
+
+
+def _failed_trust_checks(
+    bundle: EvidenceBundle, raw_payload: Mapping[str, Any], policy: LoadedPolicy
+) -> list[Difference]:
+    """The signature, product and contract-approval checks that failed, as verify runs them."""
+    checks = [
+        *check_signature(bundle, raw_payload, policy),
+        *check_product_and_contract(bundle.payload, policy),
+    ]
+    return [
+        Difference(check.name, f"{check.reason_code}: {check.detail}")
+        for check in checks
+        if not check.passed
+    ]
+
+
+def _version_notes(versions: Mapping[str, VersionPair]) -> list[str]:
+    return [
+        f"{name} is {pair.local} here and {pair.recorded} in the evidence, "
+        "so the outcome is inconclusive"
+        for name, pair in versions.items()
+        if pair.local != pair.recorded
+    ]
+
+
+def _fingerprint_differences(
+    loaded: LoadedContract, inputs: Mapping[str, InputArtifact], artifacts: Artifacts
+) -> list[Difference]:
+    replayed = {
+        "contract_sha256": loaded.fingerprint,
+        "sql_raw_sha256": hashlib.sha256(loaded.sql_bytes).hexdigest(),
+        **{f"inputs.{name}": input.logical_digest_sha256 for name, input in inputs.items()},
+    }
+    signed = {
+        "contract_sha256": artifacts.contract_sha256,
+        "sql_raw_sha256": artifacts.sql_raw_sha256,
+        **{
+            f"inputs.{name}": input.logical_digest_sha256
+            for name, input in artifacts.inputs.items()
+        },
+    }
+    return [
+        Difference(
+            f"artifacts.{key}",
+            f"replay: {replayed.get(key, 'absent')}; signed: {signed.get(key, 'absent')}",
+        )
+        for key in dict.fromkeys([*signed, *replayed])
+        if replayed.get(key) != signed.get(key)
+    ]
+
+
+def _output_differences(outcome: AuditOutcome, signed: OutputArtifact) -> list[Difference]:
+    name = "artifacts.output"
+    if outcome.output is None:
+        detail = f"the replay wrote no output; its audit stopped at {outcome.stage}"
+        return [Difference(name, detail)]
+    ours, theirs = outcome.output.logical_digest_sha256, signed.logical_digest_sha256
+    if ours == theirs:
+        return []
+    return [Difference(name, f"replay: {ours}; signed: {theirs}")]
+
+
+def _sidecar_differences(
+    sidecar: ProvenanceArtifact | None, signed: ProvenanceArtifact
+) -> list[Difference]:
+    name = "artifacts.provenance"
+    if sidecar is None:
+        return [Difference(name, "the replay wrote no provenance sidecar")]
+    if sidecar.logical_digest_sha256 == signed.logical_digest_sha256:
+        return []
+    detail = f"replay: {sidecar.logical_digest_sha256}; signed: {signed.logical_digest_sha256}"
+    return [Difference(name, detail)]
+
+
+def _static_differences(replayed: StaticCheckResult, signed: StaticCheckResult) -> list[Difference]:
+    ours, theirs = _static_summary(replayed), _static_summary(signed)
+    if ours == theirs:
+        return []
+    detail = f"replay: {ours}; signed: {theirs}"
+    return [Difference("static_checks", detail)]
+
+
+def _static_summary(result: StaticCheckResult) -> str:
+    rules = sorted({violation.rule_id for violation in result.violations})
+    return f"passed {result.passed}, rules violated: {', '.join(rules) or 'none'}"
+
+
+def _check_differences(
+    section: str, replayed: Sequence[CheckResult], signed: Sequence[CheckResult]
+) -> list[Difference]:
+    ours = {check.id: check for check in replayed}
+    theirs = {check.id: check for check in signed}
+    differences: list[Difference] = []
+    for check_id in dict.fromkeys([*theirs, *ours]):
+        name = f"{section}.{check_id}"
+        if check_id not in ours:
+            differences.append(Difference(name, "signed, but the replay did not run it"))
+        elif check_id not in theirs:
+            differences.append(Difference(name, "the replay ran it, but the evidence lacks it"))
+        else:
+            differences += _field_differences(name, ours[check_id], theirs[check_id], _CHECK_FIELDS)
+    return differences
+
+
+def _field_differences(
+    name: str, replayed: BaseModel, signed: BaseModel, fields: Sequence[str]
+) -> list[Difference]:
+    differences = []
+    for field_name in fields:
+        ours, theirs = getattr(replayed, field_name), getattr(signed, field_name)
+        if not _same(ours, theirs):
+            detail = f"replay: {ours!r}; signed: {theirs!r}"
+            differences.append(Difference(f"{name}.{field_name}", detail, _rel_diff(ours, theirs)))
+    return differences
+
+
+def _same(replayed: object, signed: object) -> bool:
+    if isinstance(replayed, float) and isinstance(signed, float):
+        if math.isnan(replayed) and math.isnan(signed):
+            return True
+    return type(replayed) is type(signed) and replayed == signed
+
+
+def _rel_diff(replayed: object, signed: object) -> float | None:
+    """The relative difference of two finite floats; None for any other pair of values."""
+    if not (isinstance(replayed, float) and isinstance(signed, float)):
+        return None
+    if not (math.isfinite(replayed) and math.isfinite(signed)):
+        return None
+    if replayed == signed:
+        return 0.0
+    return abs(replayed - signed) / max(abs(replayed), abs(signed))
+
+
+def _decide(
+    differences: Sequence[Difference], tolerance: float | None
+) -> tuple[ReplayOutcome, float | None]:
+    """The outcome, and the largest relative difference when floats are all that differ."""
+    if not differences:
+        return "reproduced", None
+    largest = _largest_float_rel_diff(differences)
+    if largest is not None and tolerance is not None and largest <= tolerance:
+        return "reproduced_within_tolerance", largest
+    return "not_reproduced", largest
+
+
+def _largest_float_rel_diff(differences: Sequence[Difference]) -> float | None:
+    """None when there is no difference or one that is not between two floats."""
+    rel_diffs = [diff.float_rel_diff for diff in differences if diff.float_rel_diff is not None]
+    if not rel_diffs or len(rel_diffs) < len(differences):
+        return None
+    return max(rel_diffs)

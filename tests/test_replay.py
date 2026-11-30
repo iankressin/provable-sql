@@ -1,0 +1,358 @@
+import importlib
+import json
+import math
+import shutil
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import Any
+
+import duckdb
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+import yaml
+from conftest import PRODUCT, PublishedProduct, resign_evidence
+
+from verielt import generate_keypair, write_policy
+from verielt.contracts import LoadedContract
+from verielt.errors import VerieltError
+from verielt.evidence import load_evidence
+from verielt.runtime.wap_runner import AuditOutcome
+
+replay_module = importlib.import_module("verielt.consumer.replay")
+real_audit = replay_module.audit
+VersionPair = replay_module.VersionPair
+
+Mutate = Callable[[dict[str, Any]], None]
+
+
+@pytest.fixture
+def policy(tmp_path: Path, published: PublishedProduct) -> Path:
+    """A policy that trusts the published run's key and contract."""
+    return write_policy(
+        PRODUCT,
+        published.contract_path,
+        published.keys.public_path,
+        tmp_path / "consumer" / "policy.yaml",
+    )
+
+
+@pytest.fixture
+def no_sql(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fails the test if replay reaches the audit, which runs the SQL."""
+
+    def audit(*args: Any) -> AuditOutcome:
+        raise AssertionError("replay ran the SQL")
+
+    monkeypatch.setattr(replay_module, "audit", audit)
+
+
+def replay(product: PublishedProduct, policy: Path, **options: Any) -> Any:
+    return replay_module.replay(
+        product.contract_path, product.artifacts.evidence, policy, **options
+    )
+
+
+def names(report: Any) -> list[str]:
+    return [difference.name for difference in report.differences]
+
+
+def edit_column(path: Path, column: str, edit: Callable[[list[Any]], list[Any]]) -> None:
+    table = pq.read_table(path)
+    pq.write_table(edited(table, column, edit), path)
+
+
+def edited(table: pa.Table, column: str, edit: Callable[[list[Any]], list[Any]]) -> pa.Table:
+    index = table.schema.get_field_index(column)
+    field = table.schema.field(index)
+    values = edit(table.column(index).to_pylist())
+    return table.set_column(index, field, pa.array(values, field.type))
+
+
+def edit_yaml(path: Path, edit: Callable[[dict[str, Any]], None]) -> None:
+    document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    edit(document)
+    path.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
+
+
+def setting(value: Any, *keys: str) -> Mutate:
+    def mutate(payload: dict[str, Any]) -> None:
+        target: Any = payload
+        for key in keys[:-1]:
+            target = target[key]
+        target[keys[-1]] = value
+
+    return mutate
+
+
+def editing_check(section: str, check_id: str, edit: Callable[[dict[str, Any]], None]) -> Mutate:
+    def mutate(payload: dict[str, Any]) -> None:
+        (check,) = [check for check in payload[section] if check["id"] == check_id]
+        edit(check)
+
+    return mutate
+
+
+def resign(product: PublishedProduct, *mutations: Mutate) -> None:
+    def mutate(payload: dict[str, Any]) -> None:
+        for mutation in mutations:
+            mutation(payload)
+
+    resign_evidence(product.artifacts.evidence, mutate, product.keys.private_path)
+
+
+def files_under(root: Path) -> dict[str, bytes | None]:
+    return {
+        str(path.relative_to(root)): path.read_bytes() if path.is_file() else None
+        for path in sorted(root.rglob("*"))
+    }
+
+
+def test_untouched_run_is_reproduced(published: PublishedProduct, policy: Path) -> None:
+    report = replay(published, policy)
+
+    assert (report.outcome, report.exit_code) == ("reproduced", 0)
+    assert report.differences == []
+    assert report.max_float_rel_diff is None
+    assert report.versions == {"duckdb": VersionPair(duckdb.__version__, duckdb.__version__)}
+    env = load_evidence(published.artifacts.evidence)[0].payload.execution_env
+    assert (report.git_commit, report.git_dirty) == (env.git_commit, env.git_dirty)
+
+
+def test_replay_writes_only_inside_a_temporary_folder(
+    published_copy: PublishedProduct, policy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folders: list[Path] = []
+
+    def audit(loaded: LoadedContract, tables: Mapping[str, pa.Table], out_dir: Path) -> Any:
+        folders.append(out_dir)
+        return real_audit(loaded, tables, out_dir)
+
+    monkeypatch.setattr(replay_module, "audit", audit)
+    before = files_under(published_copy.root)
+
+    report = replay(published_copy, policy)
+
+    assert report.outcome == "reproduced"
+    assert files_under(published_copy.root) == before
+    (folder,) = folders
+    assert not folder.is_relative_to(published_copy.root)
+    assert not folder.exists()
+
+
+def change_input(product: PublishedProduct) -> dict[str, Any]:
+    orders = product.example_dir / "data" / "raw" / "orders.parquet"
+    edit_column(orders, "gross_amount", lambda values: [values[0] + 1, *values[1:]])
+    return {}
+
+
+def change_sql(product: PublishedProduct) -> dict[str, Any]:
+    sql = product.example_dir / "models" / "mart_daily_revenue.sql"
+    changed = product.root / "changed.sql"
+    changed.write_text(sql.read_text(encoding="utf-8") + "-- reviewed\n", encoding="utf-8")
+    return {"sql_path": changed}
+
+
+def change_contract(product: PublishedProduct) -> dict[str, Any]:
+    edit_yaml(product.contract_path, setting("Edited.", "metadata", "description"))
+    return {}
+
+
+def change_input_override(product: PublishedProduct) -> dict[str, Any]:
+    orders = product.root / "orders_elsewhere.parquet"
+    shutil.copy(product.example_dir / "data" / "raw" / "orders.parquet", orders)
+    edit_column(orders, "gross_amount", lambda values: [values[0] + 1, *values[1:]])
+    return {"input_overrides": {"orders": orders}}
+
+
+@pytest.mark.parametrize(
+    ("change", "name"),
+    [
+        pytest.param(change_input, "artifacts.inputs.orders", id="input"),
+        pytest.param(change_sql, "artifacts.sql_raw_sha256", id="SQL"),
+        pytest.param(change_contract, "artifacts.contract_sha256", id="contract"),
+        pytest.param(change_input_override, "artifacts.inputs.orders", id="input override"),
+    ],
+)
+@pytest.mark.usefixtures("no_sql")
+def test_changed_file_is_not_reproduced_before_any_sql_runs(
+    published_copy: PublishedProduct,
+    policy: Path,
+    change: Callable[[PublishedProduct], dict[str, Any]],
+    name: str,
+) -> None:
+    options = change(published_copy)
+
+    report = replay(published_copy, policy, **options)
+
+    assert (report.outcome, report.exit_code) == ("not_reproduced", 1)
+    assert names(report) == [name]
+
+
+def test_input_override_with_the_same_data_is_reproduced(
+    published: PublishedProduct, policy: Path, tmp_path: Path
+) -> None:
+    orders = tmp_path / "orders.parquet"
+    shutil.copy(published.example_dir / "data" / "raw" / "orders.parquet", orders)
+
+    report = replay(published, policy, input_overrides={"orders": orders})
+
+    assert report.outcome == "reproduced"
+
+
+def test_input_override_for_an_unknown_input_raises(
+    published: PublishedProduct, policy: Path, tmp_path: Path
+) -> None:
+    with pytest.raises(VerieltError, match="'customers'"):
+        replay(published, policy, input_overrides={"customers": tmp_path / "customers.parquet"})
+
+
+def tamper_payload(product: PublishedProduct, policy: Path) -> None:
+    document = json.loads(product.artifacts.evidence.read_text(encoding="utf-8"))
+    document["payload"]["execution_env"]["verielt_version"] = "9.9.9"
+    product.artifacts.evidence.write_text(json.dumps(document), encoding="utf-8")
+
+
+def sign_with_another_key(product: PublishedProduct, policy: Path) -> None:
+    other = generate_keypair(product.root / "other_keys")
+    resign_evidence(product.artifacts.evidence, lambda payload: None, other.private_path)
+
+
+def unapprove_contract(product: PublishedProduct, policy: Path) -> None:
+    edit_yaml(policy, setting(["0" * 64], "approved_contract_sha256"))
+
+
+def expect_another_product(product: PublishedProduct, policy: Path) -> None:
+    edit_yaml(policy, setting("another_product", "product_name"))
+
+
+@pytest.mark.parametrize(
+    ("break_trust", "failed"),
+    [
+        pytest.param(tamper_payload, ["signature"], id="bad signature"),
+        pytest.param(sign_with_another_key, ["key"], id="untrusted key"),
+        pytest.param(unapprove_contract, ["contract"], id="unapproved contract"),
+        pytest.param(expect_another_product, ["product"], id="wrong product"),
+    ],
+)
+@pytest.mark.usefixtures("no_sql")
+def test_failed_trust_check_is_rejected_before_any_sql_runs(
+    published_copy: PublishedProduct,
+    policy: Path,
+    break_trust: Callable[[PublishedProduct, Path], None],
+    failed: list[str],
+) -> None:
+    break_trust(published_copy, policy)
+
+    report = replay(published_copy, policy)
+
+    assert (report.outcome, report.exit_code) == ("rejected", 1)
+    assert names(report) == failed
+
+
+def test_other_duckdb_version_is_inconclusive_and_still_compares(
+    published_copy: PublishedProduct, policy: Path
+) -> None:
+    resign(
+        published_copy,
+        setting("0.0.1", "execution_env", "duckdb_version"),
+        editing_check("input_checks", "fx_positive", setting(False, "passed")),
+    )
+
+    report = replay(published_copy, policy)
+
+    assert (report.outcome, report.exit_code) == ("inconclusive", 1)
+    assert names(report) == ["input_checks.fx_positive.passed"]
+    assert report.versions == {"duckdb": VersionPair("0.0.1", duckdb.__version__)}
+
+
+def scaling(factor: float, field: str) -> Callable[[dict[str, Any]], None]:
+    def edit(check: dict[str, Any]) -> None:
+        check[field] *= factor
+
+    return edit
+
+
+def failing_static_checks(payload: dict[str, Any]) -> None:
+    violation = {
+        "rule_id": "SEM003",
+        "severity": "ERROR",
+        "message": "fan-out",
+        "sql_snippet": None,
+    }
+    payload["static_checks"] = {"passed": False, "violations": [violation]}
+
+
+def dropping_check(section: str, check_id: str) -> Mutate:
+    def mutate(payload: dict[str, Any]) -> None:
+        payload[section] = [check for check in payload[section] if check["id"] != check_id]
+
+    return mutate
+
+
+CONSERVATION = "inv_money_conservation"
+
+
+@pytest.mark.parametrize(
+    ("mutate", "differences", "outcome"),
+    [
+        pytest.param(
+            editing_check("runtime_invariants", CONSERVATION, scaling(1 + 1e-12, "lhs")),
+            [f"runtime_invariants.{CONSERVATION}.lhs"],
+            "reproduced_within_tolerance",
+            id="float lhs within tolerance",
+        ),
+        pytest.param(
+            editing_check("runtime_invariants", CONSERVATION, scaling(1 + 1e-6, "rhs")),
+            [f"runtime_invariants.{CONSERVATION}.rhs"],
+            "not_reproduced",
+            id="float rhs beyond tolerance",
+        ),
+        pytest.param(
+            editing_check("runtime_invariants", CONSERVATION, setting(123.0, "delta")),
+            [],
+            "reproduced",
+            id="delta is not compared",
+        ),
+        pytest.param(
+            editing_check("input_checks", "gross_non_negative", setting(False, "passed")),
+            ["input_checks.gross_non_negative.passed"],
+            "not_reproduced",
+            id="passed",
+        ),
+        pytest.param(
+            editing_check("runtime_invariants", "inv_non_negative_gross", setting(3, "observed")),
+            ["runtime_invariants.inv_non_negative_gross.observed"],
+            "not_reproduced",
+            id="observed",
+        ),
+        pytest.param(
+            dropping_check("runtime_invariants", "output_grain"),
+            ["runtime_invariants.output_grain"],
+            "not_reproduced",
+            id="check missing from the evidence",
+        ),
+        pytest.param(failing_static_checks, ["static_checks"], "not_reproduced", id="static"),
+    ],
+)
+def test_each_check_result_is_compared_with_the_evidence(
+    published_copy: PublishedProduct,
+    policy: Path,
+    mutate: Mutate,
+    differences: list[str],
+    outcome: str,
+) -> None:
+    resign(published_copy, mutate)
+
+    report = replay(published_copy, policy, accept_tolerance=1e-9)
+
+    assert report.outcome == outcome
+    assert names(report) == differences
+
+
+@pytest.mark.parametrize("tolerance", [-1e-9, math.nan, math.inf])
+def test_tolerance_that_is_not_a_finite_non_negative_number_raises(
+    published: PublishedProduct, policy: Path, tolerance: float
+) -> None:
+    with pytest.raises(VerieltError, match="accept_tolerance"):
+        replay(published, policy, accept_tolerance=tolerance)
