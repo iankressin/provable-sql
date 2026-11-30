@@ -92,6 +92,8 @@ class Env:
     grouped: frozenset[Varies] = frozenset()
     mixed_units_allowed: bool = False
     links: tuple[Link, ...] = ()
+    # Aliases that read a contract input, not a CTE or subquery.
+    inputs: frozenset[str] = frozenset()
 
     def resolve(self, column: exp.Column) -> tuple[str, str] | None:
         name, table = column.name, column.table
@@ -140,17 +142,24 @@ class Env:
             return equated.get(one, one) == equated.get(other, other)
         return one == other
 
-    def unrelated(self, one: Unit, other: Unit, reads: Set[str]) -> bool:
-        """Whether two unit columns of two sources in scope meet in no condition at all."""
-        if not (isinstance(one, Varies) and isinstance(other, Varies)):
+    def unrelated(self, amount: Unit, rate: Unit, reads: Set[str]) -> bool:
+        """Whether no condition ties the rate's unit column to the amount's source at all."""
+        if not (isinstance(amount, Varies) and isinstance(rate, Varies)):
             return False
-        visible = all(unit.column in self.sources.get(unit.alias, {}) for unit in (one, other))
-        # A condition that reads both may tie them in a form equated does not know, and one
-        # source's columns may have been tied in the scope that made it, so neither counts.
+        # A CTE or subquery may have tied its columns in a way that does not carry out of it,
+        # and a condition may tie the rate's unit through another source, as a join back on
+        # the amount's key does. Either may make the two equal, so only their absence counts.
+        visible = all(unit.column in self.sources.get(unit.alias, {}) for unit in (amount, rate))
         return (
             visible
-            and one.alias != other.alias
-            and not any(link.holds(reads) and {one, other} <= link.columns for link in self.links)
+            and amount.alias != rate.alias
+            and {amount.alias, rate.alias} <= self.inputs
+            and not any(
+                link.holds(reads)
+                and rate in link.columns
+                and any(unit.alias != rate.alias for unit in link.columns)
+                for link in self.links
+            )
         )
 
     def mixes_units(self, unit: Unit) -> bool:
@@ -180,6 +189,7 @@ def build_env(
     links: Iterable[Link],
     group_by: Iterable[exp.Expr],
     mixed_units_allowed: bool,
+    inputs: frozenset[str],
 ) -> Env:
     where_terms = list(where_terms)
     visible = Env(sources)
@@ -198,7 +208,7 @@ def build_env(
     )
     conditions = [(term, ()) for term in where_terms] + list(join_terms)
     every = [*links, *(_link(visible, term, needs) for term, needs in conditions)]
-    return Env(narrowed, grouped, mixed_units_allowed, tuple(every))
+    return Env(narrowed, grouped, mixed_units_allowed, tuple(every), inputs)
 
 
 def aggregate_argument(aggregate: exp.Expr) -> exp.Expr:
@@ -288,7 +298,10 @@ def _multiply(node: exp.Mul, env: Env) -> tuple[ColumnMeta, list[SemanticViolati
     if _is_literal(node.left):
         return ColumnMeta(UNKNOWN, right.additivity), found
     pairs = ((left, right), (right, left))
-    reads = env.aliases(node)
+    # An outer join's condition holds on the product's rows only when a NULL in the padded
+    # source makes the product NULL. That is sure only for a source of the amount or rate
+    # column itself, not for a column read in a CASE condition or a COALESCE.
+    reads = _source(node.left, env) | _source(node.right, env)
     for amount, rate in pairs:
         if rate.converts is not None and env.same_unit(amount.unit, rate.converts.source, reads):
             return ColumnMeta(rate.converts.to, amount.additivity), found
@@ -304,6 +317,14 @@ def _multiply(node: exp.Mul, env: Env) -> tuple[ColumnMeta, list[SemanticViolati
             found.append(finding(UNIT_MISMATCH, message, node))
             break
     return OPAQUE, found
+
+
+def _source(node: exp.Expr, env: Env) -> set[str]:
+    while isinstance(node, exp.Paren | exp.Alias | exp.Cast):
+        node = node.this
+    if isinstance(node, exp.Column) and (found := env.resolve(node)):
+        return {found[0]}
+    return set()
 
 
 def _divide(node: exp.Div, env: Env) -> tuple[ColumnMeta, list[SemanticViolation]]:

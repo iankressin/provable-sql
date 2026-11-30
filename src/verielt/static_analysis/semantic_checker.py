@@ -116,6 +116,9 @@ class Context:
                 [*_using_links(view, sources), *_carried_links(sources)],
                 view.group_by,
                 self.contract.transformation.allow_mixed_units,
+                frozenset(
+                    alias for alias, source in view.sources.items() if not isinstance(source, Scope)
+                ),
             )
             repeated = _repeated(view, sources, env)
             shape = _scope_shape(view, sources, env, repeated)
