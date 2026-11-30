@@ -44,7 +44,7 @@ FENCE = "```"
 # reviews, so a branch that could change those could tell its own reviewer what to say.
 FORBIDDEN_PATH = re.compile(
     r"^\.github/|(^|/)\.git(attributes|modules|ignore)?$|^\.git/"
-    r"|(^|/)(CLAUDE(\.local)?\.md|AGENTS\.md|\.mcp\.json|\.claude\.json)$|(^|/)\.claude/"
+    r"|(^|/)(CLAUDE(\.local)?\.md|AGENTS\.md|\.mcp\.json|\.claude\.json)$|(^|/)\.claude(/|$)"
 )
 DIFF_HEADER = re.compile(
     r'^diff --git (?:"a/((?:[^"\\]|\\.)*)"|a/(\S+)) (?:"b/((?:[^"\\]|\\.)*)"|b/(\S+))$'

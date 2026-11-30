@@ -48,6 +48,7 @@ def test_a_change_to_a_protected_file_fails_and_a_new_eval_case_does_not(
         repo,
         {
             ".claude/settings.json": "{}\n",
+            "src/.claude": "a link or a file with the folder's name\n",
             ".github/workflows/ci.yml": None,
             ".github/workflows/deploy.yml": "name: Deploy\n",
             "CLAUDE.md": None,
@@ -71,6 +72,7 @@ def test_a_change_to_a_protected_file_fails_and_a_new_eval_case_does_not(
         "M evals/suites/shop/cases/fanout.yaml",
         "A evals/suites/shop/conftest.py",
         "A pytest.ini",
+        "A src/.claude",
     ]
     assert protected_files.main(["--base", "main"]) == 1
     assert protected_files.main(["--base", "main", "--approved"]) == 0

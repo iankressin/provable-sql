@@ -19,7 +19,9 @@ import subprocess
 import sys
 
 # An entry that ends in a slash covers everything under that folder. Any other names one file.
-PROTECTED = (".github/", ".claude/", "evals/", "tools/", "uv.lock")
+PROTECTED = (".github/", "evals/", "tools/", "uv.lock")
+# Protected as any part of a path: a folder of agent settings, or a link that stands in for one.
+PROTECTED_PART = ".claude"
 # Protected in any folder. Each sets what ruff, mypy or pytest checks, runs before any test, or is
 # read by an agent as its instructions: a conftest.py can skip or change every test near it, the
 # customize modules run at startup, and a CLAUDE.md speaks to the review run as well as the build.
@@ -56,7 +58,8 @@ LABEL = "protected-ok"
 
 
 def needs_owner(status: str, path: str) -> bool:
-    if path.rpartition("/")[2] in PROTECTED_NAMES or path.endswith(PROTECTED_SUFFIX):
+    parts = path.split("/")
+    if parts[-1] in PROTECTED_NAMES or path.endswith(PROTECTED_SUFFIX) or PROTECTED_PART in parts:
         return True
     listed = any(
         path.startswith(entry) if entry.endswith("/") else path == entry for entry in PROTECTED

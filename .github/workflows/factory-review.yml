@@ -163,10 +163,10 @@ jobs:
       # branch did to them.
       - name: Take the agent's instructions from the default branch
         env:
-          NAMES: (^|/)(CLAUDE(\.local)?\.md|AGENTS\.md|\.mcp\.json|\.claude\.json)$|(^|/)\.claude/
+          NAMES: (^|/)(CLAUDE(\.local)?\.md|AGENTS\.md|\.mcp\.json|\.claude\.json)$|(^|/)\.claude(/|$)
         run: |
           git ls-files -z | grep -zE "$NAMES" | xargs -0 -r rm -f
-          find . -path ./.git -prune -o -path ./.venv -prune -o -type d -name .claude -print0 | xargs -0 -r rm -rf
+          find . -path ./.git -prune -o -path ./.venv -prune -o -name .claude -print0 | xargs -0 -r rm -rf
           git ls-tree -r -z --name-only "origin/$BASE" | grep -zE "$NAMES" | xargs -0 -r git checkout "origin/$BASE" --
 
       - name: Read the prompt
