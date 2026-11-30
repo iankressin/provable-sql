@@ -327,7 +327,12 @@ def test_freshness_allows_max_age_hours_and_5_minutes_of_clock_skew(
 
 
 @pytest.mark.parametrize(
-    "contents", [pytest.param("{not json", id="not JSON"), pytest.param("{}", id="no fields")]
+    "contents",
+    [
+        pytest.param("{not json", id="not JSON"),
+        pytest.param("{}", id="no fields"),
+        pytest.param("[" * 100_000, id="nested too deeply"),
+    ],
 )
 def test_malformed_evidence_gives_malformed_evidence_and_skips_every_later_check(
     published_copy: PublishedProduct, policy: Path, contents: str

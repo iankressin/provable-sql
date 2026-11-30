@@ -20,7 +20,7 @@ import pytest
 from conftest import BAD_PRODUCT_NAMES
 from pydantic import ValidationError
 
-from verielt.errors import KeyFileError, VerieltError
+from verielt.errors import KeyFileError, MalformedEvidence, VerieltError
 from verielt.evidence import (
     EvidenceBundle,
     EvidencePayload,
@@ -661,6 +661,14 @@ def test_evidence_round_trips_through_a_file(
     assert raw["runtime_invariants"][0]["rhs"] is None
     assert loaded == bundle
     assert verify_bundle_signature(loaded, load_public_key(keys.public_path), raw)
+
+
+def test_evidence_nested_too_deeply_to_parse_raises_malformed_evidence(tmp_path: Path) -> None:
+    path = tmp_path / "mart_daily_revenue.evidence.json"
+    path.write_text("[" * 100_000, encoding="utf-8")
+
+    with pytest.raises(MalformedEvidence, match="recursion"):
+        load_evidence(path)
 
 
 @pytest.mark.parametrize("name", BAD_PRODUCT_NAMES)
