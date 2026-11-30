@@ -1071,9 +1071,9 @@ none fail.
 | Signature is valid under that policy key | `SIGNATURE_INVALID` |
 | `payload.product.name` equals `product_name` | `WRONG_PRODUCT` |
 | `artifacts.contract_sha256` is in `approved_contract_sha256` | `CONTRACT_NOT_APPROVED` |
-| The data file, and the sidecar when required or named in the evidence, can be read | `DATA_UNREADABLE` |
+| The data file and the sidecar can each be read and fingerprinted | `DATA_UNREADABLE` |
 | Recomputed output fingerprint equals the signed one | `OUTPUT_DIGEST_MISMATCH` |
-| Provenance sidecar fingerprint matches, when the sidecar is present or required | `PROVENANCE_DIGEST_MISMATCH` |
+| Recomputed sidecar fingerprint equals the signed one | `PROVENANCE_DIGEST_MISMATCH` |
 | Static checks passed (if required) | `STATIC_CHECKS_FAILED` |
 | Fuzz checks passed (if required) | `FUZZ_CHECKS_FAILED` |
 | All input checks passed | `INPUT_CHECK_FAILED` |
@@ -1082,60 +1082,86 @@ none fail.
 | Provenance mode is `tuple_level` (if required) | `PROVENANCE_NOT_TUPLE_LEVEL` |
 | Evidence is at most `max_age_hours` old and no more than 5 minutes in the future | `EVIDENCE_TOO_OLD` or `EVIDENCE_FROM_FUTURE` |
 
+A check marked "(if required)" that the policy does not require is left out of
+the report, not listed as passed. Every evidence file names a sidecar, so the
+verifier always reads it. It looks for the sidecar beside the data file, as
+`<stem>.provenance.parquet`, and does not use `artifacts.provenance.path` or
+compare the data file's name with `artifacts.output.path`. It compares
+fingerprints, not row counts. Both freshness bounds include their limit:
+evidence exactly `max_age_hours` old passes.
+
 **`replay(contract_path, evidence_path, policy_path, input_overrides=None, sql_path=None, run_fuzzer=False, accept_tolerance=None) -> ReplayReport`.**
 
 1.  Verify the evidence signature, product and contract approval exactly as
     `verify` does.
-2.  Load the contract; its fingerprint must equal the evidence's. The SQL's raw
-    fingerprint must equal the evidence's.
+2.  Load the contract. Its fingerprint and the SQL's raw fingerprint must equal
+    the evidence's.
 3.  Read the inputs (paths from the contract, or `--input name=path`
     overrides). Each input fingerprint must equal the evidence's.
 4.  Re-run the static checks, the input checks, the SQL, the invariants and the
     provenance query exactly as `run` does, but write nothing to any publish
-    folder. With `--fuzz`, re-run the fuzzer with the recorded seed.
-5.  Compare the output and provenance fingerprints and each check result with
-    the evidence.
+    folder. With `--fuzz`, re-run the fuzzer with the recorded seed, case count
+    and shrink cap.
+5.  Compare the output and provenance fingerprints, the static result and each
+    check result with the evidence.
 
-When the output fingerprints differ, replay joins the re-run output with the
-published one on grain and computes the largest relative difference over
-float cells, checking that every other cell is equal. The outcome is one of:
+When the output fingerprints differ, replay reads the published output beside
+the evidence file. If that file's fingerprint is the signed one, replay joins
+the two outputs on grain, checks that every non-float cell is equal and
+computes the relative differences of the float cells. A published file that
+does not match the signed fingerprint, differing columns, a missing row or a
+grain shared by two rows is a difference that no tolerance accepts. The outcome
+is one of:
 
 *   `rejected`: the signature, product or contract-approval check failed;
     nothing ran.
 *   `reproduced`: fingerprints and check results match exactly.
-*   `reproduced_within_tolerance`: only when `accept_tolerance` is set, the
-    non-float cells are equal and the largest relative float difference is at
-    most `accept_tolerance`.
-*   `not_reproduced`: anything else, naming the first difference and, when
-    the outputs differ only in floats, the largest relative difference, so the
-    consumer can see whether opting in would help.
+*   `reproduced_within_tolerance`: only when `accept_tolerance` is set, every
+    difference is between two finite floats and the largest relative difference
+    is at most `accept_tolerance`.
+*   `not_reproduced`: anything else. The report lists every difference and,
+    when all of them are between finite floats, the largest relative
+    difference, so the consumer can see whether opting in would help.
 *   `inconclusive`: the DuckDB version differs from the evidence, or the
     Hypothesis version differs when replay re-runs the fuzzer. The comparison
     still runs and is shown.
 
 Exit 0 for `reproduced` and `reproduced_within_tolerance`, 1 otherwise. Without
-`--accept-tolerance`, only an exact match passes. The report also shows the
-recorded git commit and dirty flag, if any, so the consumer can find the SQL in
-history.
+`--accept-tolerance`, only an exact match passes. The report also shows both
+versions and the recorded git commit and dirty flag, if any, so the consumer
+can find the SQL in history. A `rejected` report has neither. Evidence that
+cannot be read or parsed raises `MalformedEvidence`; it is not `rejected`.
 
-**`trace_output_row(published_dir, product_name, grain_filter, raw_input_paths=None, run_id=None) -> TraceResult`.**
-Resolves `CURRENT` unless `run_id` is given, finds the output row matching
-`grain_filter`, and reads its `_prov_*` lists from the sidecar. With raw input
-paths, it returns the matching raw rows (at most 100 per input by default,
-plus the total count). Before showing raw rows it fingerprints each raw file
-and compares the result with the evidence. On a mismatch it still shows the
-rows, marked as coming from a file that changed after the run.
+**`trace_output_row(published_dir, product_name, grain_filter, raw_input_paths=None, run_id=None, max_raw_rows=100, contract_path=None) -> TraceResult`.**
+Resolves `CURRENT` unless `run_id` is given. Before tracing, it fingerprints
+the run's output and sidecar and compares them with the evidence; on a mismatch
+it raises `TraceError`, which points to `verielt verify`. It checks no
+signature, so a consumer who does not trust the data runs `verify` first. It
+then finds the output row matching `grain_filter` and reads its `_prov_*` lists
+from the sidecar. Without `contract_path`, the result holds only that row and
+the source IDs. With it, the contract's fingerprint must equal the evidence's
+`contract_sha256`, each input's grain comes from the contract, and each raw
+file is the contract's input path unless `raw_input_paths` names another. The
+result then holds the matching raw rows, ordered by source ID (at most
+`max_raw_rows` per input, 100 by default), and the total count.
+`raw_input_paths` without a contract raises `TraceError`. Each raw file is
+fingerprinted and compared with the evidence. On a mismatch the rows are still
+returned, and the input is listed as changed since the run.
 
 **`render_card(target, policy_path, out_path, evidence_path=None, now=None)`.**
 Runs `verify_dataset` on the same target and writes one HTML file with inline
-CSS and no scripts. It shows: the verification result and the time it ran;
-each invariant's description, left side, right side, difference and
-tolerance; input row counts and fingerprints; input check, static check and
-fuzz summaries; the signing key ID; the SHA-256 of the evidence file; the git
-commit and dirty flag, when recorded; and the `verielt verify` command that
-re-checks the data. A fixed line states that the
+CSS and no scripts. It shows: the product name, version and verification
+result, with any failed checks; the time it ran and the run ID; each runtime
+invariant's description, left side, right side, difference, tolerance and
+result; input row counts and fingerprints; the input checks, in their own
+table; static and fuzz summaries; the signing key ID; the SHA-256 of the
+evidence file; the git commit and dirty flag, when recorded; and the
+`verielt verify` command that re-checks the data. A fixed line states that the
 page is a summary of signed evidence and is not proof on its own, since anyone
-can edit an HTML file. `report` therefore takes the data as well as the
+can edit an HTML file. A check that records `observed` and `expected` instead
+of two sides shows them in the side columns, and a missing value shows as a
+dash. When the evidence cannot be read, the page shows only the unverified
+badge and the failed checks. `report` therefore takes the data as well as the
 evidence; `first-draft.md`'s `report` took only the evidence and could not
 check the data's fingerprint.
 
@@ -1580,7 +1606,9 @@ Q14. WP-2 found 500 enough, and Q14 gives the numbers.
 `runtime.attestation`, `runtime.hashing`, `runtime.layout`; (3)
 `static_analysis`, `verification`, `runtime.provenance`; (4)
 `runtime.wap_runner`; (5) `consumer`; (6) `cli` and the package root. A
-subpackage `__init__.py` re-exports only from layers 1–3, and no module inside
+subpackage `__init__.py` re-exports only from layers 1–3, except
+`consumer/__init__.py`, which re-exports the four functions of its own modules
+(#31); no module inside
 the package imports from the root `verielt` namespace, so no import cycle can
 form. The root `__init__.py` imports the whole public API, so importing any
 submodule also loads the rest of the package; that costs load time, not
@@ -1682,9 +1710,10 @@ the "Fail closed" rule requires.
 *   **Type / Scope**: Error types.
 *   **Proposed Changes**: `VerieltError(Exception)` and its subclasses
     `ContractError`, `PolicyError`, `MalformedEvidence`, `KeyFileError` (a key
-    file that is missing, unreadable, not Ed25519, or would be overwritten)
-    and `TraceError` (see #34). Library functions raise only these for
-    problems in the user's files or arguments; any other exception is a bug.
+    file that is missing, unreadable, not Ed25519, would be overwritten or
+    cannot be written) and `TraceError` (see #34). Library functions raise only
+    these for problems in the user's files or arguments; any other exception is
+    a bug.
 
 #### 8. `./src/verielt/evidence.py` (Create)
 
@@ -1731,7 +1760,8 @@ the "Fail closed" rule requires.
     *   `load_evidence(path) -> tuple[EvidenceBundle, dict]` returns the
         validated bundle and the raw `payload` dict. It raises
         `MalformedEvidence` on a missing file or any parse or schema error,
-        including an unknown `schema_version`.
+        including an unknown `schema_version` and JSON nested too deeply to
+        parse.
 
 #### 9. `./src/verielt/contracts/__init__.py` (Create)
 
@@ -1819,7 +1849,8 @@ the "Fail closed" rule requires.
     every invariant ID in the contract. It writes `public_key_path` relative
     to the policy file's folder and refuses to overwrite an existing file. It
     raises `PolicyError` when `product` differs from the contract's
-    `metadata.name`, since that policy would reject every run.
+    `metadata.name`, since that policy would reject every run. An `OSError`
+    from creating the folder or writing the file becomes `PolicyError`.
     Failures raise `ContractError`, `PolicyError` or `KeyFileError` with the
     file path and the field path in the message.
 
@@ -2145,7 +2176,8 @@ the "Fail closed" rule requires.
 *   **Proposed Changes**:
     `generate_keypair(out_dir) -> KeyInfo(key_id, private_path, public_path)`
     refuses to overwrite (`KeyFileError`) and writes the private key with
-    mode 0600.
+    mode 0600. An `OSError` from creating the folder or writing a key becomes
+    `KeyFileError`.
     `load_private_key`, `load_public_key`,
     `key_id_for(public_key) -> str` (SHA-256 of the raw bytes).
     `sign_payload(payload, private_key) -> EvidenceBundle`.
@@ -2200,8 +2232,12 @@ the "Fail closed" rule requires.
     Step 1 loads the contract, the SQL and the private key and takes the
     timestamp before any check runs; a problem there, such as a `now`
     without a time zone, raises `VerieltError`, and nothing is written.
-    `read_inputs(loaded) -> tuple[dict[str, pa.Table], dict[str, InputArtifact]]`
-    performs step 3's reads and fingerprints.
+    An `OSError` from building the product folder or the staging folder
+    becomes a `VerieltError` that names the product folder.
+    `read_inputs(loaded, paths=None) -> tuple[dict[str, pa.Table], dict[str, InputArtifact]]`
+    performs step 3's reads and fingerprints. `paths` names a file to read in
+    place of the contract's path, by input name; an unknown name raises
+    `VerieltError`.
     `audit(loaded, input_tables: Mapping[str, pa.Table], out_dir: Path) -> AuditOutcome(stage, input_checks, invariants, output: OutputArtifact | None, provenance: ProvenanceResult | None, sidecar: ProvenanceArtifact | None)`
     performs steps 4 and 5 of Layer 3c on its own connection (`connect`,
     `load_tables`, `lock_down`) and writes `<product>.parquet` and
@@ -2252,9 +2288,18 @@ the "Fail closed" rule requires.
 
 *   **Type / Scope**: Consumer verification.
 *   **Proposed Changes**:
-    `verify_dataset(target, policy_path, evidence_path=None, now=None) -> VerificationReport(verified, product, run_id, evidence: EvidenceBundle | None, items: list[CheckItem(name, reason_code, passed, detail)])`
+    `verify_dataset(target, policy_path, evidence_path=None, now=None) -> VerificationReport(product, run_id, evidence: EvidenceBundle | None, items: list[CheckItem(name, reason_code, detail)])`
     runs the checks in the Layer 4 table, in that order, and never raises for
-    a problem in the target's files. `CheckItem.name` is one of
+    a problem in the target's files. It does raise `VerieltError`, or its
+    subclasses, for a bad policy, a data file without `evidence_path` or a
+    `now` without a time zone. `CheckItem.passed` is a property, true when
+    `reason_code` is `None`; a passed item has no code, since
+    `required_invariants` has two. `VerificationReport.verified` is a property:
+    the list is not empty and every item passed. `product` and `run_id` come
+    from the evidence's payload and are `None` when it does not load. Names
+    repeat: `data` gives one item for the data file and one for the sidecar,
+    and `required_invariants` one per required ID, so none when no ID is
+    required. `CheckItem.name` is one of
     `current_run`, `evidence`, `key`, `signature`, `product`, `contract`,
     `data`, `output_digest`, `provenance_digest`, `static_checks`,
     `fuzz_checks`, `input_checks`, `invariants`, `required_invariants`,
@@ -2266,54 +2311,85 @@ the "Fail closed" rule requires.
     check runs even after a signature failure, so the report lists every
     problem, and `verified` is false if any item fails. `fuzz_checks: null`
     fails `FUZZ_CHECKS_FAILED` only when the policy requires fuzz checks.
-    `check_signature(bundle, raw_payload, policy) -> list[CheckItem]` and
-    `check_product_and_contract(payload, policy) -> list[CheckItem]` are
-    public, so `replay` reuses them.
+    `check_signature(bundle, raw_payload, policy: LoadedPolicy) -> list[CheckItem]`
+    and
+    `check_product_and_contract(payload: EvidencePayload, policy: LoadedPolicy) -> list[CheckItem]`
+    are public, so `replay` reuses them.
 
 #### 33. `./src/verielt/consumer/replay.py` (Create)
 
 *   **Type / Scope**: Consumer re-run.
 *   **Proposed Changes**:
-    `replay(contract_path, evidence_path, policy_path, input_overrides=None, sql_path=None, run_fuzzer=False, accept_tolerance=None, now=None) -> ReplayReport(outcome, exit_code, differences, max_float_rel_diff, versions)`
-    per Layer 4. It reuses `check_signature` and `check_product_and_contract`
-    from `verifier.py` and `audit` from `wap_runner.py`, and writes nothing
-    outside a temporary folder. Rules the Layer 4 text leaves open:
+    `replay(contract_path, evidence_path, policy_path, input_overrides=None, sql_path=None, run_fuzzer=False, accept_tolerance=None) -> ReplayReport(outcome, differences, max_float_rel_diff, versions, notes, git_commit, git_dirty)`
+    per Layer 4. `differences` is a list of
+    `Difference(name, detail, float_rel_diff)`; `versions` is a
+    `dict[str, VersionPair(recorded, local)]` with `duckdb`, plus `hypothesis`
+    when the fuzzer ran; `notes` holds the skipped-fuzz message and the reason
+    for `inconclusive`; `exit_code` is a property of `outcome`. `name` is the
+    evidence field, such as `artifacts.inputs.<name>`, `artifacts.output`,
+    `static_checks`, `fuzz_checks.<field>` or
+    `runtime_invariants.<id>.<field>`; for `rejected` it is the verifier's
+    check name. No step reads the clock, so there is no `now`. It reuses
+    `check_signature` and `check_product_and_contract` from `verifier.py` and
+    `audit` from `wap_runner.py`, and writes nothing outside a temporary
+    folder. It raises `MalformedEvidence` for malformed evidence, and
+    `VerieltError` or a subclass for a bad policy or contract, an unreadable
+    input, an unknown `input_overrides` name or an `accept_tolerance` that is
+    not finite and at least 0. Rules the Layer 4 text leaves open:
     *   **Order.** A failed signature, product or contract-approval check
-        gives `rejected` (exit 1) before any SQL runs. A contract, SQL or
-        input fingerprint that differs from the evidence gives
-        `not_reproduced`, naming it, also before any SQL runs. Otherwise the
-        audit runs. If the DuckDB version differs from the evidence, or the
-        Hypothesis version differs and `run_fuzzer` is set, the outcome is
-        `inconclusive`, with the comparison still shown. Otherwise the
-        comparison decides between `reproduced`,
-        `reproduced_within_tolerance` and `not_reproduced`.
-    *   **Comparison.** Output and provenance fingerprints, then each check
-        result by ID. `passed` must match exactly. `lhs`, `rhs` and
-        `observed` must match exactly or, for floats when `accept_tolerance`
-        is set, within it. `delta` is not compared, since it follows from
-        `lhs` and `rhs`. The relative difference of two floats is 0 when they
-        are equal, else `|a − b| / max(|a|, |b|)`.
+        gives `rejected` (exit 1) before any SQL runs. Then the contract and
+        raw SQL fingerprints are compared, and both are listed if both differ.
+        Only if they match are the inputs read, and every input whose
+        fingerprint differs is listed. Either gives `not_reproduced`, before
+        any SQL runs and whatever the versions. Otherwise the audit runs. If
+        the DuckDB version differs from the evidence, or the Hypothesis
+        version differs when the fuzzer ran, the outcome is `inconclusive`,
+        with the comparison still shown. Otherwise the comparison decides
+        between `reproduced`, `reproduced_within_tolerance` and
+        `not_reproduced`.
+    *   **Comparison.** In this order: output fingerprint, provenance
+        fingerprint, static checks (`passed` and the set of violated rule
+        IDs, so new message wording is no difference), fuzz counts, then
+        input checks and invariants by ID. A check present in only one run is
+        a difference. `passed` must match exactly. `lhs`, `rhs` and `observed`
+        must match exactly or, for floats when `accept_tolerance` is set,
+        within it. `delta` is not compared, since it follows from `lhs` and
+        `rhs`. The relative difference of two floats is 0 when they are equal,
+        else `|a − b| / max(|a|, |b|)`. `max_float_rel_diff` is the largest
+        over output cells and check values, set only when every difference is
+        between two finite floats.
     *   **Published output.** When output fingerprints differ, replay reads
         the published file from the evidence file's folder, at
-        `artifacts.output.path`, and joins it with the re-run output on
-        grain.
-    *   **Fuzz.** With `run_fuzzer`, the fuzzer runs with the recorded `seed`
-        and `num_cases`, and `passed`, `examples_run`, `discarded` and
-        `shrink_runs` are compared. If the evidence has `fuzz_checks: null`,
-        the report says so and skips the fuzz comparison.
+        `artifacts.output.path`. It checks that file's fingerprint against the
+        signed one before it joins the two outputs on grain, so a swapped file
+        cannot pass within tolerance.
+    *   **Fuzz.** With `run_fuzzer`, the fuzzer runs with the recorded `seed`,
+        `num_cases` and `max_shrink_runs`, and `passed`, `examples_run`,
+        `discarded` and `shrink_runs` are compared. If the evidence has
+        `fuzz_checks: null`, the report says so and skips the fuzz comparison.
 
 #### 34. `./src/verielt/consumer/tracer.py` (Create)
 
 *   **Type / Scope**: Provenance drill-down.
 *   **Proposed Changes**:
-    `trace_output_row(published_dir, product_name, grain_filter: Mapping[str, str], raw_input_paths: Mapping[str, Path] | None = None, run_id: str | None = None, max_raw_rows: int = 100) -> TraceResult(output_row, source_ids: dict[str, list[str]], raw_rows: dict[str, list[dict]], raw_totals: dict[str, int], changed_inputs: list[str])`
-    per Layer 4. `grain_filter` must name every output grain column; its
-    values are cast to the grain columns' types before matching, so
-    `"2026-10-01"` matches a DATE. It raises `TraceError` when a grain column
-    is missing from the filter, a value cannot be cast, no output row
-    matches, or the run's provenance is `table_level_fallback` (the message
-    gives the fallback reason). Raw rows are found by computing
-    `source_row_id` (#27) over the raw file.
+    `trace_output_row(published_dir, product_name, grain_filter: Mapping[str, str], raw_input_paths: Mapping[str, Path] | None = None, run_id: str | None = None, max_raw_rows: int = 100, contract_path: Path | None = None) -> TraceResult(output_row, source_ids: dict[str, list[str]], raw_rows: dict[str, list[dict]], raw_totals: dict[str, int], changed_inputs: list[str])`
+    per Layer 4. The last three are empty without `contract_path`.
+    `grain_filter` must name every output grain column and no other. Each value
+    is cast to its column's type and must cast exactly:
+    `CAST(CAST(value AS T) AS VARCHAR)` equals the value. So `"2026-10-01"`
+    matches a DATE, while `"1.5"` for a whole number or a time for a DATE
+    raises. It raises `TraceError` when the filter or a value breaks these
+    rules; when no output row, or no sidecar row, matches; when the run's
+    provenance is `table_level_fallback` (the message gives the reason); when
+    the contract is not the run's; when `raw_input_paths` comes without a
+    contract or names an unknown input; when the output or sidecar differs from
+    the evidence; when the evidence, output, sidecar or a raw file cannot be
+    read; when a raw file lacks a grain column; and when `run_id` names no run.
+    A bad product name or `CURRENT` raises `VerieltError` from `layout` (#29),
+    and a bad contract file `ContractError`. Raw rows are found by computing
+    `source_row_id` (#27) over the raw file. A nanosecond timestamp column
+    comes back as text in `output_row` and `raw_rows`; any other value that
+    Python cannot hold raises `TraceError`.
 
 #### 35. `./src/verielt/consumer/reporter.py` (Create)
 
@@ -2322,7 +2398,9 @@ the "Fail closed" rule requires.
     `render_card(target, policy_path, out_path, evidence_path=None, now=None) -> VerificationReport`
     runs `verify_dataset` and renders the template from `report.evidence`;
     when that is `None`, the card shows only the unverified badge and the
-    failures. The Jinja environment is
+    failures. It replaces `out_path`, creating its folder, and raises
+    `VerieltError` when it cannot write it or `now` has no time zone. A lone
+    surrogate in evidence text is written as `?`. The Jinja environment is
     `Environment(loader=PackageLoader("verielt", "templates"), autoescape=True)`:
     `select_autoescape()` would not escape a `.html.j2` file, and contract
     descriptions are untrusted free text. It writes one file.
@@ -2331,13 +2409,17 @@ the "Fail closed" rule requires.
 
 *   **Type / Scope**: Jinja2 template.
 *   **Proposed Changes**: One HTML page with inline CSS, no scripts and no
-    external URLs. Sections: the verified or unverified badge with any failed
-    reason codes; the "summary, not proof" line and the `verielt verify`
-    command; the invariants table (description, left side, right side,
-    difference, tolerance, result); the inputs table (name, rows, fingerprint,
-    input checks); static and fuzz summaries, including discarded cases and
-    shrink runs; the key ID; the evidence SHA-256; the git commit and dirty
-    flag, when recorded; the verification time.
+    external URLs. In order: the product name and version; the verified or
+    unverified badge; a table of failed checks with their reason codes; the
+    verification time and run ID; the "summary, not proof" line and the
+    `verielt verify` command; the invariants table, one row for each of
+    `runtime_invariants`, output checks and `provenance` included
+    (description, left side, right side, difference, tolerance, result); the
+    inputs table (name, rows, fingerprint); the input checks table (check,
+    result), apart from the inputs, since a `CheckResult` names no input;
+    static and fuzz summaries, including violations, discarded cases and shrink
+    runs; the key ID; the evidence SHA-256; the git commit and dirty flag, when
+    recorded.
 
 #### 37. `./src/verielt/cli.py` (Create)
 
