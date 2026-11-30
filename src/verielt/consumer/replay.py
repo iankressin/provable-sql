@@ -13,10 +13,9 @@ import pyarrow as pa
 from pydantic import BaseModel
 
 from verielt.consumer.verifier import check_product_and_contract, check_signature
-from verielt.contracts import LoadedContract, LoadedPolicy, load_contract, load_policy
+from verielt.contracts import LoadedPolicy, load_contract, load_policy
 from verielt.errors import VerieltError
 from verielt.evidence import (
-    Artifacts,
     EvidenceBundle,
     InputArtifact,
     OutputArtifact,
@@ -92,8 +91,19 @@ def replay(
     report = partial(ReplayReport, git_commit=env.git_commit, git_dirty=env.git_dirty)
     versions = {"duckdb": VersionPair(env.duckdb_version, duckdb.__version__)}
     loaded = load_contract(contract_path, sql_override=sql_path)
+    artifacts = payload.artifacts
+    # Before reading any input: a changed contract may name inputs that no longer exist.
+    changed = _fingerprint_differences(
+        {
+            "contract_sha256": loaded.fingerprint,
+            "sql_raw_sha256": hashlib.sha256(loaded.sql_bytes).hexdigest(),
+        },
+        {"contract_sha256": artifacts.contract_sha256, "sql_raw_sha256": artifacts.sql_raw_sha256},
+    )
+    if changed:
+        return report("not_reproduced", changed, versions=versions)
     tables, inputs = read_inputs(loaded, input_overrides)
-    changed = _fingerprint_differences(loaded, inputs, payload.artifacts)
+    changed = _fingerprint_differences(_input_digests(inputs), _input_digests(artifacts.inputs))
     if changed:
         return report("not_reproduced", changed, versions=versions)
 
@@ -109,7 +119,7 @@ def replay(
             loaded, loaded.sql_text, recorded.num_cases, recorded.seed, recorded.max_shrink_runs
         )
         fuzz_differences = _field_differences("fuzz_checks", rerun, recorded, _FUZZ_FIELDS)
-    signed = payload.artifacts.output
+    signed = artifacts.output
     published = Path(evidence_path).parent / signed.path
     grain = loaded.spec.output.grain or []
     with tempfile.TemporaryDirectory(prefix="verielt-replay-") as folder:
@@ -117,7 +127,7 @@ def replay(
         output = _output_differences(outcome, Path(folder), signed, published, grain)
     differences = [
         *output,
-        *_sidecar_differences(outcome.sidecar, payload.artifacts.provenance),
+        *_sidecar_differences(outcome.sidecar, artifacts.provenance),
         *static,
         *fuzz_differences,
         *_check_differences("input_checks", outcome.input_checks, payload.input_checks),
@@ -161,21 +171,8 @@ def _version_notes(versions: Mapping[str, VersionPair]) -> list[str]:
 
 
 def _fingerprint_differences(
-    loaded: LoadedContract, inputs: Mapping[str, InputArtifact], artifacts: Artifacts
+    replayed: Mapping[str, str], signed: Mapping[str, str]
 ) -> list[Difference]:
-    replayed = {
-        "contract_sha256": loaded.fingerprint,
-        "sql_raw_sha256": hashlib.sha256(loaded.sql_bytes).hexdigest(),
-        **{f"inputs.{name}": input.logical_digest_sha256 for name, input in inputs.items()},
-    }
-    signed = {
-        "contract_sha256": artifacts.contract_sha256,
-        "sql_raw_sha256": artifacts.sql_raw_sha256,
-        **{
-            f"inputs.{name}": input.logical_digest_sha256
-            for name, input in artifacts.inputs.items()
-        },
-    }
     return [
         Difference(
             f"artifacts.{key}",
@@ -184,6 +181,10 @@ def _fingerprint_differences(
         for key in dict.fromkeys([*signed, *replayed])
         if replayed.get(key) != signed.get(key)
     ]
+
+
+def _input_digests(inputs: Mapping[str, InputArtifact]) -> dict[str, str]:
+    return {f"inputs.{name}": input.logical_digest_sha256 for name, input in inputs.items()}
 
 
 def _output_differences(

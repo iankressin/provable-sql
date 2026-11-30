@@ -177,6 +177,23 @@ def change_contract(product: PublishedProduct) -> dict[str, Any]:
     return {}
 
 
+def change_contract_and_move_an_input(product: PublishedProduct) -> dict[str, Any]:
+    """A stale contract copy whose input path no longer exists."""
+    change_contract(product)
+    edit_yaml(product.contract_path, setting("./data/raw/gone.parquet", "inputs", "orders", "path"))
+    return {}
+
+
+def change_contract_and_override_an_input_it_lacks(product: PublishedProduct) -> dict[str, Any]:
+    change_contract(product)
+    return {"input_overrides": {"customers": product.root / "customers.parquet"}}
+
+
+def change_sql_and_delete_an_input(product: PublishedProduct) -> dict[str, Any]:
+    (product.example_dir / "data" / "raw" / "orders.parquet").unlink()
+    return change_sql(product)
+
+
 def change_input_override(product: PublishedProduct) -> dict[str, Any]:
     orders = product.root / "orders_elsewhere.parquet"
     shutil.copy(product.example_dir / "data" / "raw" / "orders.parquet", orders)
@@ -191,6 +208,19 @@ def change_input_override(product: PublishedProduct) -> dict[str, Any]:
         pytest.param(change_sql, "artifacts.sql_raw_sha256", id="SQL"),
         pytest.param(change_contract, "artifacts.contract_sha256", id="contract"),
         pytest.param(change_input_override, "artifacts.inputs.orders", id="input override"),
+        pytest.param(
+            change_contract_and_move_an_input,
+            "artifacts.contract_sha256",
+            id="contract, input path gone",
+        ),
+        pytest.param(
+            change_contract_and_override_an_input_it_lacks,
+            "artifacts.contract_sha256",
+            id="contract, override for an unknown input",
+        ),
+        pytest.param(
+            change_sql_and_delete_an_input, "artifacts.sql_raw_sha256", id="SQL, input deleted"
+        ),
     ],
 )
 @pytest.mark.usefixtures("no_sql")
