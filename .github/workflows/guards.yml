@@ -1,0 +1,135 @@
+# Two guards on every pull request: tools/protected_files.py and tools/new_tests.py. Each script comes from
+# the default branch, not from the pull request, so a branch cannot pass by editing its own guard. The owner
+# waives a guard by adding its label, and a label change runs both again. So does `edited`, which fires when
+# a pull request moves to another base branch: a result measured against the old base says nothing about
+# the new one.
+# workflow_dispatch is here for the factory, as in ci.yml: a branch pushed with GITHUB_TOKEN starts no
+# pull_request run, so the run that pushed it starts this one by hand.
+name: Guards
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: read
+
+env:
+  PYTHON_VERSION: "3.13"
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  # The base branch and the waiver labels of the pull request this commit belongs to. A run started by hand
+  # has no pull request in its event, so it looks for one from this repo whose head is this very commit: a
+  # fork's branch of the same name, or an older commit's labels, must not waive anything here. With no pull
+  # request, the base is the default branch and nothing is waived.
+  context:
+    name: Find the pull request
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      base: ${{ steps.pr.outputs.base }}
+      protected_ok: ${{ steps.pr.outputs.protected_ok }}
+      tests_ok: ${{ steps.pr.outputs.tests_ok }}
+    steps:
+      - name: Read the base branch and the labels
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          BRANCH: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+          DEFAULT: ${{ github.event.repository.default_branch }}
+        run: |
+          if [ -z "$NUMBER" ]; then
+            NUMBER=$(gh pr list --head "$BRANCH" --state open --json number,headRefOid,isCrossRepository \
+              --jq 'map(select(.isCrossRepository == false and .headRefOid == env.SHA))[0].number // empty')
+          fi
+          base=$DEFAULT
+          labels=""
+          if [ -n "$NUMBER" ]; then
+            base=$(gh pr view "$NUMBER" --json baseRefName --jq .baseRefName)
+            labels=$(gh pr view "$NUMBER" --json labels --jq '.labels[].name')
+          fi
+          protected_ok=false
+          tests_ok=false
+          if grep -qx protected-ok <<<"$labels"; then protected_ok=true; fi
+          if grep -qx tests-ok <<<"$labels"; then tests_ok=true; fi
+          {
+            echo "base=$base"
+            echo "protected_ok=$protected_ok"
+            echo "tests_ok=$tests_ok"
+          } >> "$GITHUB_OUTPUT"
+
+  protected-files:
+    name: Protected files
+    needs: context
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # The whole history, so git finds the commit where the branch left the base.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check for changes to protected files
+        env:
+          BASE: origin/${{ needs.context.outputs.base }}
+          TRUSTED: origin/${{ github.event.repository.default_branch }}
+          APPROVED: ${{ needs.context.outputs.protected_ok }}
+        run: |
+          # The fallback runs only until the guard first reaches the default branch. After that, no
+          # pull request can take the guard away without passing it.
+          guard="$RUNNER_TEMP/protected_files.py"
+          if git cat-file -e "$TRUSTED:tools/protected_files.py" 2>/dev/null; then
+            git show "$TRUSTED:tools/protected_files.py" > "$guard"
+          else
+            echo "$TRUSTED has no guard yet, so this run uses the branch's own"
+            cp tools/protected_files.py "$guard"
+          fi
+          args=(--base "$BASE")
+          if [ "$APPROVED" = true ]; then args+=(--approved); fi
+          python3 "$guard" "${args[@]}"
+
+  new-tests:
+    name: New tests
+    needs: context
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: true
+
+      - name: Install packages
+        run: uv sync --locked
+
+      - name: Run each new test on the base branch's code
+        env:
+          BASE: origin/${{ needs.context.outputs.base }}
+          TRUSTED: origin/${{ github.event.repository.default_branch }}
+          APPROVED: ${{ needs.context.outputs.tests_ok }}
+        run: |
+          # The fallback runs only until the guard first reaches the default branch. After that, no
+          # pull request can take the guard away without passing it.
+          guard="$RUNNER_TEMP/new_tests.py"
+          if git cat-file -e "$TRUSTED:tools/new_tests.py" 2>/dev/null; then
+            git show "$TRUSTED:tools/new_tests.py" > "$guard"
+          else
+            echo "$TRUSTED has no guard yet, so this run uses the branch's own"
+            cp tools/new_tests.py "$guard"
+          fi
+          args=(--base "$BASE")
+          if [ "$APPROVED" = true ]; then args+=(--approved); fi
+          uv run python "$guard" "${args[@]}"
