@@ -40,7 +40,7 @@ The model step holds one secret, its own credential, which the action needs. A h
 
 These checks catch a careless leak. They do not stop a model that sets out to leak: it can encode the token in a way no check lists. The defence against that is the token itself. Keep it for the factory alone, and revoke it when a run does something you cannot explain.
 
-In the build run, `publish` applies the patch and searches every changed file for the secret and its common encodings (base64, hex, URL). A hit, a binary file, a symlink, a mode change, or a change under `.github/`, `.gitattributes`, `.gitignore` or `.gitmodules` ends the run before any push, with a comment and `ready-for-human`. `GITHUB_TOKEN` cannot push a change to a workflow file in any case.
+In the build run, `publish` applies the patch and searches every changed file for the secret and its common encodings (base64, hex, URL). A hit, a binary file, a symlink, a mode change, or a change under `.github/`, `.gitattributes`, `.gitignore` or `.gitmodules` ends the run before any push, with a comment and `ready-for-human`. So does a change to a file an agent reads as instructions or settings: a `CLAUDE.md` or `AGENTS.md` in any folder, `.claude/` and `.mcp.json`. The review run works in the branch it reviews, so a branch that changed those could tell its own reviewer what to say. The review run also takes those files from the default branch before the model starts. `GITHUB_TOKEN` cannot push a change to a workflow file in any case.
 
 The repo is public, so its run logs and artifacts are too.
 

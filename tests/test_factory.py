@@ -450,6 +450,16 @@ HEADER = f"diff --git a/{RULE} b/{RULE}"
             CLEAN_PATCH.replace(RULE, "src/.gitattributes"),
             "a file the factory never changes: src/.gitattributes",
         ),
+        (CLEAN_PATCH.replace(RULE, "CLAUDE.md"), "a file the factory never changes: CLAUDE.md"),
+        (
+            CLEAN_PATCH.replace(RULE, "src/verielt/CLAUDE.md"),
+            "a file the factory never changes: src/verielt/CLAUDE.md",
+        ),
+        (
+            CLEAN_PATCH.replace(RULE, ".claude/settings.json"),
+            "a file the factory never changes: .claude/settings.json",
+        ),
+        (CLEAN_PATCH.replace(RULE, ".mcp.json"), "a file the factory never changes: .mcp.json"),
         (
             CLEAN_PATCH.replace(HEADER, 'diff --git "a/odd\\nname.sql" "b/odd\\nname.sql"'),
             "a path git had to quote",

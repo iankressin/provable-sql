@@ -157,6 +157,18 @@ jobs:
           git diff "$fork" HEAD > .factory/diff.patch
           git diff --name-status "$fork" HEAD > .factory/changed-files.txt
 
+      # Claude Code reads its instructions and settings from the checkout: CLAUDE.md in any folder,
+      # .claude/ and .mcp.json. Here they come from the default branch, so the branch under review cannot
+      # tell its reviewer what to say or give it a server to call. The diff above still shows what the
+      # branch did to them.
+      - name: Take the agent's instructions from the default branch
+        env:
+          NAMES: (^|/)(CLAUDE(\.local)?\.md|AGENTS\.md|\.mcp\.json|\.claude\.json)$|(^|/)\.claude/
+        run: |
+          git ls-files -z | grep -zE "$NAMES" | xargs -0 -r rm -f
+          find . -path ./.git -prune -o -path ./.venv -prune -o -type d -name .claude -print0 | xargs -0 -r rm -rf
+          git ls-tree -r -z --name-only "origin/$BASE" | grep -zE "$NAMES" | xargs -0 -r git checkout "origin/$BASE" --
+
       - name: Read the prompt
         id: prompt
         env:

@@ -19,11 +19,17 @@ import subprocess
 import sys
 
 # An entry that ends in a slash covers everything under that folder. Any other names one file.
-PROTECTED = (".github/", "evals/", "tools/", "AGENTS.md", "CLAUDE.md", "uv.lock")
-# Protected in any folder. Each sets what ruff, mypy or pytest checks, or runs before any test: a
-# conftest.py can skip or change every test near it, and the customize modules run at startup.
+PROTECTED = (".github/", ".claude/", "evals/", "tools/", "uv.lock")
+# Protected in any folder. Each sets what ruff, mypy or pytest checks, runs before any test, or is
+# read by an agent as its instructions: a conftest.py can skip or change every test near it, the
+# customize modules run at startup, and a CLAUDE.md speaks to the review run as well as the build.
 PROTECTED_NAMES = frozenset(
     {
+        "AGENTS.md",
+        "CLAUDE.md",
+        "CLAUDE.local.md",
+        ".mcp.json",
+        ".claude.json",
         "conftest.py",
         "pyproject.toml",
         "pytest.ini",

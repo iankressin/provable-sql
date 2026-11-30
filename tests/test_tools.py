@@ -47,6 +47,7 @@ def test_a_change_to_a_protected_file_fails_and_a_new_eval_case_does_not(
     commit(
         repo,
         {
+            ".claude/settings.json": "{}\n",
             ".github/workflows/ci.yml": None,
             ".github/workflows/deploy.yml": "name: Deploy\n",
             "CLAUDE.md": None,
@@ -61,9 +62,11 @@ def test_a_change_to_a_protected_file_fails_and_a_new_eval_case_does_not(
     )
 
     assert protected_files.protected_changes("main") == [
+        "A .claude/settings.json",
         "D .github/workflows/ci.yml",
         "A .github/workflows/deploy.yml",
         "D CLAUDE.md",
+        "A docs/CLAUDE.md",
         "A evals/scorer.py",
         "M evals/suites/shop/cases/fanout.yaml",
         "A evals/suites/shop/conftest.py",

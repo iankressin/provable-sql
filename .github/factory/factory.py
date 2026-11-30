@@ -39,8 +39,13 @@ ANY_FENCE = re.compile(r"(^```.*?(?:^```[^\n]*$|\Z))", re.MULTILINE | re.DOTALL)
 HTML_COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
 TRUSTED = {"OWNER", "MEMBER", "COLLABORATOR"}
 FENCE = "```"
-# What a factory PR never changes: the factory itself, git's own settings, and anything under .git.
-FORBIDDEN_PATH = re.compile(r"^\.github/|(^|/)\.git(attributes|modules|ignore)?$|^\.git/")
+# What a factory PR never changes: the factory itself, git's own settings, anything under .git, and
+# the files an agent reads as its instructions or settings. The review run works in the branch it
+# reviews, so a branch that could change those could tell its own reviewer what to say.
+FORBIDDEN_PATH = re.compile(
+    r"^\.github/|(^|/)\.git(attributes|modules|ignore)?$|^\.git/"
+    r"|(^|/)(CLAUDE(\.local)?\.md|AGENTS\.md|\.mcp\.json|\.claude\.json)$|(^|/)\.claude/"
+)
 DIFF_HEADER = re.compile(
     r'^diff --git (?:"a/((?:[^"\\]|\\.)*)"|a/(\S+)) (?:"b/((?:[^"\\]|\\.)*)"|b/(\S+))$'
 )

@@ -43,7 +43,7 @@ A change is done when all five pass. CI (`.github/workflows/ci.yml`) runs them o
 
 CI runs two guards on every pull request. Each takes its script from `main`, so a branch cannot pass by editing its own guard.
 
-- **Protected files** (`tools/protected_files.py`). A pull request may add files under `evals/suites/`. Any other change under `.github/`, `evals/` or `tools/`, or to `CLAUDE.md`, `AGENTS.md` or `uv.lock`, fails until the owner adds the `protected-ok` label. So does a change, in any folder, to a `conftest.py`, a `pyproject.toml` or another file that sets what ruff, mypy or pytest checks.
+- **Protected files** (`tools/protected_files.py`). A pull request may add files under `evals/suites/`. Any other change under `.github/`, `.claude/`, `evals/` or `tools/`, or to `uv.lock`, fails until the owner adds the `protected-ok` label. So does a change, in any folder, to a `CLAUDE.md`, an `AGENTS.md` or an `.mcp.json`, which agents read as instructions, and to a `conftest.py`, a `pyproject.toml` or another file that sets what ruff, mypy or pytest checks.
 - **New tests** (`tools/new_tests.py`). Each test a pull request adds runs against the base branch's code. One that passes there does not test the change, and fails the guard until it is fixed or removed, or the owner adds the `tests-ok` label.
 
 Never add either label yourself, and never work around a guard. If one blocks a change that is right, say so in the pull request and leave the label to the owner.
