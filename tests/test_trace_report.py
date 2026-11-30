@@ -283,6 +283,39 @@ def test_a_run_folder_without_one_of_its_files_raises(
         trace(published_copy)
 
 
+def drop_first_order_id(table: pa.Table) -> pa.Table:
+    index = table.schema.get_field_index("_prov_orders")
+    ids = table.column(index).to_pylist()
+    ids[0] = ids[0][1:]
+    return table.set_column(
+        index, table.schema.field(index), pa.array(ids, table.schema.types[index])
+    )
+
+
+def add_to_first_revenue(table: pa.Table) -> pa.Table:
+    index = table.schema.get_field_index("gross_revenue")
+    values = table.column(index).to_pylist()
+    values[0] += 1.0
+    return table.set_column(index, "gross_revenue", pa.array(values, pa.float64()))
+
+
+@pytest.mark.parametrize(
+    ("artifact", "edit"),
+    [("provenance", drop_first_order_id), ("data", add_to_first_revenue)],
+    ids=["sidecar", "output"],
+)
+def test_a_published_file_edited_after_the_run_raises(
+    published_copy: PublishedProduct, artifact: str, edit: Callable[[pa.Table], pa.Table]
+) -> None:
+    path: Path = getattr(published_copy.artifacts, artifact)
+    edit_parquet(path, edit)
+
+    with pytest.raises(TraceError, match="verielt verify") as raised:
+        trace(published_copy)
+
+    assert path.name in str(raised.value)
+
+
 @pytest.mark.parametrize("run_id", ["00000000-0000-4000-8000-000000000000", "..", "a/b"])
 def test_a_run_id_that_names_no_run_raises(published: PublishedProduct, run_id: str) -> None:
     with pytest.raises(TraceError, match="run"):

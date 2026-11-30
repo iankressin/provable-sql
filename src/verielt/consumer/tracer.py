@@ -8,7 +8,7 @@ import pyarrow as pa
 
 from verielt.contracts import LoadedContract, load_contract
 from verielt.errors import MalformedEvidence, TraceError, VerieltError
-from verielt.evidence import EvidenceBundle, InputArtifact, load_evidence
+from verielt.evidence import EvidenceBundle, load_evidence
 from verielt.runtime.engine import column_types, connect, load_tables, quote_identifier
 from verielt.runtime.hashing import read_parquet, table_digest
 from verielt.runtime.layout import RUNS, is_run_id, product_dir, resolve_current, run_artifacts
@@ -41,8 +41,8 @@ def trace_output_row(
     Raw rows need the contract, which declares each input's grain. Each raw file defaults to
     the contract's path for that input.
 
-    The trace is not authenticated: it checks no signature, and does not compare the output or
-    the sidecar with the evidence. Run verify_dataset first on data you do not trust.
+    The trace is not authenticated: it checks that the output and the sidecar match the
+    evidence, but checks no signature. Run verify_dataset first on data you do not trust.
     """
     if raw_input_paths and contract_path is None:
         raise TraceError(
@@ -59,9 +59,9 @@ def trace_output_row(
     if provenance.mode == "table_level_fallback":
         raise TraceError(f"the run has no row-level provenance: {provenance.fallback_reason}")
     inputs = bundle.payload.artifacts.inputs
-    output_row, source_ids = _find_row(
-        _read(paths.data), _read(paths.provenance), list(inputs), grain_filter
-    )
+    output = _read_published(paths.data, bundle.payload.artifacts.output.logical_digest_sha256)
+    sidecar = _read_published(paths.provenance, provenance.logical_digest_sha256)
+    output_row, source_ids = _find_row(output, sidecar, list(inputs), grain_filter)
     if contract is None:
         return TraceResult(output_row, source_ids, {}, {}, [])
     raw_paths = _raw_paths(contract, raw_input_paths or {})
@@ -70,7 +70,7 @@ def trace_output_row(
     changed: list[str] = []
     for name, path in raw_paths.items():
         table = _read(path)
-        if _changed(path, table, inputs[name]):
+        if _changed(path, table, inputs[name].logical_digest_sha256):
             changed.append(name)
         grain = contract.spec.inputs[name].grain or []
         try:
@@ -172,12 +172,21 @@ def _raw_paths(contract: LoadedContract, overrides: Mapping[str, Path]) -> dict[
     }
 
 
-def _changed(path: Path, table: pa.Table, signed: InputArtifact) -> bool:
+def _read_published(path: Path, signed: str) -> pa.Table:
+    table = _read(path)
+    if _changed(path, table, signed):
+        raise TraceError(
+            f"{path}: its fingerprint differs from the run's evidence; run `verielt verify`"
+        )
+    return table
+
+
+def _changed(path: Path, table: pa.Table, signed: str) -> bool:
     try:
         _, digest = table_digest(table)
     except VerieltError as exc:
         raise TraceError(f"{path}: {exc}") from exc
-    return digest != signed.logical_digest_sha256
+    return digest != signed
 
 
 def _raw_rows(
