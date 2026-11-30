@@ -30,9 +30,9 @@ Work through these in order. Every claim in your comment comes from a command yo
    - a false alarm: verielt blocks a query that is correct;
    - a change that does not alter what verielt blocks or allows, such as a new command.
 2. **Reproduce it.** For a miss or a false alarm, write the smallest query that shows it, against an existing suite's contract when one fits. Measure it, as "Measure" says below. If verielt already does what the ticket asks, stop and say so, with the measurement.
-3. **Show that a buggy query is wrong.** For each query you call buggy, build a small input, a few rows for each table, on which it gives a wrong answer. Run the query and a correct query on that input in DuckDB, and put both results in the comment. Keep the input inside the contract's checks and assumptions: verielt rejects any other input before the query runs, so it proves nothing.
-4. **Find the neighbours.** Write two or three correct queries that look like the buggy one and must stay allowed after the change. Each differs from the bug in the one thing that makes it correct. They stop the fix from blocking too much.
-5. **Decide what verielt must report after the change.** For each case, name the static rules that must fire and the checks the fuzzer's counterexample must break. Use an existing rule when one fits. When the finding needs a new rule, propose its id and one sentence on when it fires, and ask the owner to confirm it under "For the owner".
+3. **Show that a buggy query is wrong.** For each query you call buggy, build a small input, a few rows for each table, on which it gives a wrong answer. Run the query and a correct query on that input in DuckDB, and put both results in the comment. Keep the input inside the contract: verielt rejects any other input before the query runs, so it proves nothing. To check, run each of the contract's `checks` conditions and `assumptions` queries on your input, and check that each grain is unique and each relationship holds.
+4. **Find the neighbours.** Write two or three correct queries that look like the buggy one and must stay allowed after the change. Each differs from the bug in the one thing that makes it correct. They stop the fix from blocking too much. A neighbour must be correct under the contract, not only by custom: run it on your inputs and see that it keeps every invariant. When you find a valid input on which a query you meant as correct breaks one, say so under "For the owner" and let the owner decide its truth.
+5. **Decide what verielt must report after the change.** For each case, name the static rules that must fire and the checks the fuzzer's counterexample must break. Use an existing rule when one fits. When the finding needs a new rule, propose its id and one sentence on when it fires, and ask the owner to confirm it under "For the owner". Pin a layer the change does not touch at what it reports today: a change to the static rules leaves each `fuzz` pin as measured.
 
 ## Measure
 
@@ -42,11 +42,13 @@ uv run python .github/factory/factory.py measure .factory
 
 This scores every suite with your cases added, in a copy. It prints one row for each case with what verielt reports today, then every place where that differs from your pin. Those lines are the work the build run must do. A correct neighbour must show no difference: it passes today and must still pass after the change.
 
-Run code as `uv run python <file>`, with your scripts under `.factory/`. Write nothing outside `.factory/`. Do not run git or gh.
+It exits 1 while any pin differs from today's verdict. For a scope that is the normal result, not a failure. Exit 2 means it could not read your files, and it prints why.
+
+Run code as `uv run python <file>`, with your scripts under `.factory/`. Every command starts with `uv run`: do not pipe it into another program or chain a second command after it. Write nothing outside `.factory/`. Do not run git or gh.
 
 ## Outputs
 
-Write these under `.factory/`.
+Write these under `.factory/`. The workflow posts `scope.yaml`, `comment.md` and what is under `suite/`, and nothing else, so keep scratch files out of `suite/` and leave the rest where they are.
 
 `scope.yaml`:
 
