@@ -81,5 +81,6 @@ Each run is one turn. The action exits when the model ends it, so nothing that w
 - When the model step gets a new secret, add its name to every `scrub` call in that workflow.
 - Pass anything a person typed, such as a title or a branch name, to a script through `env:`, never inside `run:`.
 - Every loop of runs has a cap that a workflow enforces from what is on GitHub. Never leave the count to a model.
+- An action that GitHub does not publish is pinned to a commit, with its version in a comment. A tag can be moved to other code, and these jobs hold a secret or a token that can write. To take a new version, read what changed, then change the commit and the comment together.
 
 A change here is done when `uv run pytest tests/test_factory.py` and actionlint pass.
