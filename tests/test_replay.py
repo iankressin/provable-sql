@@ -1,3 +1,4 @@
+import dataclasses
 import importlib
 import json
 import math
@@ -17,6 +18,7 @@ from verielt import generate_keypair, write_policy
 from verielt.contracts import LoadedContract
 from verielt.errors import VerieltError
 from verielt.evidence import load_evidence
+from verielt.runtime.hashing import compute_table_digest
 from verielt.runtime.wap_runner import AuditOutcome
 
 replay_module = importlib.import_module("verielt.consumer.replay")
@@ -24,6 +26,7 @@ real_audit = replay_module.audit
 VersionPair = replay_module.VersionPair
 
 Mutate = Callable[[dict[str, Any]], None]
+Audit = Callable[[LoadedContract, Mapping[str, pa.Table], Path], AuditOutcome]
 
 
 @pytest.fixture
@@ -348,6 +351,82 @@ def test_each_check_result_is_compared_with_the_evidence(
 
     assert report.outcome == outcome
     assert names(report) == differences
+
+
+def drifting(edit: Callable[[pa.Table], pa.Table]) -> Audit:
+    """An audit whose output file differs from the real one by edit."""
+
+    def audit(loaded: LoadedContract, tables: Mapping[str, pa.Table], out_dir: Path) -> Any:
+        outcome = real_audit(loaded, tables, out_dir)
+        path = out_dir / outcome.output.path
+        pq.write_table(edit(pq.read_table(path)), path)
+        digest = compute_table_digest(path)[1]
+        output = outcome.output.model_copy(update={"logical_digest_sha256": digest})
+        return dataclasses.replace(outcome, output=output)
+
+    return audit
+
+
+def move_one_cell(table: pa.Table) -> pa.Table:
+    """Moves the first net_revenue cell by 1e-12 relative."""
+    return edited(table, "net_revenue", lambda values: [values[0] * (1 + 1e-12), *values[1:]])
+
+
+def move_one_cell_and_drop_the_last_row(table: pa.Table) -> pa.Table:
+    return move_one_cell(table).slice(0, table.num_rows - 1)
+
+
+@pytest.mark.parametrize(
+    ("tolerance", "outcome", "exit_code"),
+    [
+        pytest.param(None, "not_reproduced", 1, id="no tolerance"),
+        pytest.param(1e-9, "reproduced_within_tolerance", 0, id="within 1e-9"),
+        pytest.param(1e-13, "not_reproduced", 1, id="beyond 1e-13"),
+    ],
+)
+def test_float_drift_reports_the_largest_relative_difference(
+    published: PublishedProduct,
+    policy: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tolerance: float | None,
+    outcome: str,
+    exit_code: int,
+) -> None:
+    monkeypatch.setattr(replay_module, "audit", drifting(move_one_cell))
+
+    report = replay(published, policy, accept_tolerance=tolerance)
+
+    assert (report.outcome, report.exit_code) == (outcome, exit_code)
+    assert names(report) == ["artifacts.output"]
+    assert report.max_float_rel_diff == pytest.approx(1e-12, rel=1e-3)
+    assert "net_revenue" in report.differences[0].detail
+
+
+def test_missing_row_is_not_reproduced_whatever_the_tolerance(
+    published: PublishedProduct, policy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(replay_module, "audit", drifting(move_one_cell_and_drop_the_last_row))
+
+    report = replay(published, policy, accept_tolerance=1.0)
+
+    assert report.outcome == "not_reproduced"
+    assert names(report) == ["artifacts.output"]
+    assert report.max_float_rel_diff is None
+    assert "only in the published output" in report.differences[0].detail
+
+
+def test_unreadable_published_output_is_not_reproduced(
+    published_copy: PublishedProduct, policy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(replay_module, "audit", drifting(move_one_cell))
+    published_copy.artifacts.data.unlink()
+
+    report = replay(published_copy, policy, accept_tolerance=1e-9)
+
+    assert report.outcome == "not_reproduced"
+    assert names(report) == ["artifacts.output"]
+    assert report.max_float_rel_diff is None
+    assert "cannot read" in report.differences[0].detail
 
 
 @pytest.mark.parametrize("tolerance", [-1e-9, math.nan, math.inf])

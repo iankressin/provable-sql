@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import duckdb
+import pyarrow as pa
 from pydantic import BaseModel
 
 from verielt.consumer.verifier import check_product_and_contract, check_signature
@@ -22,6 +23,7 @@ from verielt.evidence import (
     load_evidence,
 )
 from verielt.results import CheckResult, StaticCheckResult
+from verielt.runtime.hashing import fold_type, read_parquet, type_name
 from verielt.runtime.wap_runner import AuditOutcome, audit, read_inputs
 from verielt.static_analysis import check_sql
 
@@ -93,9 +95,12 @@ def replay(
         return report("not_reproduced", changed, versions=versions)
 
     static = _static_differences(check_sql(loaded.spec, loaded.sql_text), payload.static_checks)
+    signed = payload.artifacts.output
+    published = Path(evidence_path).parent / signed.path
+    grain = loaded.spec.output.grain or []
     with tempfile.TemporaryDirectory(prefix="verielt-replay-") as folder:
         outcome = audit(loaded, tables, Path(folder))
-    output = _output_differences(outcome, payload.artifacts.output)
+        output = _output_differences(outcome, Path(folder), signed, published, grain)
     differences = [
         *output,
         *_sidecar_differences(outcome.sidecar, payload.artifacts.provenance),
@@ -165,7 +170,13 @@ def _fingerprint_differences(
     ]
 
 
-def _output_differences(outcome: AuditOutcome, signed: OutputArtifact) -> list[Difference]:
+def _output_differences(
+    outcome: AuditOutcome,
+    out_dir: Path,
+    signed: OutputArtifact,
+    published: Path,
+    grain: Sequence[str],
+) -> list[Difference]:
     name = "artifacts.output"
     if outcome.output is None:
         detail = f"the replay wrote no output; its audit stopped at {outcome.stage}"
@@ -173,7 +184,56 @@ def _output_differences(outcome: AuditOutcome, signed: OutputArtifact) -> list[D
     ours, theirs = outcome.output.logical_digest_sha256, signed.logical_digest_sha256
     if ours == theirs:
         return []
-    return [Difference(name, f"replay: {ours}; signed: {theirs}")]
+    try:
+        published_table = read_parquet(published)
+    except VerieltError as exc:
+        detail = f"replay: {ours}; signed: {theirs}; cannot read the published output: {exc}"
+        return [Difference(name, detail)]
+    replayed_table = read_parquet(out_dir / outcome.output.path)
+    return [_join_on_grain(name, replayed_table, published_table, grain)]
+
+
+def _join_on_grain(
+    name: str, replayed: pa.Table, published: pa.Table, grain: Sequence[str]
+) -> Difference:
+    """Matches the rows of two outputs on the grain and compares them cell by cell."""
+    columns = _column_types(replayed), _column_types(published)
+    if columns[0] != columns[1]:
+        return Difference(name, f"columns differ; replay: {columns[0]}; signed: {columns[1]}")
+    ours, theirs = _rows_by_grain(replayed, grain), _rows_by_grain(published, grain)
+    cells: list[Difference] = []
+    for key in dict.fromkeys([*theirs, *ours]):
+        where = ", ".join(f"{column}={value}" for column, value in zip(grain, key, strict=True))
+        if key not in ours or key not in theirs:
+            side = "replayed" if key in ours else "published"
+            cells.append(Difference(name, f"the row with {where} is only in the {side} output"))
+            continue
+        for column, signed in theirs[key].items():
+            value = ours[key][column]
+            if not _same(value, signed):
+                detail = f"{column} at {where}: replay {value!r}; signed {signed!r}"
+                cells.append(Difference(name, detail, _rel_diff(value, signed)))
+    if not cells:
+        return Difference(name, "the fingerprints differ, but no cell does")
+    largest = _largest_float_rel_diff(cells)
+    if largest is None:
+        first = next(cell for cell in cells if cell.float_rel_diff is None)
+        return Difference(
+            name, f"{len(cells)} differences; the first not in a float: {first.detail}"
+        )
+    return Difference(
+        name, f"{len(cells)} float cells differ; the first: {cells[0].detail}", largest
+    )
+
+
+def _column_types(table: pa.Table) -> dict[str, str]:
+    return {field.name: type_name(fold_type(field.type)) for field in table.schema}
+
+
+def _rows_by_grain(
+    table: pa.Table, grain: Sequence[str]
+) -> dict[tuple[object, ...], dict[str, object]]:
+    return {tuple(row[column] for column in grain): row for row in table.to_pylist()}
 
 
 def _sidecar_differences(
