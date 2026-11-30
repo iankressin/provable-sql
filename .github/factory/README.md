@@ -31,7 +31,9 @@ The model reads the ticket only through `factory.py ticket`. It keeps comments f
 
 ## What the model can reach
 
-The model step holds one secret, its own credential, which the action needs. A hostile prompt could read it, so it should be a token made for the factory alone. The runner masks it in the transcript before upload, but the model can rewrite that code, so treat the transcript as the one artifact only the model's own mask protects. `publish` masks what it posts with trusted code.
+The model step holds one secret, its own credential, which the action needs. A hostile prompt could read it, so it should be a token made for the factory alone. The runner masks it in the transcript before upload, but the model can rewrite that code, so treat the transcript as the one artifact only the model's own mask protects. `publish` masks what it posts with trusted code, then searches the same files for the secret in its common encodings (base64, hex, URL) and posts nothing on a hit.
+
+These checks catch a careless leak. They do not stop a model that sets out to leak: it can encode the token in a way no check lists. The defence against that is the token itself. Keep it for the factory alone, and revoke it when a run does something you cannot explain.
 
 In the build run, `publish` applies the patch and searches every changed file for the secret and its common encodings (base64, hex, URL). A hit, a binary file, a symlink, a mode change, or a change under `.github/`, `.gitattributes`, `.gitignore` or `.gitmodules` ends the run before any push, with a comment and `ready-for-human`. `GITHUB_TOKEN` cannot push a change to a workflow file in any case.
 
@@ -66,7 +68,7 @@ Each run is one turn. The action exits when the model ends it, so nothing that w
 - Only `claim` and `publish` hold a token that can write. Never give the `work` job one, and never run `factory.py measure` or any of the model's code in `publish`.
 - In the build run, `publish` runs the project's code only before it applies the patch. After that it uses git and `python3 -I factory.py`, which needs only the standard library. A `uv run` there would build the patched project.
 - `publish` uses only `factory.py` from the default branch. Steps that run after the model in `work` use the copy saved before it.
-- Upload or post a file only after the scrub that covers it has succeeded.
+- Upload or post a file only after the scrub that covers it has succeeded. In `publish`, run `leaks` over every file whose text the job posts.
 - The `work` job never saves a cache. The model can write to it, and CI would restore it.
 - When the model step gets a new secret, add its name to every `scrub` call in that workflow.
 - Pass anything a person typed, such as a title or a branch name, to a script through `env:`, never inside `run:`.

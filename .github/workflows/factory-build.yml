@@ -406,6 +406,13 @@ jobs:
             echo "::error::the model's changes contain a secret, so nothing is pushed"
             exit 1
           fi
+          # The mask replaces the secret as written. This looks for an encoded copy in every file the
+          # steps below post, and a hit ends the run before anything is posted or pushed.
+          find "$RUNNER_TEMP/out" -type f -print0 > "$RUNNER_TEMP/out-files"
+          if ! python3 -I "$GLUE/factory.py" leaks "$RUNNER_TEMP/out-files" CLAUDE_CODE_OAUTH_TOKEN; then
+            echo "leaked=true" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
 
       # A factory PR changes code, tests, docs and eval cases, never the factory itself, git's own settings,
       # binaries (which a check cannot read), symlinks or modes. The patch's headers get a first look, and a
@@ -591,7 +598,7 @@ jobs:
           else
             message="The build run failed before it could report; see run $RUN_URL."
           fi
-          # The model's diagnostic goes out only once the trusted mask above has run over it.
+          # The model's diagnostic goes out only once the trusted mask and leak check have passed.
           if [ "$SCRUBBED" = success ] && [ -s "$RUNNER_TEMP/out/model.txt" ] && [ "$(head -n 1 "$RUNNER_TEMP/out/model.txt")" != success ]; then
             message="$message The model step ended in $(tr '\n' ' ' < "$RUNNER_TEMP/out/model.txt")."
           fi
