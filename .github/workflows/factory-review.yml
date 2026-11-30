@@ -3,7 +3,8 @@
 # token that can write. `find` looks up the ticket's open pull request and stops when its head commit already
 # has a review. `work`, with read-only access, checks out that commit and has the model review it against
 # the scope and the repo's rules. `publish`, on a fresh runner, reads the verdict and posts the review as one
-# comment on the pull request.
+# comment on the pull request. A failed review sends the change back to the build run for rework, twice at
+# most.
 name: Factory review
 
 on:
@@ -21,6 +22,8 @@ env:
   # Not the build run's model, so the two share fewer blind spots.
   FACTORY_MODEL: claude-fable-5-2
   FACTORY_MAX_TURNS: "150"
+  # How many times a failed review sends a pull request back for rework before the owner must decide.
+  MAX_REWORKS: "2"
   PYTHON_VERSION: "3.13"
   # The login GITHUB_TOKEN posts as. A scope or a review counts only when this login posted it.
   BOT: github-actions[bot]
@@ -49,8 +52,11 @@ jobs:
     steps:
       # A commit gets one review. A second run for the same commit, started by hand or twice by mistake,
       # ends here.
+      # An explicit bash runs with pipefail, so a failed `gh` fails the step. Without it jq would read
+      # nothing, and the empty answer would pass for "no pull request" or "reviewed already".
       - name: Find the ticket's pull request
         id: find
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -114,7 +120,7 @@ jobs:
           echo "dir=$RUNNER_TEMP/factory" >> "$GITHUB_OUTPUT"
 
       # The cache is read and never saved: the model can write to it, and CI restores the same cache.
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
           enable-cache: true
@@ -169,6 +175,11 @@ jobs:
           find . -path ./.git -prune -o -path ./.venv -prune -o -name .claude -print0 | xargs -0 -r rm -rf
           git ls-tree -r -z --name-only "origin/$BASE" | grep -zE "$NAMES" | xargs -0 -r git checkout "origin/$BASE" --
 
+      # The reviewer measures its own queries on the branch and on this tree. A correct query that both
+      # block is verielt's old fault, and one that only the branch blocks is the change's.
+      - name: Keep the default branch's code beside the branch
+        run: git worktree add --detach .factory/base "origin/$BASE"
+
       - name: Read the prompt
         id: prompt
         env:
@@ -193,7 +204,7 @@ jobs:
         id: claude
         continue-on-error: true
         timeout-minutes: 60
-        uses: anthropics/claude-code-action@v1
+        uses: anthropics/claude-code-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1.0.290
         env:
           CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1"
           BASH_MAX_TIMEOUT_MS: "600000"
@@ -262,6 +273,8 @@ jobs:
       contents: read
       issues: write
       pull-requests: write
+      # To start the build run for a rework.
+      actions: write
     env:
       PR: ${{ needs.find.outputs.pr }}
       BRANCH: ${{ needs.find.outputs.branch }}
@@ -292,6 +305,16 @@ jobs:
         id: verdict
         run: python3 -I .github/factory/factory.py verdict .factory >> "$GITHUB_OUTPUT"
 
+      # Counted before this run posts its own, so the count does not depend on how soon GitHub lists a
+      # new comment. It lives on the pull request, so no run has to remember it.
+      - name: Count the reviews that failed before this one
+        id: earlier
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate --slurp "repos/$GH_REPO/issues/$PR/comments" > "$RUNNER_TEMP/pull_comments.json"
+          python3 -I .github/factory/factory.py reviews "$RUNNER_TEMP/pull_comments.json" "$BOT" >> "$GITHUB_OUTPUT"
+
       # The marker names the commit, which is how `find` knows a commit has its review.
       - name: Post the review
         env:
@@ -308,13 +331,26 @@ jobs:
           } > "$RUNNER_TEMP/review-comment.md"
           gh pr comment "$PR" --body-file "$RUNNER_TEMP/review-comment.md"
 
-      - name: Hand a failed review to the owner
+      # A failed review sends the change back to the build run, MAX_REWORKS times at most. Past that the
+      # factory stops and the owner decides: a loop with no cap would trade reviews and reworks for ever.
+      - name: Send a failed review back for rework, or stop at the cap
         if: steps.verdict.outputs.verdict == 'fail'
         env:
           GH_TOKEN: ${{ github.token }}
+          EARLIER: ${{ steps.earlier.outputs.failed }}
         run: |
-          gh issue comment "$ISSUE" --body "The automated review of PR #$PR failed. Its findings are on the pull request."
-          gh issue edit "$ISSUE" --add-label ready-for-human
+          if ! [[ "$EARLIER" =~ ^[0-9]+$ ]]; then
+            echo "::error::the count of earlier failed reviews is missing"
+            exit 1
+          fi
+          failed=$((EARLIER + 1))
+          if [ "$failed" -le "$MAX_REWORKS" ]; then
+            gh workflow run factory-build.yml -f issue="$ISSUE"
+            echo "review $failed of PR #$PR failed, so rework $failed of $MAX_REWORKS starts"
+          else
+            gh issue comment "$ISSUE" --body "The automated review of PR #$PR failed $failed times, and the factory reworks a change $MAX_REWORKS times at most. It stops here. The findings are on the pull request."
+            gh issue edit "$ISSUE" --add-label ready-for-human
+          fi
 
       - name: Report a run that produced no review
         if: failure()

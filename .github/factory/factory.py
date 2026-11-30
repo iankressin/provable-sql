@@ -26,6 +26,9 @@ from urllib.parse import quote, urlparse
 
 MARKER = "<!-- factory:scope -->"
 VERDICTS = ("pass", "fail")
+# A review comment starts with this marker and its commit, then this heading and the verdict.
+REVIEW_MARKER = "<!-- factory:review "
+REVIEW_HEADING = "## Automated review: "
 KEYS = {"slug", "summary", "suite"}
 # The machine-read part of a scope comment starts at the last line that reads exactly this.
 SECTION = "## The scope"
@@ -320,9 +323,11 @@ def ticket(
     return "\n".join(parts)
 
 
-def measure(scope: Scope, suites: Path) -> tuple[int, str]:
+def measure(scope: Scope, suites: Path, code: Path | None = None) -> tuple[int, str]:
     """The scorer's exit code and output for the repo's suites with the scope's files laid over a
     copy of them. This runs the model's SQL, so only a job with no token that can write calls it.
+    With `code`, the scorer and verielt come from that folder, not from the checkout: the review
+    run keeps the default branch there, to tell what a change did from what verielt did before.
     """
     if scope.suite is None:
         return 0, "This scope adds no eval case, so there is nothing to measure.\n"
@@ -332,6 +337,9 @@ def measure(scope: Scope, suites: Path) -> tuple[int, str]:
         lay(scope, copy)
         done = subprocess.run(
             [sys.executable, "-m", "evals", str(copy)],
+            cwd=code,
+            # Ahead of the editable install on sys.path, so `verielt` is that folder's too.
+            env=None if code is None else {**os.environ, "PYTHONPATH": str(code / "src")},
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -560,6 +568,21 @@ def extract_command(comments_path: Path, bot: str, folder: Path, suites: Path) -
     return f"slug={scope.slug}\nsuite={scope.suite or ''}\n"
 
 
+def failed_reviews(comments: list[dict[str, Any]], bot: str) -> int:
+    """How many of a pull request's reviews from the factory failed. The review run stops sending
+    the change back for rework once this passes its cap, so a comment from anyone else that copies
+    the marker must not count, in either direction."""
+    failed = f"{REVIEW_HEADING}fail"
+    return sum(
+        1
+        for comment in comments
+        if is_app(comment)
+        and comment["user"].get("login") == bot
+        and normalized(comment.get("body")).startswith(REVIEW_MARKER)
+        and failed in normalized(comment.get("body")).splitlines()[1:2]
+    )
+
+
 def verdict_command(folder: Path) -> str:
     """The review run's verdict, from the two files it must write. Anything but one clear word is
     no verdict, and a verdict with no review behind it is none either: the run then goes to a
@@ -622,6 +645,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     measure_parser.add_argument("dir", type=Path)
     measure_parser.add_argument("--suites", type=Path, default=Path("evals/suites"))
+    measure_parser.add_argument(
+        "--code",
+        type=Path,
+        help="a checkout to take the suites, the scorer and verielt from, in place of this one",
+    )
 
     ticket_parser = commands.add_parser(
         "ticket",
@@ -635,6 +663,12 @@ def main(argv: list[str] | None = None) -> int:
         "verdict", help="print verdict=pass or verdict=fail from verdict and review.md in <dir>"
     )
     verdict_parser.add_argument("dir", type=Path)
+
+    reviews_parser = commands.add_parser(
+        "reviews", help="print failed=<n>, the number of failed reviews the factory posted"
+    )
+    reviews_parser.add_argument("comments", type=Path, help="the PR's comments, from gh api")
+    reviews_parser.add_argument("bot", help="the login the factory posts as")
 
     model_error_parser = commands.add_parser(
         "model-error", help="print the error a Claude Code run ended with, or nothing"
@@ -678,18 +712,21 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "extract":
             output = extract_command(args.comments, args.bot, args.dir, args.suites)
         elif args.command == "measure":
+            suites = args.suites if args.code is None else args.code.resolve() / args.suites
             try:
-                scope = scope_in(args.dir, args.suites)
+                scope = scope_in(args.dir, suites)
             except Invalid as error:
                 print(f"factory.py measure: {error}")
                 return 2
-            code, output = measure(scope, args.suites)
+            code, output = measure(scope, suites, args.code and args.code.resolve())
             sys.stdout.write(output)
             return code
         elif args.command == "ticket":
             output = ticket_command(args.dir)
         elif args.command == "verdict":
             output = verdict_command(args.dir)
+        elif args.command == "reviews":
+            output = f"failed={failed_reviews(read_json(args.comments), args.bot)}\n"
         elif args.command == "model-error":
             output = model_error(args.execution_file)
         elif args.command == "leaks":

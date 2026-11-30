@@ -1,0 +1,37 @@
+# Starts a rework when the owner asks for changes on a pull request the factory opened. The build run does
+# the work: this only passes the ticket's number on. A review from anyone else starts nothing, and neither
+# does a comment or an approval.
+name: Factory rework
+
+on:
+  pull_request_review:
+    types: [submitted]
+
+permissions: {}
+
+jobs:
+  start:
+    if: >-
+      github.event.review.state == 'changes_requested'
+      && github.event.review.user.login == github.repository_owner
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && startsWith(github.event.pull_request.head.ref, 'factory/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      # The branch is factory/<ticket>-<slug>. The build run checks the number again and that the ticket
+      # has an open pull request.
+      - name: Start a build run on the ticket
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: |
+          issue=$(sed -nE 's#^factory/([0-9]+)-.*$#\1#p' <<<"$HEAD_REF")
+          if [ -z "$issue" ]; then
+            echo "::error::the branch name holds no ticket number"
+            exit 1
+          fi
+          gh workflow run factory-build.yml -f issue="$issue"

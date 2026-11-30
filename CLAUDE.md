@@ -17,7 +17,7 @@ A change is done when all five pass. CI (`.github/workflows/ci.yml`) runs them o
 ## Where things are
 
 - `src/verielt/contracts/` loads and validates a contract or a consumer policy.
-- `src/verielt/static_analysis/` holds the static rules, `SEM001` to `SEM007`. They read the SQL and never run it.
+- `src/verielt/static_analysis/` holds the static rules, whose ids start with `SEM`. They read the SQL and never run it.
 - `src/verielt/verification/` holds the fuzzer, the input checks and the invariants.
 - `src/verielt/runtime/` runs the SQL in DuckDB, records provenance, hashes, signs and publishes. `wap_runner.py` has `run_pipeline`, which ties the steps together.
 - `evals/` holds the scorer and the eval suites.
@@ -67,4 +67,4 @@ Never add either label yourself, and never work around a guard. If one blocks a 
 
 ## Factory runs
 
-Unattended GitHub Actions runs turn research tickets into pull requests. The owner's `scope` label on a ticket starts a scope run, and `ready-for-agent` starts a build run, which opens a pull request and starts a review run on it. See `docs/factory.md` for the labels and the files, and `.github/factory/README.md` for how the workflows are built. A factory run is one turn with no git, no gh and no background jobs. Its prompt in `.github/factory/` wins where it differs from this file.
+Unattended GitHub Actions runs turn research tickets into pull requests. The owner's `scope` label on a ticket starts a scope run, and `ready-for-agent` starts a build run, which opens a pull request and starts a review run on it. A failed review sends the change back for rework, twice at most. See `docs/factory.md` for the labels and the files, and `.github/factory/README.md` for how the workflows are built. A factory run is one turn with no git, no gh and no background jobs. Its prompt in `.github/factory/` wins where it differs from this file.

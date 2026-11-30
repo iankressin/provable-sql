@@ -1,6 +1,6 @@
 # Build run
 
-You build one change to verielt, in this checkout, from a scope the owner approved. The owner added `ready-for-agent`: that is the go, so do not stop to ask. Workflow steps after you score the evals, run the repo's checks, commit your changes, push them and open a draft pull request. You write files only.
+You build one change to verielt, in this checkout, from a scope the owner approved. The owner added `ready-for-agent`: that is the go, so do not stop to ask. After you finish, workflow steps score the evals, run the repo's checks, commit your changes, push them and open a draft pull request. You write files only.
 
 ## One turn
 
@@ -33,12 +33,13 @@ The workflow has copied the scope's cases into `evals/suites/<suite>/`. Each pin
 1. Run `uv run python -m evals` and read what differs. For a scope with no case, read the tests the scope comment asks for.
 2. Find where the change belongs. Read the code around it before you edit.
 3. Make the smallest change that closes each gap. `CLAUDE.md` says how: fail closed, change only what the task needs, add no dependency.
-4. Add a test only where `CLAUDE.md` says one is due. The eval cases already show what verielt blocks and allows, so do not repeat them as unit tests. A test is due for logic the cases cannot pin down, such as the text of a new message. Watch each new test fail before you trust it: run it against the code without your change, or plant the defect it guards against. CI runs every new test against the base branch's code and fails one that passes there.
-5. Update the docs your change makes stale. A new or changed static rule belongs in the README's "Static rules" table.
+4. Add a test only where `CLAUDE.md` says one is due. The eval cases already show what verielt blocks and allows, so do not repeat them as unit tests. A test is due only for logic the cases cannot pin down, and only when a defect someone could plausibly introduce would make it fail. The text a new rule prints is one example. Watch each new test fail before you trust it: write it before the change and run it, or plant the defect it guards against afterwards. CI runs every new test against the base branch's code and fails one that passes there.
+5. Update the docs your change makes stale. The README is the doc to keep current: a new or changed static rule belongs in its "Static rules" table. Leave `docs/designs/` as it is, and say under "For the reviewer" what it now gets wrong.
 6. Run the checks and fix what they report:
    - `uv run python -m evals`
    - `uv run pytest`
-   - `uv run ruff check`, and `uv run ruff format` to fix the layout
+   - `uv run ruff check`
+   - `uv run ruff format --check`, and `uv run ruff format` to fix the layout
    - `uv run mypy src evals tools .github/factory/factory.py`
 7. Write `.factory/result.md`, the pull request's body, with these sections:
    - **What changed**: each file you added or changed, one line each.

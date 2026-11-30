@@ -6,8 +6,9 @@ The code behind [docs/factory.md](../../docs/factory.md): the workflows, their p
 |---|---|
 | `../workflows/factory-scope.yml` | The scope run. Starts when the owner adds `scope` to a ticket. Posts one scope comment. |
 | `../workflows/factory-build.yml` | The build run. Starts when the owner adds `ready-for-agent`. Opens or updates a draft PR. |
-| `../workflows/factory-review.yml` | The review run. The build run starts it, or the owner by hand. Posts one review comment on the PR. |
-| `scope.md`, `build.md`, `review.md` | The prompts. The model and the turn cap are in each workflow's `env`. The review run uses another model than the build run, so the two share fewer blind spots. |
+| `../workflows/factory-review.yml` | The review run. The build run starts it, or the owner by hand. Posts one review comment on the PR, and sends a failed change back for rework. |
+| `../workflows/factory-rework.yml` | Starts a build run as a rework when the owner asks for changes on a factory PR. |
+| `scope.md`, `build.md`, `rework.md`, `review.md` | The prompts. A rework gets `build.md` and then `rework.md`. The model and the turn cap are in each workflow's `env`. The review run uses another model than the build run, so the two share fewer blind spots. |
 | `factory.py` | Checks and assembles the scope comment, reads it back, renders the ticket, measures a scope's cases, checks a patch, reads a review's verdict, masks secrets. Tested in `tests/test_factory.py`. |
 
 ## What runs when
@@ -20,7 +21,9 @@ Each job joins a queue per ticket, and a job in progress is never cancelled. A r
 
 - **Build run.** `claim` removes `ready-for-agent`. `work` reads the newest scope comment the factory posted, checks out `factory/<issue>-<slug>`, copies the scope's cases into the suite and scores them, runs the model, puts git's settings and the scope's cases back, scores the evals, runs the repo's checks and saves the model's changes as a patch. `publish` reads the scope comment again by itself, applies the patch to the branch's commit from before the model, writes the scope's cases over it, commits, pushes and opens the draft PR. Then it starts `ci.yml` and `guards.yml` on the branch, since a push made with `GITHUB_TOKEN` starts no run. It adds `ready-for-human` to the ticket when a check failed. When someone pushed to the branch during the run, it does not force the push: it comments and adds `ready-for-human`.
 
-- **Review run.** `find` looks up the ticket's open PR by its branch, `factory/<issue>-`, and stops when the PR's head commit already has a review from the factory. `work` reads the scope on the default branch, checks out that commit, writes the diff, the PR's text and the default branch's `CLAUDE.md` to `.factory/`, and runs the model. `publish` reads `verdict` and `review.md`, and posts them as one comment that starts with `<!-- factory:review <commit> -->`. A fail adds `ready-for-human` to the ticket. A verdict that is not one clear word, or one with no review behind it, counts as no review and goes to the owner too.
+- **Review run.** `find` looks up the ticket's open PR by its branch, `factory/<issue>-`, and stops when the PR's head commit already has a review from the factory. `work` reads the scope on the default branch, checks out that commit, writes the diff, the PR's text and the default branch's `CLAUDE.md` to `.factory/`, and runs the model. `publish` reads `verdict` and `review.md`, and posts them as one comment that starts with `<!-- factory:review <commit> -->`. A fail starts a rework, or at the cap adds `ready-for-human` to the ticket. A verdict that is not one clear word, or one with no review behind it, counts as no review and goes to the owner.
+
+- **Rework.** The build workflow also starts from `workflow_dispatch` with a ticket's number. `claim` then has no label to remove: it checks that the ticket has an open PR from the factory. The review run's `publish` starts it after a failed review, while the count of the factory's failed reviews on the PR is at most `MAX_REWORKS`, which is 2. Past that it adds `ready-for-human`. The count comes from the PR's comments, through `factory.py reviews`, so no run has to remember it. `factory-rework.yml` starts a rework when the owner submits a review that asks for changes. A rework that stages nothing pushes nothing, starts no review, and hands the ticket to the owner.
 
 `publish` takes the branch's base commit from a job output set before the model ran. The check results come after the model, so they go only into the PR body and the comments, which a human reads. CI's results on the PR are the ones a merge depends on.
 
@@ -30,7 +33,7 @@ Each run uploads the model's transcript, with the secret masked, for seven days.
 
 `claim` runs only when the label is the run's own and the person who added it is the repo's owner. claude-code-action also stops before the model runs when that person has no write access.
 
-The review run starts from `workflow_dispatch`, which takes write access or a job's token. Its `find` job runs only for the owner and for `github-actions[bot]`, the build run. claude-code-action refuses a run a bot started unless the bot is named, so the review's model step sets `allowed_bots: github-actions[bot]`.
+The review run and a rework start from `workflow_dispatch`, which takes write access or a job's token. Their first job runs only for the owner and for `github-actions[bot]`, which is another factory run. claude-code-action refuses a run a bot started unless the bot is named, so those model steps set `allowed_bots: github-actions[bot]`. `factory-rework.yml` acts only on a review from the owner that asks for changes, on a branch of this repo named `factory/...`.
 
 The model reads the ticket only through `factory.py ticket`. It keeps comments from the owner, members and collaborators and from Apps, drops the HTML comments GitHub does not show, and tells the model to read a stranger's ticket as data.
 
@@ -77,5 +80,7 @@ Each run is one turn. The action exits when the model ends it, so nothing that w
 - The `work` job never saves a cache. The model can write to it, and CI would restore it.
 - When the model step gets a new secret, add its name to every `scrub` call in that workflow.
 - Pass anything a person typed, such as a title or a branch name, to a script through `env:`, never inside `run:`.
+- Every loop of runs has a cap that a workflow enforces from what is on GitHub. Never leave the count to a model.
+- An action that GitHub does not publish is pinned to a commit, with its version in a comment. A tag can be moved to other code, and these jobs hold a secret or a token that can write. To take a new version, read what changed, then change the commit and the comment together.
 
 A change here is done when `uv run pytest tests/test_factory.py` and actionlint pass.
