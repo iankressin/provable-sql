@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import duckdb
+import hypothesis
 import pyarrow as pa
 from pydantic import BaseModel
 
@@ -26,12 +27,14 @@ from verielt.results import CheckResult, StaticCheckResult
 from verielt.runtime.hashing import fold_type, read_parquet, type_name
 from verielt.runtime.wap_runner import AuditOutcome, audit, read_inputs
 from verielt.static_analysis import check_sql
+from verielt.verification import fuzz
 
 ReplayOutcome = Literal[
     "rejected", "reproduced", "reproduced_within_tolerance", "not_reproduced", "inconclusive"
 ]
 
 _CHECK_FIELDS = ("passed", "lhs", "rhs", "observed")
+_FUZZ_FIELDS = ("passed", "examples_run", "discarded", "shrink_runs")
 
 
 @dataclass(frozen=True)
@@ -95,6 +98,17 @@ def replay(
         return report("not_reproduced", changed, versions=versions)
 
     static = _static_differences(check_sql(loaded.spec, loaded.sql_text), payload.static_checks)
+    fuzz_differences: list[Difference] = []
+    notes: list[str] = []
+    recorded = payload.fuzz_checks
+    if run_fuzzer and recorded is None:
+        notes.append("the evidence records no fuzz run, so replay skipped the fuzz comparison")
+    elif run_fuzzer and recorded is not None:
+        versions["hypothesis"] = VersionPair(recorded.engine_version, hypothesis.__version__)
+        rerun = fuzz(
+            loaded, loaded.sql_text, recorded.num_cases, recorded.seed, recorded.max_shrink_runs
+        )
+        fuzz_differences = _field_differences("fuzz_checks", rerun, recorded, _FUZZ_FIELDS)
     signed = payload.artifacts.output
     published = Path(evidence_path).parent / signed.path
     grain = loaded.spec.output.grain or []
@@ -105,13 +119,15 @@ def replay(
         *output,
         *_sidecar_differences(outcome.sidecar, payload.artifacts.provenance),
         *static,
+        *fuzz_differences,
         *_check_differences("input_checks", outcome.input_checks, payload.input_checks),
         *_check_differences("runtime_invariants", outcome.invariants, payload.runtime_invariants),
     ]
     result, largest = _decide(differences, accept_tolerance)
-    notes = _version_notes(versions)
-    if notes:
+    stale = _version_notes(versions)
+    if stale:
         result = "inconclusive"
+    notes += stale
     return report(result, differences, largest, versions, notes)
 
 

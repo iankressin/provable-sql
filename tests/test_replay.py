@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import duckdb
+import hypothesis
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -435,3 +436,51 @@ def test_tolerance_that_is_not_a_finite_non_negative_number_raises(
 ) -> None:
     with pytest.raises(VerieltError, match="accept_tolerance"):
         replay(published, policy, accept_tolerance=tolerance)
+
+
+def test_fuzz_rerun_with_the_recorded_seed_is_reproduced(
+    published: PublishedProduct, policy: Path
+) -> None:
+    report = replay(published, policy, run_fuzzer=True)
+
+    assert report.outcome == "reproduced", report.differences
+    version = hypothesis.__version__
+    assert report.versions["hypothesis"] == VersionPair(version, version)
+
+
+def test_fuzz_counts_are_compared_and_another_hypothesis_is_inconclusive(
+    published_copy: PublishedProduct, policy: Path
+) -> None:
+    def more_examples(payload: dict[str, Any]) -> None:
+        payload["fuzz_checks"]["examples_run"] += 1
+
+    resign(published_copy, more_examples, setting("0.0.1", "fuzz_checks", "engine_version"))
+
+    report = replay(published_copy, policy, run_fuzzer=True)
+
+    assert (report.outcome, report.exit_code) == ("inconclusive", 1)
+    assert names(report) == ["fuzz_checks.examples_run"]
+    assert report.versions["hypothesis"] == VersionPair("0.0.1", hypothesis.__version__)
+
+
+def test_hypothesis_version_is_compared_only_when_the_fuzzer_runs(
+    published_copy: PublishedProduct, policy: Path
+) -> None:
+    resign(published_copy, setting("0.0.1", "fuzz_checks", "engine_version"))
+
+    report = replay(published_copy, policy)
+
+    assert report.outcome == "reproduced"
+    assert "hypothesis" not in report.versions
+
+
+def test_evidence_without_a_fuzz_run_skips_the_fuzz_comparison(
+    published_copy: PublishedProduct, policy: Path
+) -> None:
+    resign(published_copy, setting(None, "fuzz_checks"))
+
+    report = replay(published_copy, policy, run_fuzzer=True)
+
+    assert report.outcome == "reproduced"
+    assert "hypothesis" not in report.versions
+    assert any("no fuzz run" in note for note in report.notes)
