@@ -40,6 +40,9 @@ def trace_output_row(
 
     Raw rows need the contract, which declares each input's grain. Each raw file defaults to
     the contract's path for that input.
+
+    The trace is not authenticated: it checks no signature, and does not compare the output or
+    the sidecar with the evidence. Run verify_dataset first on data you do not trust.
     """
     if raw_input_paths and contract_path is None:
         raise TraceError(
