@@ -26,6 +26,8 @@ from verielt.static_analysis.units import (
     Additivity,
     ColumnMeta,
     Env,
+    Link,
+    Needs,
     Unknown,
     Varies,
     aggregate_argument,
@@ -67,6 +69,8 @@ class TableShape:
     columns: dict[str, ColumnMeta]
     grain: frozenset[str] | None
     repeated: dict[Fanout, frozenset[str]] = field(default_factory=dict)
+    # Groups of columns that hold the same value on every row.
+    equated: frozenset[frozenset[str]] = frozenset()
 
 
 UNSEEN = TableShape({}, None)
@@ -108,7 +112,8 @@ class Context:
             env = build_env(
                 {alias: _lift(alias, shape) for alias, shape in sources.items()},
                 view.where_terms,
-                _join_terms(view, sources),
+                _join_terms(view),
+                [*_using_links(view, sources), *_carried_links(sources)],
                 view.group_by,
                 self.contract.transformation.allow_mixed_units,
             )
@@ -343,7 +348,18 @@ def _scope_shape(
         for name, meta in columns.items()
     }
     grain = _grain(view, named, sources, exposed)
-    return TableShape(own, grain, _carried(view, env, named, repeated))
+    return TableShape(
+        own, grain, _carried(view, env, named, repeated), _exposed_equal(env, exposed)
+    )
+
+
+def _exposed_equal(env: Env, exposed: Mapping[Varies, str]) -> frozenset[frozenset[str]]:
+    # Only conditions that hold on every row, whatever the row reads, carry out of the scope.
+    roots = env.equated(frozenset())
+    groups: defaultdict[Varies, set[str]] = defaultdict(set)
+    for column, name in exposed.items():
+        groups[roots.get(column, column)].add(name)
+    return frozenset(frozenset(names) for names in groups.values() if len(names) > 1)
 
 
 def _carried(
@@ -417,25 +433,47 @@ def _source_grain(
     return frozenset(exposed[column] for column in columns)
 
 
-def _join_terms(view: ScopeView, sources: Mapping[str, TableShape]) -> list[exp.Expr]:
-    # A product of two joined columns is not NULL only on rows the join matched, and on
-    # those rows each ON equality holds, whatever the join's side.
-    terms: list[exp.Expr] = []
+def _join_terms(view: ScopeView) -> list[tuple[exp.Expr, Needs]]:
+    return [
+        (term, _padded(step))
+        for step in view.joins
+        if step.join.kind not in ("SEMI", "ANTI")
+        for term in and_terms(step.join.args.get("on"))
+    ]
+
+
+def _using_links(view: ScopeView, sources: Mapping[str, TableShape]) -> list[Link]:
+    links = []
     for step in view.joins:
         if step.join.kind in ("SEMI", "ANTI"):
             continue
-        terms += and_terms(step.join.args.get("on"))
         for identifier in step.join.args.get("using") or []:
             name = identifier.name
             owners = [alias for alias in step.before if name in sources[alias].columns]
             if len(owners) == 1:
-                terms.append(
-                    exp.EQ(
-                        this=exp.column(name, table=owners[0]),
-                        expression=exp.column(name, table=step.alias),
-                    )
-                )
-    return terms
+                columns = frozenset({Varies(owners[0], name), Varies(step.alias, name)})
+                links.append(Link(columns, True, _padded(step)))
+    return links
+
+
+def _padded(step: JoinStep) -> Needs:
+    # An outer join keeps unmatched rows of one side, so on them its ON condition need not
+    # hold. Those rows have NULL in every column of the other side.
+    side = step.join.side
+    needs = []
+    if side in ("RIGHT", "FULL"):
+        needs.append(step.before)
+    if side in ("LEFT", "FULL"):
+        needs.append(frozenset({step.alias}))
+    return tuple(needs)
+
+
+def _carried_links(sources: Mapping[str, TableShape]) -> list[Link]:
+    return [
+        Link(frozenset(Varies(alias, name) for name in names), True)
+        for alias, shape in sources.items()
+        for names in shape.equated
+    ]
 
 
 def _join_keys(

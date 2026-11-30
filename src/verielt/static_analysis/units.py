@@ -1,5 +1,5 @@
-from collections.abc import Callable, Iterable, Iterator, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterable, Iterator, Mapping, Set
+from dataclasses import dataclass
 from enum import StrEnum
 
 from sqlglot import exp
@@ -69,14 +69,29 @@ class ColumnMeta:
 
 OPAQUE = ColumnMeta()
 
+# Groups of sources. An outer join pads the rows it does not match with NULL, so its ON
+# condition holds on a row only when the row reads a source from each group.
+Needs = tuple[frozenset[str], ...]
+
+
+@dataclass(frozen=True)
+class Link:
+    """The columns one join or filter condition reads, and whether it makes them equal."""
+
+    columns: frozenset[Varies]
+    equal: bool
+    needs: Needs = ()
+
+    def holds(self, reads: Set[str]) -> bool:
+        return all(group & reads for group in self.needs)
+
 
 @dataclass(frozen=True)
 class Env:
     sources: Mapping[str, Mapping[str, ColumnMeta]]
     grouped: frozenset[Varies] = frozenset()
     mixed_units_allowed: bool = False
-    # Maps each unit column that a join or filter equates to another to one shared column.
-    equated: Mapping[Varies, Varies] = field(default_factory=dict)
+    links: tuple[Link, ...] = ()
 
     def resolve(self, column: exp.Column) -> tuple[str, str] | None:
         name, table = column.name, column.table
@@ -92,13 +107,51 @@ class Env:
     def aliases(self, node: exp.Expr) -> set[str]:
         return {found[0] for column in node.find_all(exp.Column) if (found := self.resolve(column))}
 
-    def same_unit(self, one: Unit, other: Unit) -> bool:
+    def candidates(self, column: exp.Column) -> list[Varies]:
+        if found := self.resolve(column):
+            return [Varies(*found)]
+        if column.table:
+            return []
+        return [
+            Varies(alias, column.name)
+            for alias, names in self.sources.items()
+            if column.name in names
+        ]
+
+    def equated(self, reads: Set[str]) -> dict[Varies, Varies]:
+        """Maps each column that a condition holding on the read sources equates to one root."""
+        parent: dict[Varies, Varies] = {}
+
+        def root(unit: Varies) -> Varies:
+            while parent.get(unit, unit) != unit:
+                unit = parent[unit]
+            return unit
+
+        for link in self.links:
+            if link.equal and link.holds(reads):
+                first, *rest = link.columns
+                for unit in rest:
+                    parent[root(unit)] = root(first)
+        return {unit: root(unit) for unit in parent}
+
+    def same_unit(self, one: Unit, other: Unit, reads: Set[str]) -> bool:
         if isinstance(one, Varies) and isinstance(other, Varies):
-            return self.equated.get(one, one) == self.equated.get(other, other)
+            equated = self.equated(reads)
+            return equated.get(one, one) == equated.get(other, other)
         return one == other
 
-    def visible(self, unit: Unit) -> bool:
-        return isinstance(unit, Varies) and unit.column in self.sources.get(unit.alias, {})
+    def unrelated(self, one: Unit, other: Unit, reads: Set[str]) -> bool:
+        """Whether two unit columns of two sources in scope meet in no condition at all."""
+        if not (isinstance(one, Varies) and isinstance(other, Varies)):
+            return False
+        visible = all(unit.column in self.sources.get(unit.alias, {}) for unit in (one, other))
+        # A condition that reads both may tie them in a form equated does not know, and one
+        # source's columns may have been tied in the scope that made it, so neither counts.
+        return (
+            visible
+            and one.alias != other.alias
+            and not any(link.holds(reads) and {one, other} <= link.columns for link in self.links)
+        )
 
     def mixes_units(self, unit: Unit) -> bool:
         return (
@@ -123,7 +176,8 @@ def column_meta(alias: str, spec: ColumnSpec) -> ColumnMeta:
 def build_env(
     sources: Mapping[str, Mapping[str, ColumnMeta]],
     where_terms: Iterable[exp.Expr],
-    join_terms: Iterable[exp.Expr],
+    join_terms: Iterable[tuple[exp.Expr, Needs]],
+    links: Iterable[Link],
     group_by: Iterable[exp.Expr],
     mixed_units_allowed: bool,
 ) -> Env:
@@ -142,8 +196,9 @@ def build_env(
         for key in group_by
         if isinstance(key, exp.Column) and (found := visible.resolve(key))
     )
-    equated = _equated(visible, [*where_terms, *join_terms])
-    return Env(narrowed, grouped, mixed_units_allowed, equated)
+    conditions = [(term, ()) for term in where_terms] + list(join_terms)
+    every = [*links, *(_link(visible, term, needs) for term, needs in conditions)]
+    return Env(narrowed, grouped, mixed_units_allowed, tuple(every))
 
 
 def aggregate_argument(aggregate: exp.Expr) -> exp.Expr:
@@ -233,14 +288,15 @@ def _multiply(node: exp.Mul, env: Env) -> tuple[ColumnMeta, list[SemanticViolati
     if _is_literal(node.left):
         return ColumnMeta(UNKNOWN, right.additivity), found
     pairs = ((left, right), (right, left))
+    reads = env.aliases(node)
     for amount, rate in pairs:
-        if rate.converts is not None and env.same_unit(amount.unit, rate.converts.source):
+        if rate.converts is not None and env.same_unit(amount.unit, rate.converts.source, reads):
             return ColumnMeta(rate.converts.to, amount.additivity), found
     for amount, rate in pairs:
         source = rate.converts.source if rate.converts is not None else UNKNOWN
-        # Both unit columns are in scope, so the query could have equated them and did not:
+        # Both unit columns are in scope, so the query could have tied them and did not:
         # each amount may meet the rate of another unit.
-        if env.visible(amount.unit) and env.visible(source):
+        if env.unrelated(amount.unit, source, reads):
             message = (
                 f"multiplies a value in {amount.unit} by a rate that converts from {source}, "
                 "but no join or filter makes the two equal"
@@ -287,23 +343,16 @@ def _narrowings(env: Env, terms: Iterable[exp.Expr]) -> Iterator[tuple[Varies, F
                 yield Varies(*found), Fixed(value.this)
 
 
-def _equated(env: Env, terms: Iterable[exp.Expr]) -> dict[Varies, Varies]:
-    parent: dict[Varies, Varies] = {}
-
-    def root(unit: Varies) -> Varies:
-        while parent.get(unit, unit) != unit:
-            unit = parent[unit]
-        return unit
-
-    for term in terms:
-        if not isinstance(term, exp.EQ):
-            continue
+def _link(env: Env, term: exp.Expr, needs: Needs) -> Link:
+    if isinstance(term, exp.EQ):
         this, other = term.this.unnest(), term.expression.unnest()
-        if not (isinstance(this, exp.Column) and isinstance(other, exp.Column)):
-            continue
-        if (one := env.resolve(this)) and (two := env.resolve(other)):
-            parent[root(Varies(*one))] = root(Varies(*two))
-    return {unit: root(unit) for unit in parent}
+        if isinstance(this, exp.Column) and isinstance(other, exp.Column):
+            if (one := env.resolve(this)) and (two := env.resolve(other)):
+                return Link(frozenset({Varies(*one), Varies(*two)}), True, needs)
+    columns = frozenset(
+        unit for column in term.find_all(exp.Column) for unit in env.candidates(column)
+    )
+    return Link(columns, False, needs)
 
 
 def _is_literal(node: exp.Expr) -> bool:
