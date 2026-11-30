@@ -81,8 +81,15 @@ To change a scope, edit the ticket or reply to the comment, then add `scope` aga
 
 A guard on the PR may wait for you. "Protected files" fails when the change touches a file only you may change, and "New tests" fails when a new test passes without the change. Read what the guard printed. Add `protected-ok` or `tests-ok` to the PR when the change is right, and the guard runs again.
 
-## Secrets and setup
+## Setup
 
-One repository secret: `CLAUDE_CODE_OAUTH_TOKEN`, from `claude setup-token`. Make it for the factory alone, so you can revoke it without touching anything else.
+Three steps, each done once by the owner. The factory's runs change none of them.
 
-The runs act as `github-actions[bot]`, through the token GitHub gives each job. They need no App. One repository setting must be on, or the build run cannot open a PR: Settings, Actions, General, "Allow GitHub Actions to create and approve pull requests".
+1. **The secret.** Add the repository secret `CLAUDE_CODE_OAUTH_TOKEN`, from `claude setup-token`. Make it for the factory alone, so you can revoke it without touching anything else.
+2. **Let Actions open pull requests.** Settings, Actions, General, "Allow GitHub Actions to create and approve pull requests". Without it the build run cannot open a PR. The setting also lets a workflow approve a PR, so do not add a rule that counts approvals without thinking about that.
+3. **Protect `main`.** Settings, Rules, Rulesets, a new branch ruleset on the default branch:
+   - "Require status checks to pass", with the checks `Checks`, `Protected files` and `New tests`.
+   - "Block force pushes" and "Restrict deletions".
+   - Add yourself to the bypass list only if you mean to keep pushing to `main` directly.
+
+The runs act as `github-actions[bot]`, through the token GitHub gives each job. They need no App.
