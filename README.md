@@ -448,7 +448,7 @@ verielt adds these checks to every run:
 | `SEM000_CHECKER_ERROR` | verielt cannot parse the SQL, the SQL is not exactly one query, or a rule raised an exception. |
 | `SEM001_NON_ADDITIVE_AGG` | `SUM` runs over a non-additive or semi-additive value, or `AVG` over a non-additive one. |
 | `SEM002_UNIT_MISMATCH` | An expression combines values in different units, or an output column's unit differs from the contract's. |
-| `SEM003_UNSAFE_JOIN_FANOUT` | A join can repeat rows, and the query then applies `SUM`, `AVG` or a non-distinct `COUNT` to them. |
+| `SEM003_UNSAFE_JOIN_FANOUT` | A join can repeat rows, and the query then applies `SUM`, `AVG` or a non-distinct `COUNT` to them. A CTE or subquery that keeps only `ROW_NUMBER() OVER (PARTITION BY k ...) = 1`, in `WHERE` or `QUALIFY`, has one row per `k`, so a join on `k` does not repeat rows. |
 | `SEM004_CROSS_JOIN` | The query has a cross join, or a join with no equality between its two sides. |
 | `SEM005_OUTPUT_SCHEMA_MISMATCH` | The output column names differ from `output.columns`. |
 | `SEM006_UNKNOWN_INPUT` | The query reads a table that is neither an input nor one of its own CTEs. |
