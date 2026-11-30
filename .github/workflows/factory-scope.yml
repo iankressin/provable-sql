@@ -238,12 +238,17 @@ jobs:
           name: factory-scope-${{ github.event.issue.number }}-${{ github.run_id }}-out
           path: .factory
 
-      # Before anything is posted: the model can write a secret into its files.
+      # Before anything is posted: the model can write a secret into its files. The mask replaces the
+      # secret as written, and the leak check then looks for an encoded copy. A hit fails this step, so
+      # the hand-off below posts none of the model's text.
       - name: Scrub the scope files
         id: scrub
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-        run: python3 -I .github/factory/factory.py scrub .factory CLAUDE_CODE_OAUTH_TOKEN
+        run: |
+          python3 -I .github/factory/factory.py scrub .factory CLAUDE_CODE_OAUTH_TOKEN
+          find .factory -type f -print0 > "$RUNNER_TEMP/out-files"
+          python3 -I .github/factory/factory.py leaks "$RUNNER_TEMP/out-files" CLAUDE_CODE_OAUTH_TOKEN
 
       - name: Check the scope and post the comment
         env:

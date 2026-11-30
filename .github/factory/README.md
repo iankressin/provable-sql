@@ -5,8 +5,9 @@ The code behind [docs/factory.md](../../docs/factory.md): the workflows, their p
 | File | What it is |
 |---|---|
 | `../workflows/factory-scope.yml` | The scope run. Starts when the owner adds `scope` to a ticket. Posts one scope comment. |
-| `scope.md` | The scope run's prompt. The model and the turn cap are in the workflow's `env`. |
-| `factory.py` | Checks and assembles the scope comment, reads it back, renders the ticket, measures a scope's cases, masks secrets. Tested in `tests/test_factory.py`. |
+| `../workflows/factory-build.yml` | The build run. Starts when the owner adds `ready-for-agent`. Opens or updates a draft PR. |
+| `scope.md`, `build.md` | The prompts. The model and the turn cap are in each workflow's `env`. |
+| `factory.py` | Checks and assembles the scope comment, reads it back, renders the ticket, measures a scope's cases, checks a patch, masks secrets. Tested in `tests/test_factory.py`. |
 
 ## What runs when
 
@@ -15,6 +16,10 @@ Each run is three jobs: `claim`, `work` and `publish`. The model never shares a 
 Each job joins a queue per ticket, and a job in progress is never cancelled. A run's first write removes the label that started it, and a run that finds the label gone stops. GitHub keeps one waiting job per queue, so a newer job replaces a waiting one. Wait for a run to end before you add its label again.
 
 - **Scope run.** `claim` removes `scope`. `work` writes `.factory/issue.md`, runs the model, puts the checkout back to its commit and measures the scoped cases with `factory.py measure`. It uploads `scope.yaml`, `comment.md`, `suite/` and the measurement. `publish` masks the secret in them, checks them and posts the comment. If the check fails, or the scorer could not read the cases, it posts the error and the model's prose and adds `ready-for-human`.
+
+- **Build run.** `claim` removes `ready-for-agent`. `work` reads the newest scope comment the factory posted, checks out `factory/<issue>-<slug>`, copies the scope's cases into the suite and scores them, runs the model, puts git's settings and the scope's cases back, scores the evals, runs the repo's checks and saves the model's changes as a patch. `publish` reads the scope comment again by itself, applies the patch to the branch's commit from before the model, writes the scope's cases over it, commits, pushes and opens the draft PR. Then it starts `ci.yml` and `guards.yml` on the branch, since a push made with `GITHUB_TOKEN` starts no run. It adds `ready-for-human` to the ticket when a check failed. When someone pushed to the branch during the run, it does not force the push: it comments and adds `ready-for-human`.
+
+`publish` takes the branch's base commit from a job output set before the model ran. The check results come after the model, so they go only into the PR body and the comments, which a human reads. CI's results on the PR are the ones a merge depends on.
 
 Each run uploads the model's transcript, with the secret masked, for seven days. When the model step fails, the error it ended with (a dead token, a used-up limit, a bad model name) goes into the hand-off comment, so nobody has to read the run's logs for it.
 
@@ -26,7 +31,11 @@ The model reads the ticket only through `factory.py ticket`. It keeps comments f
 
 ## What the model can reach
 
-The model step holds one secret, its own credential, which the action needs. A hostile prompt could read it, so it should be a token made for the factory alone. The runner masks it in the transcript before upload, but the model can rewrite that code, so treat the transcript as the one artifact only the model's own mask protects. `publish` masks what it posts with trusted code.
+The model step holds one secret, its own credential, which the action needs. A hostile prompt could read it, so it should be a token made for the factory alone. The runner masks it in the transcript before upload, but the model can rewrite that code, so treat the transcript as the one artifact only the model's own mask protects. `publish` masks what it posts with trusted code, then searches the same files for the secret in its common encodings (base64, hex, URL) and posts nothing on a hit.
+
+These checks catch a careless leak. They do not stop a model that sets out to leak: it can encode the token in a way no check lists. The defence against that is the token itself. Keep it for the factory alone, and revoke it when a run does something you cannot explain.
+
+In the build run, `publish` applies the patch and searches every changed file for the secret and its common encodings (base64, hex, URL). A hit, a binary file, a symlink, a mode change, or a change under `.github/`, `.gitattributes`, `.gitignore` or `.gitmodules` ends the run before any push, with a comment and `ready-for-human`. `GITHUB_TOKEN` cannot push a change to a workflow file in any case.
 
 The repo is public, so its run logs and artifacts are too.
 
@@ -38,7 +47,7 @@ The model's tools come from `--allowedTools` in `claude_args`:
 - `--disallowedTools "Bash(git push *),Bash(gh *)"`: a deny rule wins over any allow rule. It is not a security boundary, which is why the model also gets no token that can write.
 - `--permission-mode auto` is set by hand, so a run started by another workflow gets the same mode as one started by a label.
 
-Each run is one turn. The action exits when the model ends it, so nothing that waits for a later turn reports back. The runs deny `ScheduleWakeup`, `Monitor` and `CronCreate`, and set `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`. `BASH_MAX_TIMEOUT_MS` ends a command after five minutes in the scope run, and the model step's `timeout-minutes` ends the step after 45.
+Each run is one turn. The action exits when the model ends it, so nothing that waits for a later turn reports back. The runs deny `ScheduleWakeup`, `Monitor` and `CronCreate`, and set `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`. `BASH_MAX_TIMEOUT_MS` ends a command after five minutes in the scope run, and the model step's `timeout-minutes` ends the step after 45. In the build run a command gets ten minutes, and the job four hours.
 
 ## Dry run
 
@@ -51,12 +60,15 @@ Each run is one turn. The action exits when the model ends it, so nothing that w
 
 2. File a ticket whose finding you already know the answer to, and add `scope`.
 3. Read the scope comment. Check its evidence, its cases and the workflow's measurement. Read the transcript in the run's artifacts.
+4. Add `ready-for-agent`. Review the draft PR: the scorer's output before and after, the factory checks, the files. Check that CI and the guards ran on it.
+5. Close the PR without merging and delete its `factory/<issue>-<slug>` branch.
 
 ## Rules for changing the factory
 
 - Only `claim` and `publish` hold a token that can write. Never give the `work` job one, and never run `factory.py measure` or any of the model's code in `publish`.
+- In the build run, `publish` runs the project's code only before it applies the patch. After that it uses git and `python3 -I factory.py`, which needs only the standard library. A `uv run` there would build the patched project.
 - `publish` uses only `factory.py` from the default branch. Steps that run after the model in `work` use the copy saved before it.
-- Upload or post a file only after the scrub that covers it has succeeded.
+- Upload or post a file only after the scrub that covers it has succeeded. In `publish`, run `leaks` over every file whose text the job posts.
 - The `work` job never saves a cache. The model can write to it, and CI would restore it.
 - When the model step gets a new secret, add its name to every `scrub` call in that workflow.
 - Pass anything a person typed, such as a title or a branch name, to a script through `env:`, never inside `run:`.

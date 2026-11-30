@@ -7,23 +7,30 @@ How a research ticket becomes a pull request without a person at the keyboard. T
 | Label | Who sets it | What happens |
 |---|---|---|
 | `scope` | the owner | a scope run starts |
-| `ready-for-human` | a run that stopped | nothing. The owner reads the ticket |
+| `ready-for-agent` | the owner, after reading the scope comment | a build run starts |
+| `ready-for-human` | a run that stopped or failed a check | nothing. The owner reads the ticket and the draft PR |
 
 A run's first write removes the label that started it. That is the claim. A second run on the same ticket queues behind the first, finds the label gone and exits at once.
 
 Only the owner's label starts a run. A label from anyone else does nothing.
 
-Never add `scope` from inside a run. A run that needs a human ends with `ready-for-human` and a comment.
+Never add `scope` or `ready-for-agent` from inside a run. A run that needs a human ends with `ready-for-human` and a comment.
 
 ## Runs
 
 **Scope run.** It reads the ticket and checks the finding against the code. For a finding about what verielt blocks or allows, it writes eval cases: the query that shows the finding, with what verielt must report for it after the change, and a few correct queries that look like it and must stay allowed. It shows that each query it calls buggy gives a wrong answer on a small input. The workflow then measures the cases on `main` and posts one scope comment. The run writes nothing in the repo.
 
-The run is on GitHub Actions, in `.github/workflows/factory-scope.yml`. Its prompt and glue are under `.github/factory/`.
+**Build run.** It reads the newest scope comment and checks out `factory/<issue>-<slug>`, resuming the branch when it exists. The workflow copies the scope's cases into the suite, so the scorer fails until the change is built. The model builds the change, with three fix attempts at most after the checks first fail. The workflow then writes the scope's cases again, scores the evals and runs ruff, mypy and pytest. It opens or updates a draft PR whose body holds the model's account, the scorer's output before and after, and each check's result. When a check failed, the ticket gets `ready-for-human`. The run never merges and never marks the PR ready for review.
+
+The cases in the PR are always the ones in the scope comment. The job that pushes reads the comment itself and writes its cases over whatever the model's changes hold.
+
+A build run's push starts no CI by itself, because GitHub starts no run for a push made with the job's own token. So the run starts CI and the guards on the branch by hand. Their results show on the PR like any other.
+
+Both runs are on GitHub Actions, in `.github/workflows/factory-scope.yml` and `factory-build.yml`. Their prompts and glue are under `.github/factory/`.
 
 ## The scope comment
 
-The build run will read it by machine, so its shape is fixed:
+The build run reads it by machine, so its shape is fixed:
 
 1. The marker `<!-- factory:scope -->`.
 2. Prose for the owner: the finding, the evidence, the cases, the change, what is out of scope, and what the owner must decide.
@@ -56,9 +63,14 @@ To change a scope, edit the ticket or reply to the comment, then add `scope` aga
 1. File a ticket with the finding: what verielt gets wrong, why it matters, and a query or a source if you have one.
 2. Add `scope`.
 3. Read the scope comment. Check the evidence, the cases and each pin. Reply and add `scope` again until it is right.
+4. Add `ready-for-agent`.
+5. Review the draft PR: the scorer's output before and after, the checks, the diff. To have the agent address review comments, comment on the PR or the ticket and add `ready-for-agent` to the ticket again. To fix by hand, push to the branch.
+6. Merge.
+
+A guard on the PR may wait for you. "Protected files" fails when the change touches a file only you may change, and "New tests" fails when a new test passes without the change. Read what the guard printed. Add `protected-ok` or `tests-ok` to the PR when the change is right, and the guard runs again.
 
 ## Secrets and setup
 
 One repository secret: `CLAUDE_CODE_OAUTH_TOKEN`, from `claude setup-token`. Make it for the factory alone, so you can revoke it without touching anything else.
 
-The runs act as `github-actions[bot]`, through the token GitHub gives each job. They need no App.
+The runs act as `github-actions[bot]`, through the token GitHub gives each job. They need no App. One repository setting must be on, or the build run cannot open a PR: Settings, Actions, General, "Allow GitHub Actions to create and approve pull requests".

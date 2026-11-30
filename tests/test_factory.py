@@ -375,3 +375,148 @@ def test_model_error_is_nothing_for_a_missing_or_broken_log(
     (tmp_path / "broken.json").write_text("{not json")
     assert factory.main(["model-error", str(tmp_path / "broken.json")]) == 0
     assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize(
+    ("content", "found"),
+    [
+        (b"token = sk-ant-oat01-s3cret", True),
+        (b"c2stYW50LW9hdDAxLXMzY3JldA==", True),
+        (b"c2stYW50LW9hdDAxLXMzY3JldA", True),
+        (b"736b2d616e742d6f617430312d733363726574", True),
+        (b"SELECT order_date FROM orders\n", False),
+    ],
+    ids=["as is", "base64", "base64 unpadded", "hex", "clean"],
+)
+def test_leaks_finds_a_secret_as_is_or_encoded_and_only_then(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    content: bytes,
+    found: bool,
+) -> None:
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-s3cret")
+    monkeypatch.setenv("EMPTY_SECRET", "")
+    path = tmp_path / "file.txt"
+    path.write_bytes(content)
+    odd = tmp_path / "odd\nname.sql"
+    odd.write_bytes(b"clean")
+    (tmp_path / "list").write_bytes(f"{path}\0{odd}\0".encode())
+
+    code = factory.main(
+        ["leaks", str(tmp_path / "list"), "CLAUDE_CODE_OAUTH_TOKEN", "EMPTY_SECRET"]
+    )
+
+    captured = capsys.readouterr()
+    assert code == (1 if found else 0)
+    assert ("file.txt" in captured.err) == found
+    assert "sk-ant-oat01-s3cret" not in captured.out + captured.err
+
+
+def test_leaks_fails_closed_on_a_listed_path_it_cannot_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-s3cret")
+    (tmp_path / "list").write_bytes(f"{tmp_path / 'missing.txt'}\0".encode())
+
+    assert factory.main(["leaks", str(tmp_path / "list"), "CLAUDE_CODE_OAUTH_TOKEN"]) == 1
+    assert "missing.txt" in capsys.readouterr().err
+
+
+RULE = "src/verielt/static_analysis/rounding.py"
+CLEAN_PATCH = f"""diff --git a/{RULE} b/{RULE}
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/{RULE}
+@@ -0,0 +1 @@
++LIMIT = 1
+"""
+HEADER = f"diff --git a/{RULE} b/{RULE}"
+
+
+@pytest.mark.parametrize(
+    ("patch", "problem"),
+    [
+        (CLEAN_PATCH, None),
+        (CLEAN_PATCH.replace("new file mode 100644", "GIT binary patch"), "a binary file"),
+        (CLEAN_PATCH.replace("new file mode 100644", "new file mode 120000"), "a symlink"),
+        (CLEAN_PATCH.replace("new file mode 100644", "old mode 100644"), "a mode change"),
+        (
+            CLEAN_PATCH.replace(RULE, ".github/workflows/ci.yml"),
+            "a file the factory never changes: .github/workflows/ci.yml",
+        ),
+        (
+            CLEAN_PATCH.replace(RULE, "src/.gitattributes"),
+            "a file the factory never changes: src/.gitattributes",
+        ),
+        (
+            CLEAN_PATCH.replace(HEADER, 'diff --git "a/odd\\nname.sql" "b/odd\\nname.sql"'),
+            "a path git had to quote",
+        ),
+        (CLEAN_PATCH.replace(HEADER, "diff --git something"), "a header this check cannot read"),
+    ],
+)
+def test_patch_check_refuses_what_the_factory_never_pushes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], patch: str, problem: str | None
+) -> None:
+    path = tmp_path / "changes.patch"
+    path.write_text(patch)
+
+    code = factory.main(["patch-check", str(path)])
+
+    captured = capsys.readouterr()
+    if problem is None:
+        assert code == 0 and "only files the factory may change" in captured.out
+    else:
+        assert code == 1 and problem in captured.err
+
+
+@pytest.mark.parametrize(
+    ("paths", "summary", "numstat", "problem"),
+    [
+        ([RULE], f" create mode 100644 {RULE}\n", [f"1\t0\t{RULE}"], None),
+        (
+            [".github/factory/scope.md"],
+            "",
+            ["1\t1\t.github/factory/scope.md"],
+            "a file the factory never changes: .github/factory/scope.md",
+        ),
+        (
+            ["docs/.gitignore"],
+            "",
+            ["1\t0\tdocs/.gitignore"],
+            "a file the factory never changes: docs/.gitignore",
+        ),
+        (["run"], " mode change 100644 => 100755 run\n", ["0\t0\trun"], "a mode change"),
+        (["link"], " create mode 120000 link\n", ["1\t0\tlink"], "a symlink"),
+        (["vendor"], " create mode 160000 vendor\n", ["1\t0\tvendor"], "a submodule"),
+        (["a.sql", "b.sql"], " rename a.sql => b.sql (100%)\n", ["0\t0\tb.sql"], "a rename"),
+        (
+            ["docs/x.png"],
+            " create mode 100644 docs/x.png\n",
+            ["-\t-\tdocs/x.png"],
+            "a binary file: docs/x.png",
+        ),
+    ],
+)
+def test_staged_check_refuses_what_git_says_the_patch_did(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    paths: list[str],
+    summary: str,
+    numstat: list[str],
+    problem: str | None,
+) -> None:
+    (tmp_path / "paths").write_bytes(b"".join(p.encode() + b"\0" for p in paths))
+    (tmp_path / "summary").write_text(summary)
+    (tmp_path / "numstat").write_bytes(b"".join(n.encode() + b"\0" for n in numstat))
+    files = [str(tmp_path / name) for name in ("paths", "summary", "numstat")]
+
+    code = factory.main(["staged-check", *files])
+
+    captured = capsys.readouterr()
+    if problem is None:
+        assert code == 0 and "the factory may change" in captured.out
+    else:
+        assert code == 1 and problem in captured.err
