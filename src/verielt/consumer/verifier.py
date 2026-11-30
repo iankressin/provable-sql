@@ -249,7 +249,8 @@ def _required_invariant(check_id: str, invariants: Sequence[CheckResult]) -> Che
 def _check_freshness(timestamp_utc: str, max_age_hours: float, now: datetime) -> CheckItem:
     age = now - datetime.fromisoformat(timestamp_utc)
     detail = f"signed at {timestamp_utc}, checked at {now:%Y-%m-%dT%H:%M:%SZ}"
-    if age > timedelta(hours=max_age_hours):
+    # timedelta(hours=max_age_hours) overflows for a large limit; a float division does not.
+    if age / timedelta(hours=1) > max_age_hours:
         detail += f"; the policy allows {max_age_hours:g} hours"
         return CheckItem("freshness", ReasonCode.EVIDENCE_TOO_OLD, detail)
     return _check("freshness", -age <= CLOCK_SKEW, ReasonCode.EVIDENCE_FROM_FUTURE, detail)

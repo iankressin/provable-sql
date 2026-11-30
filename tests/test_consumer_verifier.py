@@ -326,6 +326,17 @@ def test_freshness_allows_max_age_hours_and_5_minutes_of_clock_skew(
     assert failed_codes(verify(published, policy, now)) == codes
 
 
+def test_a_max_age_too_large_for_a_timedelta_still_checks_freshness(
+    published: PublishedProduct, policy: Path
+) -> None:
+    edit_policy(policy, max_age_hours=1.0e11)
+
+    report = verify(published, policy, FIXED_NOW + timedelta(days=3650))
+
+    assert report.verified
+    assert names(report) == FOLDER_CHECKS
+
+
 @pytest.mark.parametrize(
     "contents",
     [
