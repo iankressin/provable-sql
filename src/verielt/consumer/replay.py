@@ -22,9 +22,9 @@ from verielt.evidence import (
     ProvenanceArtifact,
     load_evidence,
 )
-from verielt.results import CheckResult, StaticCheckResult
+from verielt.results import CheckResult, FuzzResult, StaticCheckResult
 from verielt.runtime.hashing import fold_type, read_parquet, table_digest, type_name
-from verielt.runtime.wap_runner import AuditOutcome, audit, read_inputs
+from verielt.runtime.wap_runner import AuditOutcome, AuditStage, audit, read_inputs
 from verielt.static_analysis import check_sql
 from verielt.verification import fuzz
 
@@ -107,7 +107,8 @@ def replay(
     if changed:
         return report("not_reproduced", changed, versions=versions)
 
-    static = _static_differences(check_sql(loaded.spec, loaded.sql_text), payload.static_checks)
+    static = check_sql(loaded.spec, loaded.sql_text)
+    rerun: FuzzResult | None = None
     fuzz_differences: list[Difference] = []
     notes: list[str] = []
     recorded = payload.fuzz_checks
@@ -126,9 +127,10 @@ def replay(
         outcome = audit(loaded, tables, Path(folder))
         output = _output_differences(outcome, Path(folder), signed, published, grain)
     differences = [
+        *_failed_here(static, rerun, outcome.stage),
         *output,
         *_sidecar_differences(outcome.sidecar, artifacts.provenance),
-        *static,
+        *_static_differences(static, payload.static_checks),
         *fuzz_differences,
         *_check_differences("input_checks", outcome.input_checks, payload.input_checks),
         *_check_differences("runtime_invariants", outcome.invariants, payload.runtime_invariants),
@@ -159,6 +161,22 @@ def _failed_trust_checks(
         for check in checks
         if not check.passed
     ]
+
+
+def _failed_here(
+    static: StaticCheckResult, rerun: FuzzResult | None, stage: AuditStage | None
+) -> list[Difference]:
+    """The replay's own checks that failed; no tolerance accepts one, whatever the evidence says."""
+    failed: list[Difference] = []
+    if not static.passed:
+        detail = f"the replay's static checks failed; {_static_summary(static)}"
+        failed.append(Difference("static_checks", detail))
+    if rerun is not None and not rerun.passed:
+        detail = f"the replay's fuzzer found a counterexample with seed {rerun.seed}"
+        failed.append(Difference("fuzz_checks", detail))
+    if stage is not None:
+        failed.append(Difference("audit", f"the replay's audit failed at the {stage} stage"))
+    return failed
 
 
 def _version_notes(versions: Mapping[str, VersionPair]) -> list[str]:

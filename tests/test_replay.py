@@ -16,13 +16,17 @@ import yaml
 from conftest import PRODUCT, PublishedProduct, resign_evidence
 
 import verielt
-from verielt import generate_keypair, write_policy
+from verielt import generate_keypair, run_pipeline, write_policy
 from verielt.contracts import LoadedContract
 from verielt.errors import VerieltError
+from verielt.evidence import load_evidence
+from verielt.results import CounterexampleWitness, FuzzResult
 from verielt.runtime.hashing import compute_table_digest
+from verielt.runtime.layout import run_artifacts
 from verielt.runtime.wap_runner import AuditOutcome
 
 replay_module = importlib.import_module("verielt.consumer.replay")
+wap_runner_module = importlib.import_module("verielt.runtime.wap_runner")
 real_audit = replay_module.audit
 VersionPair = replay_module.VersionPair
 
@@ -397,6 +401,81 @@ def test_each_check_result_is_compared_with_the_evidence(
 
     assert report.outcome == outcome
     assert names(report) == differences
+
+
+def test_a_signed_run_whose_audit_fails_here_too_is_not_reproduced(
+    published_copy: PublishedProduct, policy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A producer whose tool signs a failed audit; the replay fails the same checks the same way."""
+    correct = published_copy.example_dir / "models" / "mart_daily_revenue.sql"
+    sql = published_copy.root / "drop_day.sql"
+    # Passes the static checks, but loses a day of revenue, so two invariants fail.
+    sql.write_text(
+        f"SELECT * FROM ({correct.read_text(encoding='utf-8')}) "
+        "WHERE order_date <> DATE '2026-10-01'",
+        encoding="utf-8",
+    )
+    real_runner_audit = wap_runner_module.audit
+
+    def signs_anyway(*args: Any) -> AuditOutcome:
+        return dataclasses.replace(real_runner_audit(*args), stage=None)
+
+    monkeypatch.setattr(wap_runner_module, "audit", signs_anyway)
+    result = run_pipeline(
+        published_copy.contract_path,
+        published_copy.publish_dir,
+        published_copy.keys.private_path,
+        sql_path=sql,
+        run_fuzzer=False,
+    )
+    assert result.run_dir is not None, result
+    evidence = run_artifacts(result.run_dir, PRODUCT).evidence
+    failed = {c.id for c in load_evidence(evidence)[0].payload.runtime_invariants if not c.passed}
+    assert failed == {CONSERVATION, "inv_reference_equivalence"}
+
+    report = replay_module.replay(
+        published_copy.contract_path, evidence, policy, sql_path=sql, accept_tolerance=1.0
+    )
+
+    assert (report.outcome, report.exit_code) == ("not_reproduced", 1)
+    assert names(report) == ["audit"]
+    assert "invariants" in report.differences[0].detail
+    assert report.max_float_rel_diff is None
+
+
+def test_static_checks_that_fail_here_are_not_reproduced_though_the_evidence_agrees(
+    published_copy: PublishedProduct, policy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    resign(published_copy, failing_static_checks)
+    recorded = load_evidence(published_copy.artifacts.evidence)[0].payload.static_checks
+    monkeypatch.setattr(replay_module, "check_sql", lambda spec, sql: recorded)
+
+    report = replay(published_copy, policy, accept_tolerance=1.0)
+
+    assert (report.outcome, report.exit_code) == ("not_reproduced", 1)
+    assert names(report) == ["static_checks"]
+    assert "SEM003" in report.differences[0].detail
+    assert report.max_float_rel_diff is None
+
+
+def test_a_fuzzer_that_fails_here_is_not_reproduced_though_the_evidence_agrees(
+    published_copy: PublishedProduct, policy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_fuzz = replay_module.fuzz
+    witness = CounterexampleWitness(inputs={}, output=[], failures=[])
+
+    def failing_fuzz(*args: Any) -> FuzzResult:
+        rerun: FuzzResult = real_fuzz(*args)
+        return rerun.model_copy(update={"passed": False, "witness": witness})
+
+    monkeypatch.setattr(replay_module, "fuzz", failing_fuzz)
+    resign(published_copy, setting(False, "fuzz_checks", "passed"))
+
+    report = replay(published_copy, policy, run_fuzzer=True, accept_tolerance=1.0)
+
+    assert (report.outcome, report.exit_code) == ("not_reproduced", 1)
+    assert names(report) == ["fuzz_checks"]
+    assert report.max_float_rel_diff is None
 
 
 def drifting(edit: Callable[[pa.Table], pa.Table]) -> Audit:
