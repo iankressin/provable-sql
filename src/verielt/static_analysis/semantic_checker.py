@@ -370,21 +370,16 @@ def _set_operation_shape(scope: Scope, shapes: Mapping[Scope, TableShape]) -> Ta
     ) or list(query.named_selects)
     # Without ALL, duplicate rows are removed, as SELECT DISTINCT does, so no row repeats.
     dedup = query.args.get("distinct") is True
-    readable = [
-        (branch, shape) for branch, shape in known if by_name or len(shape.columns) == len(names)
-    ]
-    if len(readable) != len(found):
-        # Columns cannot be matched, so no unit is vouched for, and every column keeps
-        # any fan-out a branch carries.
-        repeated = {
-            fanout: frozenset(names)
-            for _, shape in ([] if dedup else known)
-            for fanout in shape.repeated
-        }
-        return TableShape({name: OPAQUE for name in names}, None, repeated)
+    matched = len(known) == len(found)
     columns: dict[str, list[ColumnMeta]] = {name: [] for name in names}
     carried: defaultdict[Fanout, set[str]] = defaultdict(set)
-    for branch, shape in readable:
+    for branch, shape in known:
+        if not by_name and len(shape.columns) != len(names):
+            # This branch's columns cannot be matched, so every column keeps its fan-out.
+            matched = False
+            for fanout in {} if dedup else shape.repeated:
+                carried[fanout].update(names)
+            continue
         rename = (
             {name: name for name in shape.columns}
             if by_name
@@ -396,7 +391,8 @@ def _set_operation_shape(scope: Scope, shapes: Mapping[Scope, TableShape]) -> Ta
                 columns[rename[name]].append(meta.map_varies(partial(_renamed, rename)))
         for fanout, repeats in ({} if dedup else shape.repeated).items():
             carried[fanout].update(rename[name] for name in repeats)
-    merged = {name: _merged(metas) for name, metas in columns.items()}
+    # When a branch cannot be matched, no unit is vouched for.
+    merged = {name: _merged(metas) if matched else OPAQUE for name, metas in columns.items()}
     return TableShape(merged, None, {fanout: frozenset(n) for fanout, n in carried.items()})
 
 
