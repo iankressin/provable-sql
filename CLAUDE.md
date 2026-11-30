@@ -17,7 +17,7 @@ A change is done when all five pass. CI (`.github/workflows/ci.yml`) runs them o
 ## Where things are
 
 - `src/verielt/contracts/` loads and validates a contract or a consumer policy.
-- `src/verielt/static_analysis/` holds the static rules, `SEM001` to `SEM007`. They read the SQL and never run it.
+- `src/verielt/static_analysis/` holds the static rules, whose ids start with `SEM`. They read the SQL and never run it.
 - `src/verielt/verification/` holds the fuzzer, the input checks and the invariants.
 - `src/verielt/runtime/` runs the SQL in DuckDB, records provenance, hashes, signs and publishes. `wap_runner.py` has `run_pipeline`, which ties the steps together.
 - `evals/` holds the scorer and the eval suites.
