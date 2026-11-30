@@ -10,6 +10,7 @@ Exit codes: 0 done, 1 the input is not what the contract in docs/factory.md says
 """
 
 import argparse
+import base64
 import json
 import os
 import re
@@ -21,7 +22,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 MARKER = "<!-- factory:scope -->"
 KEYS = {"slug", "summary", "suite"}
@@ -37,6 +38,11 @@ ANY_FENCE = re.compile(r"(^```.*?(?:^```[^\n]*$|\Z))", re.MULTILINE | re.DOTALL)
 HTML_COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
 TRUSTED = {"OWNER", "MEMBER", "COLLABORATOR"}
 FENCE = "```"
+# What a factory PR never changes: the factory itself, git's own settings, and anything under .git.
+FORBIDDEN_PATH = re.compile(r"^\.github/|(^|/)\.git(attributes|modules|ignore)?$|^\.git/")
+DIFF_HEADER = re.compile(
+    r'^diff --git (?:"a/((?:[^"\\]|\\.)*)"|a/(\S+)) (?:"b/((?:[^"\\]|\\.)*)"|b/(\S+))$'
+)
 MAX_SUITE_FILES = 40
 MAX_FILE_CHARS = 20_000
 # GitHub refuses a comment longer than 65,536 characters.
@@ -405,6 +411,89 @@ def scrub(folder: Path, secrets: list[str]) -> int:
     return changed
 
 
+def encodings(secret: str) -> set[bytes]:
+    """Every form of the secret as a careless or hostile hand might write it into a file: as is, in
+    lower and upper case, base64 in both alphabets with and without padding, hex in both cases, and
+    URL-encoded."""
+    out: set[bytes] = set()
+    for form in forms(secret):
+        raw = form.encode()
+        hexed = raw.hex()
+        out.update({raw, raw.lower(), raw.upper(), hexed.encode(), hexed.upper().encode()})
+        out.add(quote(form, safe="").encode())
+        for encode in (base64.b64encode, base64.urlsafe_b64encode):
+            encoded = encode(raw)
+            out.update({encoded, encoded.rstrip(b"=")})
+    return out
+
+
+def leaks(paths: list[Path], secrets: list[str]) -> list[str]:
+    """The files among paths that hold a secret in any of its encodings. Trusted code runs it on the
+    files a patch produced, since masking the patch's text misses an encoded copy. A listed path
+    that is not a file is an error, not a skip: the list came from git, and a file the check cannot
+    read is a file it cannot clear."""
+    wanted = [form for secret in secrets if secret for form in encodings(secret)]
+    found = []
+    for path in paths:
+        if not path.is_file():
+            raise Invalid(f"{path} is listed but is not a file the check can read")
+        data = path.read_bytes()
+        if any(form in data for form in wanted):
+            found.append(str(path))
+    return found
+
+
+def patch_problems(patch: str) -> list[str]:
+    """Why a patch must not be applied: a binary file, a symlink, a mode change, a path git had to
+    quote, or a path the factory never changes. Parsed from the patch's own headers, and a header
+    this cannot read counts against the patch."""
+    problems = []
+    for line in patch.splitlines():
+        if line.startswith("GIT binary patch"):
+            problems.append("a binary file")
+        elif line.startswith(("new file mode 120000", "new mode 120000")):
+            problems.append("a symlink")
+        elif line.startswith("old mode "):
+            problems.append("a mode change")
+        elif line.startswith("diff --git "):
+            match = DIFF_HEADER.match(line)
+            if not match:
+                problems.append(f"a header this check cannot read: {line[:80]}")
+                continue
+            quoted_a, plain_a, quoted_b, plain_b = match.groups()
+            if quoted_a is not None or quoted_b is not None:
+                problems.append("a path git had to quote")
+            for path in (plain_a, plain_b):
+                if path and FORBIDDEN_PATH.search(path):
+                    problems.append(f"a file the factory never changes: {path}")
+    return sorted(set(problems))
+
+
+def staged_problems(paths: list[str], summary: str, numstat: list[str]) -> list[str]:
+    """Why the index must not be committed, with git as the authority on what the patch did: a path
+    the factory never changes, a mode change, a symlink, a submodule, a rename or copy, or a binary
+    file. `paths` is `git diff --cached -z --name-only --no-renames`, `summary` is
+    `git diff --cached --summary`, and `numstat` is `git diff --cached -z --numstat --no-renames`,
+    where a binary file shows as `-\t-`."""
+    problems = [
+        f"a file the factory never changes: {path}" for path in paths if FORBIDDEN_PATH.search(path)
+    ]
+    for line in summary.splitlines():
+        line = line.strip()
+        if line.startswith("mode change"):
+            problems.append("a mode change")
+        elif line.startswith(("create mode 120000", "delete mode 120000")):
+            problems.append("a symlink")
+        elif line.startswith(("create mode 160000", "delete mode 160000")):
+            problems.append("a submodule")
+        elif line.startswith(("rename ", "copy ")):
+            problems.append("a rename or copy")
+    for record in numstat:
+        if record.startswith("-\t-\t"):
+            problems.append(f"a binary file: {record.split(chr(9), 2)[-1]}")
+    return sorted(set(problems))
+
+
 def read_text(path: Path) -> str:
     if not path.is_file():
         raise Invalid(f"{path} does not exist")
@@ -477,6 +566,13 @@ def ticket_command(folder: Path) -> str:
     return ticket(read_json(folder / "issue.json"), read_json(folder / "comments.json"), pull)
 
 
+def _records(path: Path) -> list[bytes]:
+    """The NUL-separated records of a file `git diff -z` wrote."""
+    if not path.is_file():
+        raise Invalid(f"{path} does not exist")
+    return [part for part in path.read_bytes().split(b"\0") if part]
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="factory.py", description=(__doc__ or "").split("\n\n")[0]
@@ -522,6 +618,30 @@ def main(argv: list[str] | None = None) -> int:
     )
     model_error_parser.add_argument("execution_file", type=Path)
 
+    leaks_parser = commands.add_parser(
+        "leaks",
+        help="exit 1 and name the files listed in <list>, NUL-separated as `git diff -z` writes "
+        "them, that hold the value of a named environment variable in any common encoding",
+    )
+    leaks_parser.add_argument("list", type=Path)
+    leaks_parser.add_argument("names", nargs="+", metavar="NAME")
+
+    patch_check = commands.add_parser(
+        "patch-check",
+        help="exit 1 and say why when <patch> holds a binary file, a symlink, a mode change, a "
+        "quoted path or a file the factory never changes",
+    )
+    patch_check.add_argument("patch", type=Path)
+
+    staged_check = commands.add_parser(
+        "staged-check",
+        help="exit 1 and say why when the index git staged from a patch holds a file the factory "
+        "never changes, a mode change, a symlink, a rename or a binary file",
+    )
+    staged_check.add_argument("paths", type=Path, help="git diff --cached -z --name-only")
+    staged_check.add_argument("summary", type=Path, help="git diff --cached --summary")
+    staged_check.add_argument("numstat", type=Path, help="git diff --cached -z --numstat")
+
     scrub_parser = commands.add_parser(
         "scrub", help="replace the values of the named environment variables with *** under <dir>"
     )
@@ -547,6 +667,29 @@ def main(argv: list[str] | None = None) -> int:
             output = ticket_command(args.dir)
         elif args.command == "model-error":
             output = model_error(args.execution_file)
+        elif args.command == "leaks":
+            listed = [Path(os.fsdecode(part)) for part in _records(args.list)]
+            found = leaks(listed, [os.environ.get(name, "") for name in args.names])
+            if found:
+                print(
+                    "a secret, or an encoding of one, is in: " + ", ".join(found), file=sys.stderr
+                )
+                return 1
+            output = f"no secret in {len(listed)} file(s)\n"
+        elif args.command == "patch-check":
+            problems = patch_problems(read_text(args.patch))
+            if problems:
+                print("; ".join(problems), file=sys.stderr)
+                return 1
+            output = "the patch changes only files the factory may change\n"
+        elif args.command == "staged-check":
+            staged = [os.fsdecode(part) for part in _records(args.paths)]
+            numstat = [os.fsdecode(part) for part in _records(args.numstat)]
+            problems = staged_problems(staged, read_text(args.summary), numstat)
+            if problems:
+                print("; ".join(problems), file=sys.stderr)
+                return 1
+            output = f"the index holds {len(staged)} file(s) the factory may change\n"
         else:
             secrets = [os.environ.get(name, "") for name in args.names]
             output = f"scrubbed {scrub(args.dir, secrets)} file(s) under {args.dir}\n"
