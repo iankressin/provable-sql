@@ -46,6 +46,7 @@ accepts DuckDB SQL only.
 | The numbers match business intent. | Only the intent written as invariants in the contract. | A rule nobody wrote is a rule nobody checks. |
 | A business owner approved the invariants. | No | The policy records which contract the consumer accepted, not who reviewed it. |
 | The inputs were complete and correct. | No | Input fingerprints show which inputs were used. Input checks show they met the contract's declared assumptions, not that they were right. |
+| The output is the producer's latest run. | No | Anyone who can write the publish folder can point `CURRENT` at an older signed run. The policy's `max_age_hours` bounds how old it can be. |
 
 "Proof-carrying" fits the first three rows, and the fourth for consumers who
 replay. For the rest, the evidence is a signed claim: the producer cannot deny
@@ -3013,7 +3014,7 @@ the "Fail closed" rule requires.
 
 *   **Compilation/Build**: `uv sync` installs the package and the dev group from
     `uv.lock`.
-*   **Test suite**: `uv run pytest -v`; all 11 test modules pass. The suite
+*   **Test suite**: `uv run pytest -v`; all 12 test modules pass. The suite
     should finish in under 15 seconds on a developer laptop. That is a target
     to watch, not a pass condition; only the `perf` test asserts a time.
 *   **Static Analysis & Linting**: `uv run ruff check` and
