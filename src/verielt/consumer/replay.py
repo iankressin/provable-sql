@@ -76,6 +76,9 @@ def replay(
 ) -> ReplayReport:
     """Re-runs a signed run on the consumer's machine and compares the result with the evidence.
 
+    It also checks the published output and sidecar in the evidence file's folder against their
+    signed fingerprints, but not the policy's requirements or the evidence's age.
+
     Raises for a problem in the arguments, the policy, the evidence file, the contract or the
     inputs. Writes nothing outside a temporary folder.
     """
@@ -120,16 +123,15 @@ def replay(
             loaded, loaded.sql_text, recorded.num_cases, recorded.seed, recorded.max_shrink_runs
         )
         fuzz_differences = _field_differences("fuzz_checks", rerun, recorded, _FUZZ_FIELDS)
-    signed = artifacts.output
-    published = Path(evidence_path).parent / signed.path
+    evidence_dir = Path(evidence_path).parent
     grain = loaded.spec.output.grain or []
     with tempfile.TemporaryDirectory(prefix="verielt-replay-") as folder:
         outcome = audit(loaded, tables, Path(folder))
-        output = _output_differences(outcome, Path(folder), signed, published, grain)
+        output = _output_differences(outcome, Path(folder), artifacts.output, evidence_dir, grain)
     differences = [
         *_failed_here(static, rerun, outcome.stage),
         *output,
-        *_sidecar_differences(outcome.sidecar, artifacts.provenance),
+        *_sidecar_differences(outcome.sidecar, artifacts.provenance, evidence_dir),
         *_static_differences(static, payload.static_checks),
         *fuzz_differences,
         *_check_differences("input_checks", outcome.input_checks, payload.input_checks),
@@ -209,30 +211,52 @@ def _output_differences(
     outcome: AuditOutcome,
     out_dir: Path,
     signed: OutputArtifact,
-    published: Path,
+    evidence_dir: Path,
     grain: Sequence[str],
 ) -> list[Difference]:
+    """Checks the replay's output and the published one against the signed fingerprint.
+
+    When only the replay's differs, compares the two outputs cell by cell.
+    """
     name = "artifacts.output"
-    if outcome.output is None:
-        detail = f"the replay wrote no output; its audit stopped at {outcome.stage}"
-        return [Difference(name, detail)]
-    ours, theirs = outcome.output.logical_digest_sha256, signed.logical_digest_sha256
-    if ours == theirs:
-        return []
+    theirs = signed.logical_digest_sha256
+    published_table, problem = _published_file(evidence_dir / signed.path, theirs)
+    output = outcome.output
+    if (
+        output is not None
+        and output.logical_digest_sha256 != theirs
+        and published_table is not None
+    ):
+        replayed_table = read_parquet(out_dir / output.path)
+        return [_join_on_grain(name, replayed_table, published_table, grain)]
+    ours = None if output is None else output.logical_digest_sha256
+    return _file_differences(name, "output", ours, theirs, problem)
+
+
+def _published_file(path: Path, signed: str) -> tuple[pa.Table | None, str | None]:
+    """The published file when it matches its signed fingerprint, else the problem with it."""
     try:
-        published_table = read_parquet(published)
-        _, on_disk = table_digest(published_table)
+        table = read_parquet(path)
+        _, digest = table_digest(table)
     except VerieltError as exc:
-        detail = f"replay: {ours}; signed: {theirs}; cannot read the published output: {exc}"
-        return [Difference(name, detail)]
-    if on_disk != theirs:
-        detail = (
-            f"replay: {ours}; signed: {theirs}; the published output, {on_disk}, does not match "
-            "the signed fingerprint either, so replay cannot compare cells"
-        )
-        return [Difference(name, detail)]
-    replayed_table = read_parquet(out_dir / outcome.output.path)
-    return [_join_on_grain(name, replayed_table, published_table, grain)]
+        return None, f"cannot read the published file: {exc}"
+    if digest != signed:
+        return None, f"the published {path.name} has {digest}, not the signed fingerprint"
+    return table, None
+
+
+def _file_differences(
+    name: str, what: str, replayed: str | None, signed: str, problem: str | None
+) -> list[Difference]:
+    """One difference that names whatever does not match the signed fingerprint, or none."""
+    details = []
+    if replayed is None:
+        details.append(f"the replay wrote no {what}")
+    elif replayed != signed:
+        details.append(f"replay: {replayed}; signed: {signed}")
+    if problem is not None:
+        details.append(problem)
+    return [Difference(name, "; ".join(details))] if details else []
 
 
 def _join_on_grain(
@@ -282,15 +306,12 @@ def _rows_by_grain(
 
 
 def _sidecar_differences(
-    sidecar: ProvenanceArtifact | None, signed: ProvenanceArtifact
+    sidecar: ProvenanceArtifact | None, signed: ProvenanceArtifact, evidence_dir: Path
 ) -> list[Difference]:
-    name = "artifacts.provenance"
-    if sidecar is None:
-        return [Difference(name, "the replay wrote no provenance sidecar")]
-    if sidecar.logical_digest_sha256 == signed.logical_digest_sha256:
-        return []
-    detail = f"replay: {sidecar.logical_digest_sha256}; signed: {signed.logical_digest_sha256}"
-    return [Difference(name, detail)]
+    theirs = signed.logical_digest_sha256
+    _, problem = _published_file(evidence_dir / signed.path, theirs)
+    ours = None if sidecar is None else sidecar.logical_digest_sha256
+    return _file_differences("artifacts.provenance", "provenance sidecar", ours, theirs, problem)
 
 
 def _static_differences(replayed: StaticCheckResult, signed: StaticCheckResult) -> list[Difference]:

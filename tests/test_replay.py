@@ -594,6 +594,52 @@ def test_published_output_that_is_not_the_signed_one_is_not_compared(
     assert "signed fingerprint" in report.differences[0].detail
 
 
+def add_to_first_gross_revenue(path: Path) -> None:
+    edit_column(path, "gross_revenue", lambda values: [values[0] + 1.0, *values[1:]])
+
+
+def drop_first_order_id(path: Path) -> None:
+    edit_column(path, "_prov_orders", lambda values: [values[0][1:], *values[1:]])
+
+
+@pytest.mark.parametrize(
+    ("artifact", "change", "name", "detail"),
+    [
+        pytest.param(
+            "data", add_to_first_gross_revenue, "artifacts.output", "signed fingerprint", id="cell"
+        ),
+        pytest.param("data", Path.unlink, "artifacts.output", "cannot read", id="output gone"),
+        pytest.param(
+            "provenance", Path.unlink, "artifacts.provenance", "cannot read", id="sidecar gone"
+        ),
+        pytest.param(
+            "provenance",
+            drop_first_order_id,
+            "artifacts.provenance",
+            "signed fingerprint",
+            id="sidecar ID",
+        ),
+    ],
+)
+def test_a_published_file_beside_the_evidence_that_is_not_the_signed_one_is_not_reproduced(
+    published_copy: PublishedProduct,
+    policy: Path,
+    artifact: str,
+    change: Callable[[Path], None],
+    name: str,
+    detail: str,
+) -> None:
+    """The replay matches the evidence, but the files a consumer would read do not."""
+    change(getattr(published_copy.artifacts, artifact))
+
+    report = replay(published_copy, policy, accept_tolerance=1.0)
+
+    assert (report.outcome, report.exit_code) == ("not_reproduced", 1)
+    assert names(report) == [name]
+    assert detail in report.differences[0].detail
+    assert report.max_float_rel_diff is None
+
+
 @pytest.mark.parametrize("tolerance", [-1e-9, math.nan, math.inf])
 def test_tolerance_that_is_not_a_finite_non_negative_number_raises(
     published: PublishedProduct, policy: Path, tolerance: float
