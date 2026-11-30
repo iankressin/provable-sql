@@ -10,8 +10,7 @@ import pyarrow.parquet as pq
 import pytest
 from conftest import PRODUCT, PublishedProduct
 
-from verielt import run_pipeline
-from verielt.consumer.tracer import trace_output_row
+from verielt import run_pipeline, trace_output_row
 from verielt.contracts import load_contract
 from verielt.errors import TraceError, VerieltError
 from verielt.evidence import load_evidence
