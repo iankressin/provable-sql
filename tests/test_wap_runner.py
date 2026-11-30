@@ -17,7 +17,7 @@ import yaml
 from conftest import FIXED_NOW, PRODUCT, PublishedProduct, make_data
 
 import verielt
-from verielt import check_sql, fuzz, load_contract
+from verielt import check_sql, fuzz, load_contract, verify_dataset, write_policy
 from verielt.contracts import LoadedContract
 from verielt.errors import ContractError, KeyFileError, VerieltError
 from verielt.evidence import EvidencePayload, FailedRun, Product, load_evidence
@@ -184,13 +184,18 @@ def test_success_publishes_three_files_and_points_current_at_them(
     assert list((published.product_dir / ".staging").iterdir()) == []
 
 
-def test_evidence_is_signed_and_fingerprints_the_files(published: PublishedProduct) -> None:
+def test_evidence_is_signed_and_fingerprints_the_files(
+    published: PublishedProduct, tmp_path: Path
+) -> None:
     bundle, raw = load_evidence(published.artifacts.evidence)
     artifacts = bundle.payload.artifacts
     loaded = load_contract(published.contract_path)
+    policy = write_policy(
+        PRODUCT, published.contract_path, published.keys.public_path, tmp_path / "policy.yaml"
+    )
 
-    # WP-6: also assert that verify_dataset accepts this evidence.
     assert verify_bundle_signature(bundle, load_public_key(published.keys.public_path), raw)
+    assert verify_dataset(published.product_dir, policy, now=FIXED_NOW).verified
     assert bundle.signature.key_id == published.keys.key_id
     assert (artifacts.output.row_count, artifacts.output.logical_digest_sha256) == (
         compute_table_digest(published.artifacts.data)

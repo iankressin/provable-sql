@@ -1,3 +1,4 @@
+from verielt.consumer import verify_dataset
 from verielt.contracts import load_contract, load_policy, write_policy
 from verielt.runtime import generate_keypair
 from verielt.runtime.wap_runner import run_pipeline
@@ -14,5 +15,6 @@ __all__ = [
     "load_contract",
     "load_policy",
     "run_pipeline",
+    "verify_dataset",
     "write_policy",
 ]
