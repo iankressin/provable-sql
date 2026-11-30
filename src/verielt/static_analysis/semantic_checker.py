@@ -31,6 +31,7 @@ from verielt.static_analysis.units import (
     aggregate_argument,
     build_env,
     column_meta,
+    filtered,
     finding,
     infer,
 )
@@ -227,8 +228,9 @@ def mixed_unit_agg(context: Context) -> list[SemanticViolation]:
     found = []
     for scope in context.scopes:
         for aggregate in scope.aggregates(exp.Sum, exp.Avg):
-            meta, _ = infer(aggregate_argument(aggregate), scope.env)
-            if scope.env.mixes_units(meta.unit):
+            env = filtered(scope.env, aggregate.parent)
+            meta, _ = infer(aggregate_argument(aggregate), env)
+            if env.mixes_units(meta.unit):
                 message = (
                     f"{aggregate.key.upper()} over values in {meta.unit}, which changes from row "
                     "to row; convert them, filter to one unit, or group by the unit column"

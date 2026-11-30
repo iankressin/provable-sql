@@ -6,7 +6,7 @@ from sqlglot import exp
 
 from verielt.contracts.models import ColumnSpec
 from verielt.results import SemanticViolation, Severity
-from verielt.static_analysis.lineage import DIALECT
+from verielt.static_analysis.lineage import DIALECT, and_terms
 
 UNIT_MISMATCH = "SEM002_UNIT_MISMATCH"
 SELF = ""
@@ -90,6 +90,19 @@ class Env:
     def aliases(self, node: exp.Expr) -> set[str]:
         return {found[0] for column in node.find_all(exp.Column) if (found := self.resolve(column))}
 
+    def narrowed(self, terms: Iterable[exp.Expr]) -> "Env":
+        fixed = dict(_narrowings(self, terms))
+        if not fixed:
+            return self
+        sources = {
+            alias: {
+                name: meta.map_varies(lambda unit: fixed.get(unit, unit))
+                for name, meta in columns.items()
+            }
+            for alias, columns in self.sources.items()
+        }
+        return Env(sources, self.grouped, self.mixed_units_allowed)
+
     def mixes_units(self, unit: Unit) -> bool:
         return (
             isinstance(unit, Varies) and unit not in self.grouped and not self.mixed_units_allowed
@@ -117,14 +130,7 @@ def build_env(
     mixed_units_allowed: bool,
 ) -> Env:
     visible = Env(sources)
-    fixed = dict(_narrowings(visible, where_terms))
-    narrowed = {
-        alias: {
-            name: meta.map_varies(lambda unit: fixed.get(unit, unit))
-            for name, meta in columns.items()
-        }
-        for alias, columns in sources.items()
-    }
+    narrowed = visible.narrowed(where_terms).sources
     grouped = frozenset(
         Varies(*found)
         for key in group_by
@@ -157,22 +163,34 @@ def infer(expression: exp.Expr, env: Env) -> tuple[ColumnMeta, list[SemanticViol
         case exp.Query():
             return OPAQUE, []
         case exp.Add() | exp.Sub():
-            return _shared(expression, [expression.left, expression.right], [], env)
+            values = [expression.left, expression.right]
+            return _shared(expression, [(node, env) for node in values], [], env)
         case exp.Coalesce():
-            return _shared(expression, [expression.this, *expression.expressions], [], env)
+            values = [expression.this, *expression.expressions]
+            return _shared(expression, [(node, env) for node in values], [], env)
         case exp.Case():
             ifs = expression.args.get("ifs") or []
-            values = [branch.args["true"] for branch in ifs]
+            # A searched CASE reaches a THEN only when its WHEN holds, so that WHEN narrows
+            # the THEN value. The ELSE runs when no WHEN holds, which narrows nothing.
+            searched = expression.this is None
+            branches = [
+                (branch.args["true"], _when(env, branch.this) if searched else env)
+                for branch in ifs
+            ]
             conditions = [branch.this for branch in ifs]
             return _shared(
                 expression,
-                values + _present(expression.args.get("default")),
+                branches + [(node, env) for node in _present(expression.args.get("default"))],
                 conditions + _present(expression.this),
                 env,
             )
         case exp.If():
-            values = [expression.args["true"], *_present(expression.args.get("false"))]
-            return _shared(expression, values, [expression.this], env)
+            branches = [(expression.args["true"], _when(env, expression.this))]
+            branches += [(node, env) for node in _present(expression.args.get("false"))]
+            return _shared(expression, branches, [expression.this], env)
+        case exp.Filter():
+            meta, found = infer(expression.this, filtered(env, expression))
+            return meta, found + _findings([expression.expression], env)
         case exp.Mul():
             return _multiply(expression, env)
         case exp.Div():
@@ -195,13 +213,24 @@ def infer(expression: exp.Expr, env: Env) -> tuple[ColumnMeta, list[SemanticViol
 _AGGREGATE_ADDITIVITY = {exp.Sum: Additivity.ADDITIVE, exp.Avg: Additivity.NON_ADDITIVE}
 
 
+def filtered(env: Env, node: exp.Expr | None) -> Env:
+    """Narrows env to the rows an aggregate's FILTER (WHERE ...) keeps."""
+    if isinstance(node, exp.Filter):
+        return env.narrowed(and_terms(node.expression))
+    return env
+
+
+def _when(env: Env, condition: exp.Expr) -> Env:
+    return env.narrowed(and_terms(condition))
+
+
 def _shared(
     node: exp.Expr,
-    values: list[exp.Expr],
+    values: list[tuple[exp.Expr, Env]],
     conditions: list[exp.Expr],
     env: Env,
 ) -> tuple[ColumnMeta, list[SemanticViolation]]:
-    inferred = [infer(value, env) for value in values]
+    inferred = [infer(value, value_env) for value, value_env in values]
     found = [item for _, items in inferred for item in items] + _findings(conditions, env)
     metas = [meta for meta, _ in inferred]
     units = list(dict.fromkeys(meta.unit for meta in metas if not isinstance(meta.unit, Unknown)))

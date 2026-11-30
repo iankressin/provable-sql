@@ -1,0 +1,4 @@
+truth: buggy
+bug: It leaves EUR amounts unconverted and converts the USD ones, so gross revenue mixes EUR with USD.
+static: [SEM002_UNIT_MISMATCH]
+fuzz: [inv_gross_conservation, inv_reference_equivalence]

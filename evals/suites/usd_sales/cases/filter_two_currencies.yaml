@@ -1,0 +1,4 @@
+truth: buggy
+bug: It adds EUR amounts to USD amounts as USD sales.
+static: [SEM007_MIXED_UNIT_AGG]
+fuzz: [inv_usd_sales_conservation, inv_reference_equivalence]

@@ -1,0 +1,4 @@
+truth: buggy
+bug: Its ELSE branch adds non-USD amounts without converting them.
+static: [SEM002_UNIT_MISMATCH]
+fuzz: [inv_gross_conservation, inv_reference_equivalence]
