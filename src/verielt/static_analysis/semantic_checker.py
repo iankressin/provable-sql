@@ -1,7 +1,7 @@
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
-from functools import cached_property
+from functools import cached_property, partial
 
 from sqlglot import exp
 from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
@@ -28,6 +28,8 @@ from verielt.static_analysis.units import (
     Env,
     Unknown,
     Varies,
+    _combined,
+    _is_literal,
     aggregate_argument,
     build_env,
     column_meta,
@@ -112,7 +114,10 @@ class Context:
                 self.contract.transformation.allow_mixed_units,
             )
             repeated = _repeated(view, sources, env)
-            shape = _scope_shape(view, sources, env, repeated)
+            if isinstance(view.scope.expression, exp.SetOperation):
+                shape = _set_operation_shape(view.scope, shapes)
+            else:
+                shape = _scope_shape(view, sources, env, repeated)
             shapes[view.scope] = shape
             checked.append(CheckedScope(view, sources, env, shape, repeated))
         return checked
@@ -343,6 +348,74 @@ def _scope_shape(
     }
     grain = _grain(view, named, sources, exposed)
     return TableShape(own, grain, _carried(view, env, named, repeated))
+
+
+def _set_operation_shape(scope: Scope, shapes: Mapping[Scope, TableShape]) -> TableShape:
+    query = scope.expression
+    assert isinstance(query, exp.SetOperation)
+    names = list(query.named_selects)
+    # EXCEPT and INTERSECT return only rows of the left branch, so only its values flow out.
+    branches = scope.set_operation_scopes
+    if not isinstance(query, exp.Union):
+        branches = branches[:1]
+    found = [(branch, shapes.get(branch)) for branch in branches]
+    readable = [
+        (branch.expression, shape)
+        for branch, shape in found
+        if shape is not None and len(shape.columns) == len(names)
+    ]
+    if query.args.get("by_name") or len(readable) != len(found):
+        # Columns cannot be matched by position, so no unit is vouched for, and every
+        # column keeps any fan-out a branch carries.
+        repeated = {
+            fanout: frozenset(names)
+            for _, shape in found
+            if shape is not None
+            for fanout in shape.repeated
+        }
+        return TableShape({name: OPAQUE for name in names}, None, repeated)
+    columns: dict[str, list[ColumnMeta]] = {name: [] for name in names}
+    carried: defaultdict[Fanout, set[str]] = defaultdict(set)
+    for branch, shape in readable:
+        rename = dict(zip(shape.columns, names, strict=True))
+        for index, (name, meta) in enumerate(shape.columns.items()):
+            # A constant such as 0.0 fills a column for the other branches and has no unit.
+            if not _is_constant(branch, index):
+                columns[rename[name]].append(meta.map_varies(partial(_renamed, rename)))
+        for fanout, repeats in shape.repeated.items():
+            carried[fanout].update(rename[name] for name in repeats)
+    merged = {name: _merged(metas) for name, metas in columns.items()}
+    return TableShape(merged, None, {fanout: frozenset(n) for fanout, n in carried.items()})
+
+
+def _renamed(rename: Mapping[str, str], unit: Varies) -> Varies:
+    return Varies(SELF, rename.get(unit.column, unit.column))
+
+
+def _merged(metas: list[ColumnMeta]) -> ColumnMeta:
+    if not metas:
+        return OPAQUE
+    units = list(dict.fromkeys(meta.unit for meta in metas))
+    varies = [unit for unit in units if isinstance(unit, Varies)]
+    # A unit that varies in any branch still varies after the union, so SEM007 can fire.
+    unit = varies[0] if varies else units[0] if len(units) == 1 else OPAQUE.unit
+    converts = metas[0].converts if all(m.converts == metas[0].converts for m in metas) else None
+    return ColumnMeta(unit, _combined([meta.additivity for meta in metas]), converts)
+
+
+def _is_constant(query: exp.Expr, index: int) -> bool:
+    if isinstance(query, exp.SetOperation):
+        return _is_constant(query.this, index) and (
+            not isinstance(query, exp.Union) or _is_constant(query.expression, index)
+        )
+    if not isinstance(query, exp.Select) or any(
+        isinstance(node, exp.Star) or isinstance(node.this, exp.Star) for node in query.expressions
+    ):
+        return False
+    node = query.expressions[index].unalias()
+    while isinstance(node, exp.Cast):
+        node = node.this
+    return isinstance(node.unnest(), exp.Null) or _is_literal(node)
 
 
 def _carried(
