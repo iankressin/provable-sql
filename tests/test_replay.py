@@ -19,7 +19,6 @@ import verielt
 from verielt import generate_keypair, write_policy
 from verielt.contracts import LoadedContract
 from verielt.errors import VerieltError
-from verielt.evidence import load_evidence
 from verielt.runtime.hashing import compute_table_digest
 from verielt.runtime.wap_runner import AuditOutcome
 
@@ -120,9 +119,23 @@ def test_untouched_run_is_reproduced(published: PublishedProduct, policy: Path) 
     assert report.differences == []
     assert report.max_float_rel_diff is None
     assert report.versions == {"duckdb": VersionPair(duckdb.__version__, duckdb.__version__)}
-    env = load_evidence(published.artifacts.evidence)[0].payload.execution_env
-    assert (report.git_commit, report.git_dirty) == (env.git_commit, env.git_dirty)
     assert verielt.consumer.replay is verielt.replay is replay_module.replay
+
+
+def test_report_shows_the_recorded_git_commit_and_dirty_flag(
+    published_copy: PublishedProduct, policy: Path
+) -> None:
+    commit = "0123456789abcdef0123456789abcdef01234567"
+    resign(
+        published_copy,
+        setting(commit, "execution_env", "git_commit"),
+        setting(True, "execution_env", "git_dirty"),
+    )
+
+    report = replay(published_copy, policy)
+
+    assert report.outcome == "reproduced"
+    assert (report.git_commit, report.git_dirty) == (commit, True)
 
 
 def test_replay_writes_only_inside_a_temporary_folder(
