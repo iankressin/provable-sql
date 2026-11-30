@@ -1,0 +1,110 @@
+{% macro result(check) -%}
+{% if check.passed %}passed{% else %}<span class="failed">failed{% if check.error %}: {{ check.error }}{% endif %}</span>{% endif %}
+{%- endmacro -%}
+{% macro side(value, label, other) -%}
+{% if value is not none %}{{ value }}{% elif other is not none %}{{ label }} {{ other }}{% else %}&mdash;{% endif %}
+{%- endmacro -%}
+{% macro number(value) -%}
+{% if value is not none %}{{ value }}{% else %}&mdash;{% endif %}
+{%- endmacro -%}
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Verification card</title>
+<style>
+  body { font: 15px/1.5 system-ui, sans-serif; color: #1a1a1a; background: #fff;
+         max-width: 60rem; margin: 2rem auto; padding: 0 1rem; }
+  h1 { font-size: 1.4rem; margin-bottom: 0; }
+  h2 { font-size: 1.1rem; margin-top: 2rem; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { border: 1px solid #ccc; padding: 0.3rem 0.5rem; text-align: left;
+           vertical-align: top; overflow-wrap: anywhere; }
+  code { font-family: ui-monospace, monospace; overflow-wrap: anywhere; }
+  .command { display: block; background: #f3f3f3; padding: 0.5rem; white-space: pre-wrap; }
+  .badge { display: inline-block; padding: 0.3rem 0.8rem; font-weight: 700; color: #fff; }
+  .verified { background: #17692f; }
+  .unverified { background: #a61b1b; }
+  .failed { color: #a61b1b; font-weight: 700; }
+</style>
+</head>
+<body>
+{% set payload = report.evidence.payload if report.evidence else none %}
+<h1>{% if payload %}{{ payload.product.name }} {{ payload.product.version }}{% else %}Verification card{% endif %}</h1>
+<p>{% if report.verified %}<span class="badge verified">Verified</span>{% else %}<span class="badge unverified">Not verified</span>{% endif %}</p>
+
+{% set failures = report.items | rejectattr("passed") | list %}
+{% if failures %}
+<h2>Failed checks</h2>
+<table>
+  <tr><th>Reason code</th><th>Check</th><th>Detail</th></tr>
+  {% for item in failures %}
+  <tr><td><code>{{ item.reason_code }}</code></td><td>{{ item.name }}</td><td>{{ item.detail }}</td></tr>
+  {% endfor %}
+</table>
+{% endif %}
+
+{% if payload %}
+<p>Checked at {{ checked_at }} (UTC). Run {{ report.run_id }}.</p>
+<p><strong>This page is a summary of signed evidence. It is not proof on its own, since anyone can edit an HTML file.</strong> To check the data again, run:</p>
+<code class="command">{{ command }}</code>
+
+<h2>Invariants</h2>
+<table>
+  <tr><th>Description</th><th>Left side</th><th>Right side</th><th>Difference</th><th>Tolerance</th><th>Result</th></tr>
+  {% for check in payload.runtime_invariants %}
+  <tr>
+    <td>{{ check.description or check.id }}</td>
+    <td>{{ side(check.lhs, "observed", check.observed) }}</td>
+    <td>{{ side(check.rhs, "expected", check.expected) }}</td>
+    <td>{{ number(check.delta) }}</td>
+    <td>{{ number(check.tolerance) }}</td>
+    <td>{{ result(check) }}</td>
+  </tr>
+  {% endfor %}
+</table>
+
+<h2>Inputs</h2>
+<table>
+  <tr><th>Input</th><th>Rows</th><th>Fingerprint</th></tr>
+  {% for name, input in payload.artifacts.inputs.items() %}
+  <tr><td>{{ name }}</td><td>{{ input.row_count }}</td><td><code>{{ input.logical_digest_sha256 }}</code></td></tr>
+  {% endfor %}
+</table>
+
+<h2>Input checks</h2>
+<table>
+  <tr><th>Check</th><th>Result</th></tr>
+  {% for check in payload.input_checks %}
+  <tr><td>{{ check.description or check.id }}</td><td>{{ result(check) }}</td></tr>
+  {% endfor %}
+</table>
+
+<h2>Static and fuzz checks</h2>
+<p>Static checks: {{ "passed" if payload.static_checks.passed else "failed" }}</p>
+{% if payload.static_checks.violations %}
+<ul>
+  {% for violation in payload.static_checks.violations %}
+  <li>{{ violation.rule_id }} ({{ violation.severity }}): {{ violation.message }}</li>
+  {% endfor %}
+</ul>
+{% endif %}
+{% set fuzz = payload.fuzz_checks %}
+{% if fuzz %}
+<p>Fuzz checks: {{ "passed" if fuzz.passed else "failed" }}. {{ fuzz.checked }} of {{ fuzz.num_cases }} cases checked, {{ fuzz.examples_run }} examples run, {{ fuzz.discarded }} discarded, {{ fuzz.shrink_runs }} of {{ fuzz.max_shrink_runs }} shrink runs, seed {{ fuzz.seed }}.</p>
+{% else %}
+<p>Fuzz checks: not run</p>
+{% endif %}
+
+<h2>Signature and source</h2>
+<p>Signing key ID: <code>{{ report.evidence.signature.key_id }}</code></p>
+<p>Evidence file SHA-256: <code>{{ evidence_sha256 }}</code></p>
+{% set env = payload.execution_env %}
+{% if env.git_commit is not none %}
+<p>Git commit: <code>{{ env.git_commit }}</code></p>
+<p>Uncommitted changes: {{ "yes" if env.git_dirty else "no" }}</p>
+{% endif %}
+{% endif %}
+</body>
+</html>

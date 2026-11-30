@@ -1,6 +1,10 @@
+import hashlib
+import html
 import math
+import re
+import shlex
 from collections.abc import Callable
-from datetime import date
+from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -8,9 +12,10 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import pytest
-from conftest import PRODUCT, PublishedProduct
+from conftest import FIXED_NOW, PRODUCT, PublishedProduct, resign_evidence
 
-from verielt import run_pipeline, trace_output_row
+from verielt import render_card, run_pipeline, trace_output_row, write_policy
+from verielt.consumer.verifier import ReasonCode, VerificationReport
 from verielt.contracts import load_contract
 from verielt.errors import TraceError, VerieltError
 from verielt.evidence import load_evidence
@@ -373,3 +378,246 @@ def test_a_run_id_that_names_no_run_raises(published: PublishedProduct, run_id: 
 def test_a_bad_product_name_raises(published: PublishedProduct) -> None:
     with pytest.raises(VerieltError, match="product name"):
         trace_output_row(published.publish_dir, "../escape", DAY)
+
+
+SUMMARY_LINE = (
+    "This page is a summary of signed evidence. It is not proof on its own, "
+    "since anyone can edit an HTML file."
+)
+
+
+@pytest.fixture
+def policy(tmp_path: Path, published: PublishedProduct) -> Path:
+    return write_policy(
+        PRODUCT,
+        published.contract_path,
+        published.keys.public_path,
+        tmp_path / "consumer" / "policy.yaml",
+    )
+
+
+def card(
+    product: PublishedProduct, policy: Path, out: Path, now: datetime | None = FIXED_NOW
+) -> tuple[VerificationReport, str]:
+    report = render_card(product.product_dir, policy, out, now=now)
+    return report, out.read_text(encoding="utf-8")
+
+
+def resign(product: PublishedProduct, mutate: Callable[[dict[str, Any]], None]) -> None:
+    resign_evidence(product.artifacts.evidence, mutate, product.keys.private_path)
+
+
+def text_of(markup: str) -> str:
+    """The words a reader sees, on one line."""
+    return " ".join(html.unescape(re.sub(r"<[^>]*>", " ", markup)).split())
+
+
+def table_rows(page: str) -> list[list[str]]:
+    return [
+        [text_of(cell) for cell in re.findall(r"<td[^>]*>(.*?)</td>", row, re.S)]
+        for row in re.findall(r"<tr[^>]*>(.*?)</tr>", page, re.S)
+    ]
+
+
+def row_for(page: str, first_cell: str) -> list[str]:
+    [row] = [row for row in table_rows(page) if row and row[0] == first_cell]
+    return row
+
+
+def verify_command(page: str) -> list[str]:
+    [command] = re.findall(r"<code class=\"command\">(.*?)</code>", page, re.S)
+    return shlex.split(html.unescape(command))
+
+
+def test_the_card_shows_each_invariant_with_its_values(
+    published: PublishedProduct, policy: Path, tmp_path: Path
+) -> None:
+    report, page = card(published, policy, tmp_path / "out" / "card.html")
+
+    assert report.verified
+    assert 'class="badge verified"' in page
+    assert report.evidence is not None
+    invariants = report.evidence.payload.runtime_invariants
+    for check in invariants:
+        assert check.description is not None
+        row = row_for(page, check.description)
+        assert row[-1] == "passed"
+    money, gross, reference = (
+        row_for(page, str(check.description))[1:] for check in invariants[:3]
+    )
+    first = invariants[0]
+    assert money == [str(first.lhs), str(first.rhs), str(first.delta), "0.01", "passed"]
+    # A check without two sides shows what it observed and what it expected.
+    assert gross == ["observed 0", "expected 0", "\u2014", "\u2014", "passed"]
+    assert reference == ["observed 0", "expected 0", "\u2014", "0.01", "passed"]
+
+
+def test_the_card_says_what_was_checked_and_how_to_check_it_again(
+    published: PublishedProduct, policy: Path, tmp_path: Path
+) -> None:
+    report, page = card(published, policy, tmp_path / "card.html")
+
+    assert report.evidence is not None
+    payload = report.evidence.payload
+    text = text_of(page)
+    assert SUMMARY_LINE in text
+    assert verify_command(page) == [
+        "verielt",
+        "verify",
+        str(published.product_dir),
+        "--policy",
+        str(policy),
+    ]
+    assert f"{PRODUCT} 1.1.0" in text
+    assert "Checked at 2026-10-31T12:00:00Z (UTC)" in text
+    assert published.key_id in text
+    assert hashlib.sha256(published.artifacts.evidence.read_bytes()).hexdigest() in text
+    for name, rows in (("orders", "1000"), ("refunds", "50")):
+        digest = payload.artifacts.inputs[name].logical_digest_sha256
+        assert row_for(page, name) == [name, rows, digest]
+    assert row_for(page, "gross_non_negative") == ["gross_non_negative", "passed"]
+    assert row_for(page, "orders has one row per (order_id)")[-1] == "passed"
+    assert "Static checks: passed" in text
+    fuzz = payload.fuzz_checks
+    assert fuzz is not None
+    assert (
+        f"Fuzz checks: passed. {fuzz.checked} of {fuzz.num_cases} cases checked, "
+        f"{fuzz.examples_run} examples run, {fuzz.discarded} discarded, "
+        f"{fuzz.shrink_runs} of {fuzz.max_shrink_runs} shrink runs, seed {fuzz.seed}"
+    ) in text
+    assert "Git commit" not in text
+    for banned in ("<script", "http://", "https://"):
+        assert banned not in page
+
+
+def test_the_card_gives_the_evidence_file_that_was_passed(
+    published_copy: PublishedProduct, policy: Path, tmp_path: Path
+) -> None:
+    paths = published_copy.artifacts
+    evidence = tmp_path / "signed evidence.json"
+    paths.evidence.rename(evidence)
+    out = tmp_path / "card.html"
+    out.write_text("an earlier card", encoding="utf-8")
+
+    report = render_card(paths.data, policy, out, evidence_path=evidence, now=FIXED_NOW)
+
+    assert report.verified
+    page = out.read_text(encoding="utf-8")
+    assert verify_command(page)[2:] == [
+        str(paths.data),
+        "--policy",
+        str(policy),
+        "--evidence",
+        str(evidence),
+    ]
+    assert hashlib.sha256(evidence.read_bytes()).hexdigest() in page
+
+
+def test_a_tampered_dataset_gets_the_unverified_badge_and_its_reason_codes(
+    published_copy: PublishedProduct, policy: Path, tmp_path: Path
+) -> None:
+    edit_parquet(published_copy.artifacts.data, add_to_first_revenue)
+
+    report, page = card(published_copy, policy, tmp_path / "card.html")
+
+    assert not report.verified
+    assert 'class="badge unverified"' in page
+    assert 'class="badge verified"' not in page
+    assert row_for(page, ReasonCode.OUTPUT_DIGEST_MISMATCH)[1] == "output_digest"
+
+
+def test_without_readable_evidence_the_card_shows_only_the_failures(
+    published_copy: PublishedProduct, policy: Path, tmp_path: Path
+) -> None:
+    published_copy.artifacts.evidence.write_text("not json", encoding="utf-8")
+
+    report, page = card(published_copy, policy, tmp_path / "card.html")
+
+    assert report.evidence is None
+    assert 'class="badge unverified"' in page
+    assert row_for(page, ReasonCode.MALFORMED_EVIDENCE)[1] == "evidence"
+    assert page.count("<table") == 1
+    assert "verielt verify" not in page
+    assert SUMMARY_LINE not in text_of(page)
+
+
+def test_html_in_a_description_is_escaped(
+    published_copy: PublishedProduct, policy: Path, tmp_path: Path
+) -> None:
+    hostile = '<img src=x onerror="alert(1)">'
+
+    def describe(payload: dict[str, Any]) -> None:
+        payload["runtime_invariants"][0]["description"] = hostile
+
+    resign(published_copy, describe)
+
+    _, page = card(published_copy, policy, tmp_path / "card.html")
+
+    assert "<img" not in page
+    assert "&lt;img src=x onerror=&#34;alert(1)&#34;&gt;" in page
+
+
+def test_the_card_shows_what_the_evidence_records_beyond_a_clean_run(
+    published_copy: PublishedProduct, policy: Path, tmp_path: Path
+) -> None:
+    def record(payload: dict[str, Any]) -> None:
+        payload["fuzz_checks"] = None
+        payload["static_checks"]["violations"] = [
+            {"rule_id": "SEM009", "severity": "WARNING", "message": "look", "sql_snippet": None}
+        ]
+        payload["execution_env"] |= {"git_commit": "abc1234", "git_dirty": True}
+        payload["runtime_invariants"][0] |= {"passed": False, "error": "division by zero"}
+        # A lone surrogate is valid JSON and cannot be written as UTF-8.
+        payload["runtime_invariants"][1]["description"] = "broken \ud800 text"
+
+    resign(published_copy, record)
+
+    report, page = card(published_copy, policy, tmp_path / "card.html")
+
+    assert not report.verified
+    text = text_of(page)
+    assert "Fuzz checks: not run" in text
+    assert "SEM009 (WARNING): look" in text
+    assert "Git commit: abc1234 Uncommitted changes: yes" in text
+    [money] = [row for row in table_rows(page) if row and row[0].startswith("Net revenue")]
+    assert money[-1] == "failed: division by zero"
+    assert "broken ? text" in text
+
+
+def test_the_card_shows_the_current_time_in_utc_by_default(
+    published: PublishedProduct, policy: Path, tmp_path: Path
+) -> None:
+    before = datetime.now(UTC).replace(microsecond=0)
+
+    _, page = card(published, policy, tmp_path / "card.html", now=None)
+
+    [shown] = re.findall(r"Checked at (\S+Z) \(UTC\)", text_of(page))
+    assert before <= datetime.fromisoformat(shown) <= datetime.now(UTC)
+
+
+def test_a_time_in_another_zone_is_shown_in_utc(
+    published: PublishedProduct, policy: Path, tmp_path: Path
+) -> None:
+    later = FIXED_NOW.astimezone(timezone(timedelta(hours=-3)))
+
+    _, page = card(published, policy, tmp_path / "card.html", now=later)
+
+    assert "Checked at 2026-10-31T12:00:00Z (UTC)" in text_of(page)
+
+
+def test_a_naive_time_raises_and_writes_no_card(
+    published: PublishedProduct, policy: Path, tmp_path: Path
+) -> None:
+    out = tmp_path / "card.html"
+
+    with pytest.raises(VerieltError, match="time zone"):
+        render_card(published.product_dir, policy, out, now=datetime(2026, 10, 31, 12))
+
+    assert not out.exists()
+
+
+def test_an_output_path_that_cannot_be_written_raises(
+    published: PublishedProduct, policy: Path, tmp_path: Path
+) -> None:
+    with pytest.raises(VerieltError, match="cannot write"):
+        render_card(published.product_dir, policy, tmp_path, now=FIXED_NOW)
