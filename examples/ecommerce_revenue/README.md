@@ -594,7 +594,7 @@ error: <example-folder>/contract.yaml: metadata.name: is 'mart_daily_revenue', b
 error: <example-folder>/scratch/missing.yaml: cannot read: No such file or directory
 ```
 
-## 15. Text from the evidence cannot drive your terminal
+## 15. Text from the evidence prints as plain text
 
 Put a control character and `rich` markup into a check ID, and sign again:
 
