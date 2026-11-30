@@ -172,6 +172,11 @@ jobs:
           find . -path ./.git -prune -o -path ./.venv -prune -o -name .claude -print0 | xargs -0 -r rm -rf
           git ls-tree -r -z --name-only "origin/$BASE" | grep -zE "$NAMES" | xargs -0 -r git checkout "origin/$BASE" --
 
+      # The reviewer measures its own queries on the branch and on this tree. A correct query that both
+      # block is verielt's old fault, and one that only the branch blocks is the change's.
+      - name: Keep the default branch's code beside the branch
+        run: git worktree add --detach .factory/base "origin/$BASE"
+
       - name: Read the prompt
         id: prompt
         env:

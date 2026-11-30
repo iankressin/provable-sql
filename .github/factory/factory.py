@@ -323,9 +323,11 @@ def ticket(
     return "\n".join(parts)
 
 
-def measure(scope: Scope, suites: Path) -> tuple[int, str]:
+def measure(scope: Scope, suites: Path, code: Path | None = None) -> tuple[int, str]:
     """The scorer's exit code and output for the repo's suites with the scope's files laid over a
     copy of them. This runs the model's SQL, so only a job with no token that can write calls it.
+    With `code`, the scorer and verielt come from that folder, not from the checkout: the review
+    run keeps the default branch there, to tell what a change did from what verielt did before.
     """
     if scope.suite is None:
         return 0, "This scope adds no eval case, so there is nothing to measure.\n"
@@ -335,6 +337,9 @@ def measure(scope: Scope, suites: Path) -> tuple[int, str]:
         lay(scope, copy)
         done = subprocess.run(
             [sys.executable, "-m", "evals", str(copy)],
+            cwd=code,
+            # Ahead of the editable install on sys.path, so `verielt` is that folder's too.
+            env=None if code is None else {**os.environ, "PYTHONPATH": str(code / "src")},
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -640,6 +645,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     measure_parser.add_argument("dir", type=Path)
     measure_parser.add_argument("--suites", type=Path, default=Path("evals/suites"))
+    measure_parser.add_argument(
+        "--code",
+        type=Path,
+        help="a checkout to take the suites, the scorer and verielt from, in place of this one",
+    )
 
     ticket_parser = commands.add_parser(
         "ticket",
@@ -702,12 +712,13 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "extract":
             output = extract_command(args.comments, args.bot, args.dir, args.suites)
         elif args.command == "measure":
+            suites = args.suites if args.code is None else args.code.resolve() / args.suites
             try:
-                scope = scope_in(args.dir, args.suites)
+                scope = scope_in(args.dir, suites)
             except Invalid as error:
                 print(f"factory.py measure: {error}")
                 return 2
-            code, output = measure(scope, args.suites)
+            code, output = measure(scope, suites, args.code and args.code.resolve())
             sys.stdout.write(output)
             return code
         elif args.command == "ticket":

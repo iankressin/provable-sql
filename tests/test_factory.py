@@ -593,3 +593,23 @@ def test_only_the_factorys_own_failed_reviews_count_toward_the_cap(
 
     assert factory.main(["reviews", str(comments), BOT]) == 0
     assert capsys.readouterr().out == "failed=2\n"
+
+
+def test_measure_with_another_checkout_scores_with_that_checkouts_code(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base = tmp_path / "base"
+    (base / "evals" / "suites" / "ecommerce_revenue" / "cases").mkdir(parents=True)
+    (base / "src").mkdir()
+    # A scorer that only says where it ran and what it was given, to show whose code this is.
+    (base / "evals" / "__main__.py").write_text(
+        "import sys\nfrom pathlib import Path\n"
+        "cases = Path(sys.argv[1]) / 'ecommerce_revenue' / 'cases'\n"
+        "print('scored by the base checkout:', sorted(p.name for p in cases.iterdir()))\n"
+    )
+    out = scope_run_output(tmp_path / "out")
+
+    assert factory.main(["measure", str(out), "--code", str(base)]) == 0
+    assert capsys.readouterr().out == (
+        "scored by the base checkout: ['window.sql', 'window.yaml']\n"
+    )

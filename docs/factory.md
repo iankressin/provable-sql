@@ -57,7 +57,16 @@ The first block is `scope.yaml`:
 | `summary` | One sentence: what verielt does after the change that it does not do today. |
 | `suite` | The eval suite the cases join. Left out when the scope adds no case. |
 
-The other blocks are the files the build run adds to `evals/suites/<suite>/`. A case is `cases/<id>.sql` with `cases/<id>.yaml`, as the README's Develop section describes. A pin in a scope says what verielt must report after the change, so it can differ from what verielt reports today.
+The other blocks are the files the build run adds to `evals/suites/<suite>/`. A case is `cases/<id>.sql`, the query, with `cases/<id>.yaml`, its pin. A pin has these keys:
+
+| Key | Meaning |
+|---|---|
+| `truth` | `buggy` or `correct`. |
+| `bug` | One sentence on what goes wrong. For a buggy case only. |
+| `static` | The ids of the static rules verielt reports, in order. `[]` for none. |
+| `fuzz` | The ids of the checks the fuzzer's counterexample breaks. `[]` when it finds none. |
+
+A pin in a scope says what verielt must report after the change, so it can differ from what verielt reports today.
 
 The checks on a scope:
 
