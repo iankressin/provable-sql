@@ -1,0 +1,4 @@
+truth: buggy
+bug: It subtracts refunds in USD from order amounts in the order's own currency.
+static: [SEM002_UNIT_MISMATCH]
+fuzz: [inv_money_conservation, inv_reference_equivalence]

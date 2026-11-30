@@ -1,0 +1,4 @@
+truth: buggy
+bug: It multiplies the sum of the amounts by the sum of the exchange rates.
+static: [SEM001_NON_ADDITIVE_AGG, SEM007_MIXED_UNIT_AGG]
+fuzz: [inv_money_conservation, inv_reference_equivalence]

@@ -1,0 +1,16 @@
+apiVersion: v3.0.2
+kind: DataContract
+id: refunds
+version: 1.0.0
+status: active
+schema:
+  - name: refunds
+    physicalName: refunds
+    logicalType: object
+    properties:
+      - { name: refund_id,     logicalType: string, physicalType: VARCHAR,
+          required: true, primaryKey: true, primaryKeyPosition: 1 }
+      - { name: order_id,      logicalType: string, physicalType: VARCHAR,
+          required: true }
+      - { name: refund_amount, logicalType: number, physicalType: DOUBLE,
+          required: true }

@@ -39,7 +39,7 @@ packages = ["src/verielt"]
 
 [tool.ruff]
 line-length = 100
-src = ["src"]
+src = ["src", "."]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]
@@ -53,4 +53,5 @@ ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 markers = ["perf: timing test, run only when VERIELT_PERF=1"]
