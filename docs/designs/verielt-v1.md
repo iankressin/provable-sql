@@ -1108,14 +1108,19 @@ evidence exactly `max_age_hours` old passes.
 5.  Compare the output and provenance fingerprints, the static result and each
     check result with the evidence. A check that fails in the replay is a
     difference, whatever the evidence records.
+6.  Fingerprint the published output and sidecar in the evidence file's
+    folder, at `artifacts.output.path` and `artifacts.provenance.path`, through
+    the same code as `verify`, and compare each with the signed fingerprint.
 
-When the output fingerprints differ, replay reads the published output beside
-the evidence file. If that file's fingerprint is the signed one, replay joins
-the two outputs on grain, checks that every non-float cell is equal and
-computes the relative differences of the float cells. A published file that
-does not match the signed fingerprint, differing columns, a missing row or a
-grain shared by two rows is a difference that no tolerance accepts. The outcome
-is one of:
+A published file that is missing, cannot be read or does not match the signed
+fingerprint is a difference that no tolerance accepts. When the replay's output
+fingerprint differs from the signed one and the published output matches it,
+replay joins the two outputs on grain, checks that every non-float cell is
+equal and computes the relative differences of the float cells. Differing
+columns, a missing row or a grain shared by two rows is a difference that no
+tolerance accepts. Replay thus checks the producer's claim and the published
+files beside the evidence, but not the policy's `requirements` or the
+evidence's age; a consumer runs `verify` for those. The outcome is one of:
 
 *   `rejected`: the signature, product or contract-approval check failed;
     nothing ran.
@@ -1179,7 +1184,7 @@ check the data's fingerprint.
 | `verielt check CONTRACT [--sql FILE] [--fuzz-cases N] [--seed S]` | Static checks, then the fuzzer; prints violations and the witness tables with `rich`. | 0 pass, 1 fail |
 | `verielt run CONTRACT --publish-dir DIR --key KEY [--sql FILE] [--no-fuzz]` | Full write-audit-publish; prints the run folder or the failure. | 0 published, 1 blocked |
 | `verielt verify TARGET [--evidence FILE] --policy POLICY` | Consumer check; prints each check and reason code. | 0 verified, 1 rejected |
-| `verielt replay CONTRACT --evidence FILE --policy POLICY [--sql FILE] [--input NAME=PATH ...] [--fuzz] [--accept-tolerance REL]` | Re-runs the pipeline and compares with the evidence. | 0 reproduced, 1 otherwise |
+| `verielt replay CONTRACT --evidence FILE --policy POLICY [--sql FILE] [--input NAME=PATH ...] [--fuzz] [--accept-tolerance REL]` | Re-runs the pipeline, compares with the evidence and checks the published files beside it. | 0 reproduced, 1 otherwise |
 | `verielt trace DIR PRODUCT --where COL=VALUE [--where ...] [--contract CONTRACT] [--raw NAME=PATH ...] [--run ID]` | Source row IDs for one output row, plus raw rows with `--contract`; the `--where` values must cover the output grain. | 0 found, 1 not found or error |
 | `verielt report TARGET [--evidence FILE] --policy POLICY --out FILE` | Writes the HTML card and prints whether the data verified. | 0 written, verified or not; 1 error |
 
@@ -2370,11 +2375,14 @@ the "Fail closed" rule requires.
         else `|a − b| / max(|a|, |b|)`. `max_float_rel_diff` is the largest
         over output cells and check values, set only when every difference is
         between two finite floats.
-    *   **Published output.** When output fingerprints differ, replay reads
-        the published file from the evidence file's folder, at
-        `artifacts.output.path`. It checks that file's fingerprint against the
-        signed one before it joins the two outputs on grain, so a swapped file
-        cannot pass within tolerance.
+    *   **Published files.** Replay reads the published output and sidecar
+        from the evidence file's folder, at `artifacts.output.path` and
+        `artifacts.provenance.path`, fingerprints each with `read_parquet` and
+        `table_digest`, and compares it with the signed fingerprint. A missing,
+        unreadable or changed file is a difference with no float value, named
+        `artifacts.output` or `artifacts.provenance`. Replay joins the two
+        outputs on grain only when the published output matches, so a swapped
+        file cannot pass within tolerance.
     *   **Fuzz.** With `run_fuzzer`, the fuzzer runs with the recorded `seed`,
         `num_cases` and `max_shrink_runs`, and `passed`, `examples_run`,
         `discarded` and `shrink_runs` are compared. If the evidence has
@@ -2968,9 +2976,9 @@ the "Fail closed" rule requires.
     publish folder. Each check result is compared. A signed run whose audit
     failed, and static checks or a fuzzer that fail in the replay, are
     `not_reproduced` even when the evidence records the same failure. A
-    missing row, an
-    unreadable or unsigned published output and a grain shared by two rows are
-    `not_reproduced`. The fuzzer re-run is reproduced, another Hypothesis
+    missing row, a grain shared by two rows, and a published output or sidecar
+    that is missing, unreadable or not the signed one are `not_reproduced`,
+    even when the replay itself matches the evidence. The fuzzer re-run is reproduced, another Hypothesis
     version is `inconclusive`, and a bad tolerance or an unknown input name
     raises.
 

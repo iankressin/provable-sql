@@ -306,7 +306,9 @@ git commit: <commit>; dirty: <true-or-false>
 ```
 
 `reproduced` means that the replay's own checks all passed, and that its
-fingerprints and check results match the evidence. Outside a git work tree the
+fingerprints and check results match the evidence. Replay also checks the data
+file and the provenance file beside the evidence, but not the policy's
+`requirements` or the evidence's age; `verify` checks those. Outside a git work tree the
 last line reads `git commit: none recorded; dirty: unknown`. Every replay below
 ends with the same version and git lines, unless it prints `rejected`.
 

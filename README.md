@@ -326,6 +326,11 @@ git commit: <commit>; dirty: <true-or-false>
 Outside a git work tree the last line reads
 `git commit: none recorded; dirty: unknown`.
 
+`replay` also fingerprints the data file and the provenance file in the
+evidence file's folder, and lists a difference if either is missing or does
+not match the evidence. It does not apply the policy's `requirements` or check
+how old the evidence is, so run `verify` for those.
+
 ### Clean up
 
 ```sh
@@ -391,7 +396,7 @@ The table lists what a consumer can and cannot prove from a run's evidence.
 | `check CONTRACT [--sql FILE] [--fuzz-cases N] [--seed S]` | Runs the static checks and the fuzzer. | Both pass. |
 | `run CONTRACT --publish-dir DIR --key KEY [--sql FILE] [--no-fuzz]` | Checks, runs, signs and publishes. | It published. |
 | `verify TARGET --policy FILE [--evidence FILE]` | Checks a published dataset against a policy. | Every check passes. |
-| `replay CONTRACT --evidence FILE --policy FILE [--sql FILE] [--input NAME=PATH] [--fuzz] [--accept-tolerance REL]` | Runs a signed run again and compares. | The result is `reproduced` or `reproduced_within_tolerance`. |
+| `replay CONTRACT --evidence FILE --policy FILE [--sql FILE] [--input NAME=PATH] [--fuzz] [--accept-tolerance REL]` | Runs a signed run again, compares it with the evidence and checks the published files beside it. | The result is `reproduced` or `reproduced_within_tolerance`. |
 | `trace DIR PRODUCT --where COL=VALUE [--contract FILE] [--raw NAME=PATH] [--run ID]` | Shows the source rows behind one output row. | It found the row. |
 | `report TARGET --policy FILE --out FILE [--evidence FILE]` | Verifies and writes the HTML summary. | It wrote the page, verified or not. |
 
