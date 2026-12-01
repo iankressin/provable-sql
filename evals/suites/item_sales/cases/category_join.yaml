@@ -1,0 +1,4 @@
+truth: buggy
+bug: It joins items to products on category_id, so an item counts once for each product in its category.
+static: [SEM003_UNSAFE_JOIN_FANOUT, SEM003_UNSAFE_JOIN_FANOUT]
+fuzz: [inv_reference_equivalence]
