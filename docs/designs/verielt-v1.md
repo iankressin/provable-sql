@@ -571,10 +571,14 @@ example contract, with its output cut to `order_date` and `amount` and a
 `customers` input added for the lookup case. Each SEM003 case was also run in
 DuckDB to confirm whether its answer is right. These wrong queries pass:
 
-*   A join CTE read through `UNION ALL` loses its repeated-row marks, since a
-    set operation passes on only its column names. A later `SUM` passes.
-*   A `UNION ALL` of converted and unconverted amounts, then a `SUM`, gives
-    no SEM002 or SEM007, for the same reason.
+*   `UNION` without `ALL` drops the repeated-row marks, as `SELECT DISTINCT`
+    does. Removing duplicate rows does not undo a fan-out when the repeated
+    rows differ in another column, such as `refund_id`, so a later `SUM`
+    passes.
+*   A `UNION ALL` of converted and unconverted amounts gives no SEM007 when a
+    later branch is a star the checker cannot list, such as one over a
+    `SUMMARIZE` CTE, or when the unconverted branch keeps one currency, such
+    as `currency = 'EUR'`. The result then vouches for no unit.
 *   A CTE with `GROUP BY` and `UNNEST` in its projection keeps its
     `GROUP BY` grain, though `UNNEST` repeats its rows.
 *   With three comma-joined sources, a `WHERE` equality with the third can
@@ -599,6 +603,10 @@ These correct queries fail:
 *   Narrowing reads only top-level `WHERE` terms, so
     `CASE WHEN currency = 'USD' THEN gross_amount ELSE gross_amount * fx_rate END`
     fires SEM002.
+*   A `UNION ALL` takes its column names from its first branch. When that
+    branch is a star the checker cannot list, such as one over a
+    `SUMMARIZE` CTE, and another branch carries repeated-row marks or a unit
+    that varies, every rule reports SEM000, even when the query is right.
 
 `allow_fanout: true` turns SEM003 off for a query hit by one of the SEM003
 cases. Nothing turns SEM002 off for the `CASE` case.

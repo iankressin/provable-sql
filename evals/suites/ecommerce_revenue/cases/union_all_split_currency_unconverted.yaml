@@ -1,0 +1,4 @@
+truth: buggy
+bug: The branch for non-USD orders never applies fx_rate, so it adds EUR and BRL amounts as if they were USD.
+static: [SEM007_MIXED_UNIT_AGG]
+fuzz: [inv_money_conservation, inv_reference_equivalence]
