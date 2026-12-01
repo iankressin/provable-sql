@@ -1,4 +1,4 @@
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Set
 from dataclasses import dataclass, replace
 from enum import StrEnum
 
@@ -75,12 +75,28 @@ class ColumnMeta:
 
 OPAQUE = ColumnMeta()
 
+# Groups of sources. An outer join pads the rows it does not match with NULL, so its ON
+# condition holds on a row only when the row reads a source from each group.
+Needs = tuple[frozenset[str], ...]
+
+
+@dataclass(frozen=True)
+class Link:
+    """The columns one join or filter condition makes equal."""
+
+    columns: frozenset[Varies]
+    needs: Needs = ()
+
+    def holds(self, reads: Set[str]) -> bool:
+        return all(group & reads for group in self.needs)
+
 
 @dataclass(frozen=True)
 class Env:
     sources: Mapping[str, Mapping[str, ColumnMeta]]
     grouped: frozenset[Varies] = frozenset()
     mixed_units_allowed: bool = False
+    links: tuple[Link, ...] = ()
 
     def resolve(self, column: exp.Column) -> tuple[str, str] | None:
         name, table = column.name, column.table
@@ -104,7 +120,29 @@ class Env:
             alias: {name: _pin(meta, fixed) for name, meta in columns.items()}
             for alias, columns in self.sources.items()
         }
-        return Env(sources, self.grouped, self.mixed_units_allowed)
+        return replace(self, sources=sources)
+
+    def equated(self, reads: Set[str]) -> dict[Varies, Varies]:
+        """Maps each column that a condition holding on the read sources equates to one root."""
+        parent: dict[Varies, Varies] = {}
+
+        def root(unit: Varies) -> Varies:
+            while parent.get(unit, unit) != unit:
+                unit = parent[unit]
+            return unit
+
+        for link in self.links:
+            if link.holds(reads):
+                first, *rest = link.columns
+                for unit in rest:
+                    parent[root(unit)] = root(first)
+        return {unit: root(unit) for unit in parent}
+
+    def same_unit(self, one: Unit, other: Unit, reads: Set[str]) -> bool:
+        if isinstance(one, Varies) and isinstance(other, Varies):
+            equated = self.equated(reads)
+            return equated.get(one, one) == equated.get(other, other)
+        return one == other
 
     def mixes_units(self, unit: Unit) -> bool:
         return (
@@ -129,9 +167,12 @@ def column_meta(alias: str, spec: ColumnSpec) -> ColumnMeta:
 def build_env(
     sources: Mapping[str, Mapping[str, ColumnMeta]],
     where_terms: Iterable[exp.Expr],
+    join_terms: Iterable[tuple[exp.Expr, Needs]],
+    links: Iterable[Link],
     group_by: Iterable[exp.Expr],
     mixed_units_allowed: bool,
 ) -> Env:
+    where_terms = list(where_terms)
     visible = Env(sources)
     narrowed = visible.narrowed(where_terms).sources
     grouped = frozenset(
@@ -139,7 +180,10 @@ def build_env(
         for key in group_by
         if isinstance(key, exp.Column) and (found := visible.resolve(key))
     )
-    return Env(narrowed, grouped, mixed_units_allowed)
+    conditions = [(term, ()) for term in where_terms] + list(join_terms)
+    equalities = (_link(visible, term, needs) for term, needs in conditions)
+    every = (*links, *(link for link in equalities if link is not None))
+    return Env(narrowed, grouped, mixed_units_allowed, every)
 
 
 def aggregate_argument(aggregate: exp.Expr) -> exp.Expr:
@@ -278,10 +322,22 @@ def _multiply(node: exp.Mul, env: Env) -> tuple[ColumnMeta, list[SemanticViolati
         return ColumnMeta(UNKNOWN, left.additivity), found
     if _is_literal(node.left):
         return ColumnMeta(UNKNOWN, right.additivity), found
+    # An outer join's condition holds on the product's rows only when a NULL in the padded
+    # source makes the product NULL. That is sure only for a source of the amount or rate
+    # column itself, not for a column read in a CASE condition or a COALESCE.
+    reads = _source(node.left, env) | _source(node.right, env)
     for amount, rate in ((left, right), (right, left)):
-        if rate.converts is not None and amount.unit == rate.converts.source:
+        if rate.converts is not None and env.same_unit(amount.unit, rate.converts.source, reads):
             return ColumnMeta(rate.converts.to, amount.additivity), found
     return OPAQUE, found
+
+
+def _source(node: exp.Expr, env: Env) -> set[str]:
+    while isinstance(node, exp.Paren | exp.Alias | exp.Cast):
+        node = node.this
+    if isinstance(node, exp.Column) and (found := env.resolve(node)):
+        return {found[0]}
+    return set()
 
 
 def _divide(node: exp.Div, env: Env) -> tuple[ColumnMeta, list[SemanticViolation]]:
@@ -325,6 +381,15 @@ def _narrowings(env: Env, terms: Iterable[exp.Expr]) -> Iterator[tuple[Varies, F
                 and (found := env.resolve(column))
             ):
                 yield Varies(*found), Fixed(value.this)
+
+
+def _link(env: Env, term: exp.Expr, needs: Needs) -> Link | None:
+    if isinstance(term, exp.EQ):
+        this, other = term.this.unnest(), term.expression.unnest()
+        if isinstance(this, exp.Column) and isinstance(other, exp.Column):
+            if (one := env.resolve(this)) and (two := env.resolve(other)):
+                return Link(frozenset({Varies(*one), Varies(*two)}), needs)
+    return None
 
 
 def _is_literal(node: exp.Expr) -> bool:

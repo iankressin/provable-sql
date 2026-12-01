@@ -1,0 +1,4 @@
+truth: buggy
+bug: It converts each amount to EUR, but the column holds USD.
+static: [SEM002_UNIT_MISMATCH]
+fuzz: [inv_money_conservation, inv_reference_equivalence]
