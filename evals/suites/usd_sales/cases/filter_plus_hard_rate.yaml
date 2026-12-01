@@ -1,0 +1,4 @@
+truth: buggy
+bug: It converts the orders not paid in USD with a hard-coded rate of 1.1, not their own fx_rate.
+static: [SEM007_MIXED_UNIT_AGG]
+fuzz: [inv_gross_conservation, inv_reference_equivalence]

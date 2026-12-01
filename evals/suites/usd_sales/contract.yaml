@@ -1,0 +1,54 @@
+apiVersion: "verielt/v1"
+kind: "DataProductContract"
+metadata:
+  name: mart_daily_usd_sales
+  version: "1.0.0"
+  owner: finance-data-team
+  description: "Daily revenue in USD from every order, and from orders paid in USD alone."
+
+inputs:
+  orders:
+    path: ./data/raw/orders.parquet
+    grain: [order_id]
+    columns:
+      order_id:     { type: VARCHAR, nullable: false }
+      order_date:   { type: DATE,    nullable: false }
+      currency:     { type: VARCHAR, nullable: false }
+      gross_amount: { type: DOUBLE,  nullable: false, additivity: additive, unit_column: currency }
+      fx_rate:      { type: DOUBLE,  nullable: false, additivity: non_additive, converts: { unit_column: currency, to: USD } }
+    checks:
+      - { id: gross_non_negative, sql: "gross_amount >= 0" }
+      - { id: fx_positive,        sql: "fx_rate > 0" }
+      - { id: usd_rate_is_one,    sql: "currency <> 'USD' OR fx_rate = 1" }
+
+transformation:
+  dialect: duckdb
+  sql_path: ./cases/reference.sql
+  allow_fanout: false
+  allow_mixed_units: false
+
+output:
+  grain: [order_date]
+  columns:
+    order_date:    { type: DATE,   nullable: false }
+    gross_revenue: { type: DOUBLE, nullable: false, unit: USD, additivity: additive }
+    usd_sales:     { type: DOUBLE, nullable: false, unit: USD, additivity: additive }
+
+invariants:
+  - id: inv_gross_conservation
+    description: "Gross revenue equals every order's amount in USD, within one cent."
+    type: conservation
+    lhs: "SELECT COALESCE(SUM(gross_revenue), 0) FROM __output__"
+    rhs: "SELECT COALESCE(SUM(gross_amount * fx_rate), 0) FROM orders"
+    tolerance: 0.01
+  - id: inv_usd_sales_conservation
+    description: "USD sales equal the amounts of the orders paid in USD, within one cent."
+    type: conservation
+    lhs: "SELECT COALESCE(SUM(usd_sales), 0) FROM __output__"
+    rhs: "SELECT COALESCE(SUM(gross_amount), 0) FROM orders WHERE currency = 'USD'"
+    tolerance: 0.01
+  - id: inv_reference_equivalence
+    description: "Matches a simple reference query, day by day."
+    type: reference_equivalence
+    reference_sql_path: ./cases/reference.sql
+    tolerance: 0.01

@@ -1,14 +1,15 @@
 from collections.abc import Callable, Iterable, Iterator, Mapping, Set
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 
 from sqlglot import exp
 
 from verielt.contracts.models import ColumnSpec
 from verielt.results import SemanticViolation, Severity
-from verielt.static_analysis.lineage import DIALECT
+from verielt.static_analysis.lineage import DIALECT, and_terms
 
 UNIT_MISMATCH = "SEM002_UNIT_MISMATCH"
+MIXED_UNIT_AGG = "SEM007_MIXED_UNIT_AGG"
 SELF = ""
 
 
@@ -58,13 +59,16 @@ class ColumnMeta:
     unit: Unit = UNKNOWN
     additivity: Additivity = Additivity.UNKNOWN
     converts: Conversion | None = None
+    # True when the unit is known only because a part whose unit verielt cannot tell, such as
+    # ROUND(amount, 2), was taken to fit it.
+    guessed: bool = False
 
     def map_varies(self, change: Callable[[Varies], Varies | Fixed]) -> "ColumnMeta":
         unit = change(self.unit) if isinstance(self.unit, Varies) else self.unit
         converts = self.converts
         if converts is not None and isinstance(converts.source, Varies):
             converts = Conversion(change(converts.source), converts.to)
-        return ColumnMeta(unit, self.additivity, converts)
+        return replace(self, unit=unit, converts=converts)
 
 
 OPAQUE = ColumnMeta()
@@ -91,6 +95,9 @@ class Env:
     grouped: frozenset[Varies] = frozenset()
     mixed_units_allowed: bool = False
     links: tuple[Link, ...] = ()
+    # Whether a test such as `currency = 'USD'` in a WHEN, an IF or a FILTER fixes the unit of the
+    # values it guards. A scope's WHERE fixes it either way, in build_env.
+    narrows: bool = True
 
     def resolve(self, column: exp.Column) -> tuple[str, str] | None:
         name, table = column.name, column.table
@@ -105,6 +112,19 @@ class Env:
 
     def aliases(self, node: exp.Expr) -> set[str]:
         return {found[0] for column in node.find_all(exp.Column) if (found := self.resolve(column))}
+
+    def narrowed(self, terms: Iterable[exp.Expr]) -> "Env":
+        fixed = dict(_narrowings(self, terms))
+        if not fixed:
+            return self
+        sources = {
+            alias: {
+                name: meta.map_varies(lambda unit: fixed.get(unit, unit))
+                for name, meta in columns.items()
+            }
+            for alias, columns in self.sources.items()
+        }
+        return replace(self, sources=sources)
 
     def equated(self, reads: Set[str]) -> dict[Varies, Varies]:
         """Maps each column that a condition holding on the read sources equates to one root."""
@@ -158,14 +178,7 @@ def build_env(
 ) -> Env:
     where_terms = list(where_terms)
     visible = Env(sources)
-    fixed = dict(_narrowings(visible, where_terms))
-    narrowed = {
-        alias: {
-            name: meta.map_varies(lambda unit: fixed.get(unit, unit))
-            for name, meta in columns.items()
-        }
-        for alias, columns in sources.items()
-    }
+    narrowed = visible.narrowed(where_terms).sources
     grouped = frozenset(
         Varies(*found)
         for key in group_by
@@ -192,7 +205,25 @@ def finding(rule_id: str, message: str, node: exp.Expr | None) -> SemanticViolat
     )
 
 
+def mixed_units(aggregate: exp.Expr, unit: Unit) -> SemanticViolation:
+    message = (
+        f"{aggregate.key.upper()} over values in {unit}, which changes from row to row; "
+        "convert them, filter to one unit, or group by the unit column"
+    )
+    return finding(MIXED_UNIT_AGG, message, aggregate)
+
+
 def infer(expression: exp.Expr, env: Env) -> tuple[ColumnMeta, list[SemanticViolation]]:
+    meta, found = _read(expression, env)
+    if env.narrows and (isinstance(meta.unit, Unknown) or meta.guessed):
+        # A test in a WHEN, an IF or a FILTER may only make verielt surer of a unit. Where
+        # reading it gives no unit, or one that rests on a guess, verielt reads this part as it
+        # did before it read those tests, so it still blocks what it blocked then.
+        return _read(expression, replace(env, narrows=False))
+    return meta, found
+
+
+def _read(expression: exp.Expr, env: Env) -> tuple[ColumnMeta, list[SemanticViolation]]:
     match expression:
         case exp.Paren() | exp.Alias() | exp.Cast():
             return infer(expression.this, env)
@@ -201,34 +232,53 @@ def infer(expression: exp.Expr, env: Env) -> tuple[ColumnMeta, list[SemanticViol
         case exp.Query():
             return OPAQUE, []
         case exp.Add() | exp.Sub():
-            return _shared(expression, [expression.left, expression.right], [], env)
+            values = [expression.left, expression.right]
+            return _shared(expression, [(node, env) for node in values], [], env)
         case exp.Coalesce():
-            return _shared(expression, [expression.this, *expression.expressions], [], env)
+            values = [expression.this, *expression.expressions]
+            return _shared(expression, [(node, env) for node in values], [], env)
         case exp.Case():
             ifs = expression.args.get("ifs") or []
-            values = [branch.args["true"] for branch in ifs]
+            # A searched CASE reaches a THEN only when its WHEN holds, so that WHEN narrows
+            # the THEN value. The ELSE runs when no WHEN holds, which narrows nothing.
+            searched = expression.this is None
+            branches = [
+                (branch.args["true"], _when(env, branch.this) if searched else env)
+                for branch in ifs
+            ]
             conditions = [branch.this for branch in ifs]
             return _shared(
                 expression,
-                values + _present(expression.args.get("default")),
+                branches + [(node, env) for node in _present(expression.args.get("default"))],
                 conditions + _present(expression.this),
                 env,
             )
         case exp.If():
-            values = [expression.args["true"], *_present(expression.args.get("false"))]
-            return _shared(expression, values, [expression.this], env)
+            branches = [(expression.args["true"], _when(env, expression.this))]
+            branches += [(node, env) for node in _present(expression.args.get("false"))]
+            return _shared(expression, branches, [expression.this], env)
+        case exp.Filter() if env.narrows:
+            meta, found = infer(expression.this, filtered(env, expression))
+            return meta, found + _findings([expression.expression], env)
         case exp.Mul():
             return _multiply(expression, env)
         case exp.Div():
             return _divide(expression, env)
         case exp.Sum() | exp.Avg():
             meta, found = infer(aggregate_argument(expression), env)
-            unit = UNKNOWN if env.mixes_units(meta.unit) else meta.unit
+            unit = meta.unit
+            if env.mixes_units(unit):
+                if not env.narrows:
+                    # mixed_unit_agg reads each aggregate on its own, with its FILTER. Where
+                    # infer reads this one without narrowing, it reports what that reading
+                    # finds, as verielt did before it read the tests.
+                    found = [*found, mixed_units(expression, unit)]
+                unit = UNKNOWN
             additivity = _AGGREGATE_ADDITIVITY[type(expression)]
-            return ColumnMeta(unit, additivity), found
+            return ColumnMeta(unit, additivity, guessed=meta.guessed), found
         case exp.Min() | exp.Max():
             meta, found = infer(aggregate_argument(expression), env)
-            return ColumnMeta(meta.unit, Additivity.UNKNOWN), found
+            return ColumnMeta(meta.unit, Additivity.UNKNOWN, guessed=meta.guessed), found
         case exp.Count():
             _, found = infer(aggregate_argument(expression), env)
             return ColumnMeta(UNKNOWN, Additivity.ADDITIVE), found
@@ -239,13 +289,24 @@ def infer(expression: exp.Expr, env: Env) -> tuple[ColumnMeta, list[SemanticViol
 _AGGREGATE_ADDITIVITY = {exp.Sum: Additivity.ADDITIVE, exp.Avg: Additivity.NON_ADDITIVE}
 
 
+def filtered(env: Env, node: exp.Expr | None) -> Env:
+    """Narrows env to the rows an aggregate's FILTER (WHERE ...) keeps."""
+    if isinstance(node, exp.Filter):
+        return env.narrowed(and_terms(node.expression))
+    return env
+
+
+def _when(env: Env, condition: exp.Expr) -> Env:
+    return env.narrowed(and_terms(condition)) if env.narrows else env
+
+
 def _shared(
     node: exp.Expr,
-    values: list[exp.Expr],
+    values: list[tuple[exp.Expr, Env]],
     conditions: list[exp.Expr],
     env: Env,
 ) -> tuple[ColumnMeta, list[SemanticViolation]]:
-    inferred = [infer(value, env) for value in values]
+    inferred = [infer(value, value_env) for value, value_env in values]
     found = [item for _, items in inferred for item in items] + _findings(conditions, env)
     metas = [meta for meta, _ in inferred]
     units = list(dict.fromkeys(meta.unit for meta in metas if not isinstance(meta.unit, Unknown)))
@@ -253,7 +314,13 @@ def _shared(
     if len(units) > 1:
         mixed = " with ".join(str(item) for item in units)
         found.append(finding(UNIT_MISMATCH, f"mixes {mixed}", node))
-    return ColumnMeta(unit, _combined([meta.additivity for meta in metas])), found
+    # A part whose unit verielt cannot tell is taken to fit the others. Only a constant is sure to.
+    guessed = any(
+        meta.guessed or (isinstance(meta.unit, Unknown) and not _is_constant(value))
+        for (value, _), meta in zip(values, metas, strict=True)
+    )
+    additivity = _combined([meta.additivity for meta in metas])
+    return ColumnMeta(unit, additivity, guessed=guessed), found
 
 
 def _multiply(node: exp.Mul, env: Env) -> tuple[ColumnMeta, list[SemanticViolation]]:
@@ -269,7 +336,7 @@ def _multiply(node: exp.Mul, env: Env) -> tuple[ColumnMeta, list[SemanticViolati
     reads = _source(node.left, env) | _source(node.right, env)
     for amount, rate in ((left, right), (right, left)):
         if rate.converts is not None and env.same_unit(amount.unit, rate.converts.source, reads):
-            return ColumnMeta(rate.converts.to, amount.additivity), found
+            return ColumnMeta(rate.converts.to, amount.additivity, guessed=amount.guessed), found
     return OPAQUE, found
 
 
@@ -332,6 +399,10 @@ def _is_literal(node: exp.Expr) -> bool:
     if isinstance(node, exp.Neg):
         node = node.this.unnest()
     return isinstance(node, exp.Literal)
+
+
+def _is_constant(node: exp.Expr) -> bool:
+    return _is_literal(node) or isinstance(node.unnest(), exp.Null)
 
 
 def _present(node: exp.Expr | None) -> list[exp.Expr]:

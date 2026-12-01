@@ -1,0 +1,4 @@
+truth: buggy
+bug: Its gross revenue sums every order's amount without converting it; only the FILTER on usd_sales narrows to USD.
+static: [SEM007_MIXED_UNIT_AGG]
+fuzz: [inv_gross_conservation, inv_reference_equivalence]

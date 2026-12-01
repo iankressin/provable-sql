@@ -1,0 +1,4 @@
+truth: buggy
+bug: It rounds the amounts of 5 or less that are not in USD but never converts them, so gross revenue adds them to USD as they are.
+static: [SEM002_UNIT_MISMATCH]
+fuzz: [inv_gross_conservation, inv_reference_equivalence]
