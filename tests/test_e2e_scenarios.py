@@ -357,6 +357,15 @@ def test_trace_with_a_raw_file_but_no_contract_exits_1(published_project: Projec
 
     assert result.exit_code == 1
     assert "raw rows need the contract" in result.stderr
+    assert "--contract" in result.stderr
+
+
+@pytest.mark.parametrize("command", ["verify", "report"])
+def test_help_says_target_is_a_product_folder_or_a_data_file(command: str) -> None:
+    shown = " ".join(ok(command, "--help").split())
+
+    assert "run folder" not in shown
+    assert "Product folder, or a published Parquet file with --evidence." in shown
 
 
 @pytest.mark.parametrize(

@@ -41,7 +41,9 @@ app = typer.Typer(
 ContractArgument = Annotated[Path, typer.Argument(metavar="CONTRACT", help="Contract YAML file.")]
 TargetArgument = Annotated[
     Path,
-    typer.Argument(metavar="TARGET", help="Product folder, run folder or published Parquet file."),
+    typer.Argument(
+        metavar="TARGET", help="Product folder, or a published Parquet file with --evidence."
+    ),
 ]
 SqlOption = Annotated[
     Path | None, typer.Option("--sql", help="SQL file to use instead of the contract's.")

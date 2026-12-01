@@ -547,7 +547,7 @@ uv run verielt trace published mart_daily_revenue --where order_date=2026-10-01 
 Exit code 1:
 
 ```text
-error: raw rows need the contract, which declares each input's grain; pass contract_path
+error: raw rows need the contract, which declares each input's grain; pass contract_path (--contract on the command line)
 ```
 
 ## 13. Wrong command lines exit 2

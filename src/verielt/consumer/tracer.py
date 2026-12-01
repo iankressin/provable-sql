@@ -53,7 +53,8 @@ def trace_output_row(
     """
     if raw_input_paths and contract_path is None:
         raise TraceError(
-            "raw rows need the contract, which declares each input's grain; pass contract_path"
+            "raw rows need the contract, which declares each input's grain; pass contract_path "
+            "(--contract on the command line)"
         )
     folder = product_dir(Path(published_dir), product_name)
     paths = run_artifacts(_run_dir(folder, run_id), product_name)
