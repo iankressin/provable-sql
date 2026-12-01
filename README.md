@@ -417,7 +417,7 @@ given twice in `--where`, `--raw` or `--input`.
 
 | Outcome | Meaning |
 | --- | --- |
-| `reproduced` | The replay's own checks all passed, and its fingerprints and check results match the evidence. |
+| `reproduced` | The replay's own checks all passed, and its fingerprints and check results match the evidence, as do the fingerprints of the published files beside it. |
 | `reproduced_within_tolerance` | Only floats differ, by no more than `--accept-tolerance`. |
 | `not_reproduced` | Any other difference, including floats beyond `--accept-tolerance` or with no tolerance set. Each difference is listed. |
 | `inconclusive` | The DuckDB version, or the Hypothesis version with `--fuzz`, differs from the evidence. |

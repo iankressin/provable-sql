@@ -1125,7 +1125,8 @@ evidence's age; a consumer runs `verify` for those. The outcome is one of:
 *   `rejected`: the signature, product or contract-approval check failed;
     nothing ran.
 *   `reproduced`: the replay's own checks all passed, and its fingerprints
-    and check results match the evidence exactly.
+    and check results match the evidence exactly, as do the fingerprints of
+    the published files.
 *   `reproduced_within_tolerance`: only when `accept_tolerance` is set, every
     difference is between two finite floats and the largest relative difference
     is at most `accept_tolerance`.
