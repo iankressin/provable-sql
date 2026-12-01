@@ -2406,7 +2406,10 @@ the "Fail closed" rule requires.
     the contract is not the run's; when `raw_input_paths` comes without a
     contract or names an unknown input; when the output or sidecar differs from
     the evidence; when the evidence, output, sidecar or a raw file cannot be
-    read; when a raw file lacks a grain column; and when `run_id` names no run.
+    read; when a raw file lacks a grain column; when `run_id` names no run; and,
+    pointing to `verielt verify`, when the evidence names an input whose
+    `_prov_<input>` column the sidecar lacks, the output lacks a grain column
+    of the sidecar, or the contract declares an input the evidence lacks.
     A bad product name or `CURRENT` raises `VerieltError` from `layout` (#29),
     and a bad contract file `ContractError`. Raw rows are found by computing
     `source_row_id` (#27) over the raw file. A nanosecond timestamp column

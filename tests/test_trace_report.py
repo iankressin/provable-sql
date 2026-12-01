@@ -1,5 +1,6 @@
 import hashlib
 import html
+import json
 import math
 import re
 import shlex
@@ -20,6 +21,7 @@ from verielt.contracts import load_contract
 from verielt.errors import TraceError, VerieltError
 from verielt.evidence import load_evidence
 from verielt.runtime.attestation import KeyInfo
+from verielt.runtime.hashing import compute_table_digest
 from verielt.runtime.wap_runner import RunResult
 
 DAY = {"order_date": "2026-10-01"}
@@ -367,6 +369,66 @@ def test_a_published_file_edited_after_the_run_raises(
         trace(published_copy)
 
     assert path.name in str(raised.value)
+
+
+def edit_evidence(product: PublishedProduct, edit: Callable[[dict[str, Any]], None]) -> None:
+    """Edits the evidence payload without signing it again, which trace does not check."""
+    path = product.artifacts.evidence
+    document = json.loads(path.read_text(encoding="utf-8"))
+    edit(document["payload"]["artifacts"])
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+
+def add_ghost_input(artifacts: dict[str, Any]) -> None:
+    artifacts["inputs"]["ghost"] = artifacts["inputs"]["orders"]
+
+
+def drop_refunds_input(artifacts: dict[str, Any]) -> None:
+    del artifacts["inputs"]["refunds"]
+
+
+@pytest.mark.parametrize(
+    ("edit", "where", "missing"),
+    [
+        pytest.param(add_ghost_input, DAY, "_prov_ghost", id="sidecar lacks an input"),
+        # The sidecar's _prov_refunds then looks like a grain column, which the output lacks.
+        pytest.param(
+            drop_refunds_input,
+            {**DAY, "_prov_refunds": "x"},
+            "_prov_refunds",
+            id="output lacks a grain column",
+        ),
+    ],
+)
+def test_evidence_that_does_not_fit_the_published_files_raises(
+    published_copy: PublishedProduct,
+    edit: Callable[[dict[str, Any]], None],
+    where: dict[str, str],
+    missing: str,
+) -> None:
+    edit_evidence(published_copy, edit)
+
+    with pytest.raises(TraceError, match="verielt verify") as raised:
+        trace(published_copy, where)
+
+    assert missing in str(raised.value)
+
+
+def test_a_contract_input_the_evidence_lacks_raises(published_copy: PublishedProduct) -> None:
+    sidecar = published_copy.artifacts.provenance
+    edit_parquet(sidecar, lambda table: table.drop_columns(["_prov_refunds"]))
+    digest = compute_table_digest(sidecar)[1]
+
+    def drop_refunds(artifacts: dict[str, Any]) -> None:
+        drop_refunds_input(artifacts)
+        artifacts["provenance"]["logical_digest_sha256"] = digest
+
+    edit_evidence(published_copy, drop_refunds)
+
+    with pytest.raises(TraceError, match="verielt verify") as raised:
+        trace(published_copy, contract_path=published_copy.contract_path)
+
+    assert "refunds" in str(raised.value)
 
 
 @pytest.mark.parametrize("run_id", ["00000000-0000-4000-8000-000000000000", "..", "a/b"])

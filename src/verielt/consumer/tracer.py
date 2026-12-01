@@ -1,4 +1,4 @@
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -60,6 +60,8 @@ def trace_output_row(
     if provenance.mode == "table_level_fallback":
         raise TraceError(f"the run has no row-level provenance: {provenance.fallback_reason}")
     inputs = bundle.payload.artifacts.inputs
+    if contract is not None:
+        _require(inputs, contract.spec.inputs, "the evidence has no input", "the contract declares")
     output = _read_published(paths.data, bundle.payload.artifacts.output.logical_digest_sha256)
     sidecar = _read_published(paths.provenance, provenance.logical_digest_sha256)
     row, source_ids = _find_row(output, sidecar, list(inputs), grain_filter)
@@ -118,7 +120,14 @@ def _find_row(
 ) -> tuple[pa.Table, dict[str, list[str]]]:
     """The output row, as a one-row table, and the source IDs the sidecar lists for it."""
     lists = {name: prov_column(name) for name in inputs}
+    _require(
+        sidecar.column_names,
+        lists.values(),
+        "the provenance sidecar has no column",
+        "the evidence names",
+    )
     grain = [column for column in sidecar.column_names if column not in lists.values()]
+    _require(output.column_names, grain, "the output has no column", "the sidecar gives as grain")
     if set(grain_filter) != set(grain):
         raise TraceError(
             f"the filter must name each output grain column ({', '.join(grain)}) and no other; "
@@ -144,6 +153,13 @@ def _find_row(
     if not traced.num_rows:
         raise TraceError(f"the provenance sidecar has no row with {wanted}")
     return row, {name: traced.column(column)[0].as_py() for name, column in lists.items()}
+
+
+def _require(present: Collection[str], wanted: Iterable[str], lacks: str, why: str) -> None:
+    """Raises when the evidence and the files do not fit together, which verify would reject."""
+    missing = [name for name in wanted if name not in present]
+    if missing:
+        raise TraceError(f"{lacks} {', '.join(missing)}, which {why}; run `verielt verify`")
 
 
 def _python_rows(table: pa.Table, source: Path) -> list[dict[str, Any]]:
