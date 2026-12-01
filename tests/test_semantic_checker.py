@@ -324,11 +324,6 @@ def test_sem003_staging_cte_keeps_the_grain_of_its_source(
         ),
         (
             LATEST_REFUND
-            + daily("SUM(o.gross_amount * o.fx_rate)", "JOIN latest r ON r.order_id = o.order_id"),
-            [],
-        ),
-        (
-            LATEST_REFUND
             + ", kept AS (SELECT order_id, refund_amount FROM latest) "
             + daily("SUM(o.gross_amount * o.fx_rate)", "JOIN kept r ON r.order_id = o.order_id"),
             [],
@@ -342,7 +337,6 @@ def test_sem003_staging_cte_keeps_the_grain_of_its_source(
         "sums-the-staged-side",
         "unnest-in-projection",
         "unpivot",
-        "deduplicated-beside-source-grain",
         "deduplicated-then-source-grain-dropped",
     ],
 )

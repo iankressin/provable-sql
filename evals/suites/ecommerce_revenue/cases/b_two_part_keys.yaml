@@ -1,0 +1,4 @@
+truth: buggy
+bug: ROW_NUMBER() partitioned by order_id and refund_amount keeps one row per distinct amount, so the join on order_id counts an order with two amounts twice.
+static: [SEM003_UNSAFE_JOIN_FANOUT]
+fuzz: [inv_money_conservation, inv_reference_equivalence]

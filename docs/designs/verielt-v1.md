@@ -582,9 +582,11 @@ DuckDB to confirm whether its answer is right. These wrong queries pass:
 
 These correct queries fail:
 
-*   A CTE that drops repeats with
-    `ROW_NUMBER() OVER (PARTITION BY o.order_id) AS rn`, then
-    `WHERE rn = 1` and a `SUM` outside it, fires SEM003.
+*   A CTE that drops repeats with `ROW_NUMBER() ... = 1`, then a `SUM`
+    outside it, fires SEM003 in three forms: the scope that numbers the
+    rows has a join, as with `PARTITION BY o.order_id` over
+    `orders o JOIN refunds r`; `QUALIFY rn = 1` names a select alias; or
+    `rn` passes through a `SELECT *` scope before `WHERE rn = 1`.
 *   `refunds r JOIN orders o ... GROUP BY r.refund_id` summing an `o` column
     fires SEM003, in either join order, though each group holds one refund.
 *   `orders o JOIN orders o2 ON o2.order_id = o.order_id JOIN refunds r ON r.order_id = o2.order_id`
