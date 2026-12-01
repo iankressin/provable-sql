@@ -1,0 +1,301 @@
+# The factory's scope run (docs/factory.md). The owner's `scope` label starts it. Three jobs, so the model
+# never shares a machine with a token that can write: `claim` removes the label, `work` has the model write
+# a scope and its eval cases to .factory/ with read-only access, and `publish`, on a fresh runner, checks
+# those files and posts them as one scope comment.
+name: Factory scope
+
+on:
+  issues:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+env:
+  FACTORY_MODEL: claude-opus-5-5
+  FACTORY_MAX_TURNS: "100"
+  PYTHON_VERSION: "3.13"
+  GH_REPO: ${{ github.repository }}
+  ISSUE: ${{ github.event.issue.number }}
+  RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+jobs:
+  # The run's first write. A run that finds the label gone does nothing else. Only the owner's label counts:
+  # anyone with triage rights can add one.
+  claim:
+    if: github.event.label.name == 'scope' && github.event.sender.login == github.repository_owner
+    # On each job, not the workflow, so a run for any other label never joins the queue and bumps a waiting job.
+    concurrency:
+      group: factory-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      issues: write
+    outputs:
+      claimed: ${{ steps.claim.outputs.claimed }}
+    steps:
+      - name: Claim the ticket
+        id: claim
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          labels=$(gh issue view "$ISSUE" --json labels --jq '.labels[].name')
+          if ! grep -qx scope <<<"$labels"; then
+            echo "already claimed"
+            exit 0
+          fi
+          remove=scope
+          if grep -qx ready-for-human <<<"$labels"; then remove="$remove,ready-for-human"; fi
+          gh issue edit "$ISSUE" --remove-label "$remove"
+          echo "claimed=true" >> "$GITHUB_OUTPUT"
+
+  # The model's job. GITHUB_TOKEN only reads here, and claude-code-action puts it in the checkout's git
+  # config. The model can rewrite anything on this runner, so publish trusts none of it: it reads the files
+  # this job uploads as data, and checks them with its own copy of the glue.
+  work:
+    needs: claim
+    if: needs.claim.outputs.claimed == 'true'
+    concurrency:
+      group: factory-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      issues: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # The cache is read and never saved: the model can write to it, and CI restores the same cache.
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: true
+          save-cache: false
+
+      - name: Install packages
+        run: uv sync --locked
+
+      # The steps after the model run this copy, whatever the model did to the checkout's.
+      - name: Keep the default branch's glue
+        id: glue
+        run: |
+          cp -R .github/factory "$RUNNER_TEMP/factory"
+          cp .git/config "$RUNNER_TEMP/git-config"
+          echo "dir=$RUNNER_TEMP/factory" >> "$GITHUB_OUTPUT"
+
+      - name: Write the ticket
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FACTORY: ${{ steps.glue.outputs.dir }}
+        run: |
+          raw="$RUNNER_TEMP/raw"
+          mkdir -p "$raw" .factory
+          gh api "repos/$GH_REPO/issues/$ISSUE" > "$raw/issue.json"
+          gh api --paginate --slurp "repos/$GH_REPO/issues/$ISSUE/comments" > "$raw/comments.json"
+          uv run python "$FACTORY/factory.py" ticket "$raw" > .factory/issue.md
+
+      - name: Read the prompt
+        id: prompt
+        run: |
+          {
+            echo "text<<FACTORY_PROMPT_END"
+            cat .github/factory/scope.md
+            echo "FACTORY_PROMPT_END"
+          } >> "$GITHUB_OUTPUT"
+
+      # The files decide, not the model's exit: publish checks them even when this step fails.
+      # The run is one turn, and the action exits when the model ends it. So the model gets no background jobs
+      # and no tool that waits for a later turn: neither would ever report back. One command gets five minutes
+      # and the step gets 45.
+      - name: Scope the ticket
+        id: claude
+        continue-on-error: true
+        timeout-minutes: 45
+        uses: anthropics/claude-code-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1.0.290
+        env:
+          CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1"
+          BASH_MAX_TIMEOUT_MS: "300000"
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          prompt: ${{ steps.prompt.outputs.text }}
+          claude_args: |
+            --model ${{ env.FACTORY_MODEL }}
+            --max-turns ${{ env.FACTORY_MAX_TURNS }}
+            --permission-mode auto
+            --allowedTools "Read,Grep,Glob,Edit,Write,Bash(uv run *)"
+            --disallowedTools "Bash(git push *),Bash(gh *),ScheduleWakeup,Monitor,CronCreate"
+
+      # What verielt reports today for the scoped cases, from the default branch's code: the checkout goes
+      # back to its commit first, with git's config and hooks as they were before the model. .factory/ is
+      # ignored, so it stays. Exit 2 means the scorer could not read the cases, and publish then posts no scope.
+      - name: Measure the scoped cases
+        if: always()
+        env:
+          FACTORY: ${{ steps.glue.outputs.dir }}
+        run: |
+          cp "$RUNNER_TEMP/git-config" .git/config
+          rm -rf .git/hooks
+          git -c core.hooksPath=/dev/null reset --hard --quiet
+          git -c core.hooksPath=/dev/null clean --force -d --quiet
+          code=0
+          uv run python "$FACTORY/factory.py" measure .factory > "$RUNNER_TEMP/measured.txt" 2>&1 || code=$?
+          cat "$RUNNER_TEMP/measured.txt"
+          echo "$code" > "$RUNNER_TEMP/measured.exit"
+
+      - name: Collect the transcript
+        id: transcript
+        if: always()
+        env:
+          EXECUTION_FILE: ${{ steps.claude.outputs.execution_file }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          FACTORY: ${{ steps.glue.outputs.dir }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/transcript"
+          if [ -d ~/.claude/projects ]; then cp -R ~/.claude/projects/. "$RUNNER_TEMP/transcript/"; fi
+          if [ -f "$EXECUTION_FILE" ]; then cp "$EXECUTION_FILE" "$RUNNER_TEMP/transcript/"; fi
+          python3 -I "$FACTORY/factory.py" scrub "$RUNNER_TEMP/transcript" CLAUDE_CODE_OAUTH_TOKEN
+          python3 -I "$FACTORY/factory.py" scrub .factory CLAUDE_CODE_OAUTH_TOKEN
+
+      # always(), so publish gets whatever the model wrote, even comment.md alone, plus how the model step
+      # ended and the error it ended with, for the hand-off. Scrubbed, since artifacts of a public repo are
+      # open to any signed-in user.
+      - name: Collect the scope files
+        id: scope_files
+        if: always()
+        env:
+          MODEL_OUTCOME: ${{ steps.claude.outcome }}
+          EXECUTION_FILE: ${{ steps.claude.outputs.execution_file }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          FACTORY: ${{ steps.glue.outputs.dir }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          for file in scope.yaml comment.md; do
+            if [ -f ".factory/$file" ]; then cp ".factory/$file" "$RUNNER_TEMP/out/"; fi
+          done
+          if [ -d .factory/suite ]; then cp -R .factory/suite "$RUNNER_TEMP/out/suite"; fi
+          for file in measured.txt measured.exit; do
+            if [ -f "$RUNNER_TEMP/$file" ]; then cp "$RUNNER_TEMP/$file" "$RUNNER_TEMP/out/"; fi
+          done
+          {
+            echo "$MODEL_OUTCOME"
+            python3 -I "$FACTORY/factory.py" model-error "${EXECUTION_FILE:-/nonexistent}"
+          } > "$RUNNER_TEMP/out/model.txt"
+          python3 -I "$FACTORY/factory.py" scrub "$RUNNER_TEMP/out" CLAUDE_CODE_OAUTH_TOKEN
+
+      # Only after the masks above ended well: a failed mask must not publish what it was meant to hide.
+      - uses: actions/upload-artifact@v7
+        if: always() && steps.transcript.outcome == 'success'
+        with:
+          name: factory-scope-${{ github.event.issue.number }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/transcript
+            .factory
+          include-hidden-files: true
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v7
+        if: always() && steps.scope_files.outcome == 'success'
+        with:
+          name: factory-scope-${{ github.event.issue.number }}-${{ github.run_id }}-out
+          path: ${{ runner.temp }}/out
+          overwrite: true
+          retention-days: 7
+
+  # A fresh runner the model never touched. It runs code from the default branch only, reads the model's
+  # files as data, and never runs the model's SQL.
+  publish:
+    needs: [claim, work]
+    if: always() && needs.claim.outputs.claimed == 'true'
+    concurrency:
+      group: factory-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # No cache: the work job's runner could have saved one with the model's files in it.
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: false
+
+      - name: Install packages
+        run: uv sync --locked
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: factory-scope-${{ github.event.issue.number }}-${{ github.run_id }}-out
+          path: .factory
+
+      # Before anything is posted: the model can write a secret into its files. The mask replaces the
+      # secret as written, and the leak check then looks for an encoded copy. A hit fails this step, so
+      # the hand-off below posts none of the model's text.
+      - name: Scrub the scope files
+        id: scrub
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          python3 -I .github/factory/factory.py scrub .factory CLAUDE_CODE_OAUTH_TOKEN
+          find .factory -type f -print0 > "$RUNNER_TEMP/out-files"
+          python3 -I .github/factory/factory.py leaks "$RUNNER_TEMP/out-files" CLAUDE_CODE_OAUTH_TOKEN
+
+      - name: Check the scope and post the comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          errors="$RUNNER_TEMP/scope-check.txt"
+          checked=0
+          uv run python .github/factory/factory.py comment .factory > "$RUNNER_TEMP/scope-comment.md" 2> "$errors" || checked=$?
+          if [ "$checked" -eq 0 ] && [ "$(cat .factory/measured.exit 2>/dev/null)" = 2 ]; then
+            {
+              echo "the scorer could not read the scope's cases:"
+              cat .factory/measured.txt
+            } > "$errors"
+            checked=1
+          fi
+          cat "$errors" >&2
+          if [ "$checked" -ne 0 ]; then exit 1; fi
+          rm "$errors"
+          gh issue comment "$ISSUE" --body-file "$RUNNER_TEMP/scope-comment.md"
+
+      # The model writes only comment.md when it cannot scope the ticket, to ask the owner what it needs. The
+      # prose goes out only once scrubbed. The check's error is there only when the check ran, which is after
+      # the scrub passed.
+      - name: Hand the ticket to a human
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCRUBBED: ${{ steps.scrub.outcome }}
+        run: |
+          {
+            echo "The scope run produced no valid scope; see run $RUN_URL."
+            if [ "$SCRUBBED" = success ] && [ -s .factory/model.txt ] && [ "$(head -n 1 .factory/model.txt)" != success ]; then
+              echo
+              echo "The model step ended in $(head -n 1 .factory/model.txt): $(tail -n +2 .factory/model.txt)"
+            fi
+            if [ -s "$RUNNER_TEMP/scope-check.txt" ]; then
+              echo
+              echo "The check said:"
+              echo
+              echo '```'
+              cat "$RUNNER_TEMP/scope-check.txt"
+              echo '```'
+            fi
+            if [ "$SCRUBBED" = success ] && [ -s .factory/comment.md ]; then
+              echo
+              cat .factory/comment.md
+            fi
+          } > "$RUNNER_TEMP/handoff.md"
+          gh issue comment "$ISSUE" --body-file "$RUNNER_TEMP/handoff.md"
+          gh issue edit "$ISSUE" --add-label ready-for-human

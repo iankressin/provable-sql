@@ -1,0 +1,366 @@
+# The factory's review run (docs/factory.md). The build run starts it once its pull request exists, and the
+# owner can start it by hand with a ticket's number. Three jobs, so the model never shares a machine with a
+# token that can write. `find` looks up the ticket's open pull request and stops when its head commit already
+# has a review. `work`, with read-only access, checks out that commit and has the model review it against
+# the scope and the repo's rules. `publish`, on a fresh runner, reads the verdict and posts the review as one
+# comment on the pull request. A failed review sends the change back to the build run for rework, twice at
+# most.
+name: Factory review
+
+on:
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: The number of the ticket whose pull request to review
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  # Not the build run's model, so the two share fewer blind spots.
+  FACTORY_MODEL: claude-fable-5-2
+  FACTORY_MAX_TURNS: "150"
+  # How many times a failed review sends a pull request back for rework before the owner must decide.
+  MAX_REWORKS: "2"
+  PYTHON_VERSION: "3.13"
+  # The login GITHUB_TOKEN posts as. A scope or a review counts only when this login posted it.
+  BOT: github-actions[bot]
+  GH_REPO: ${{ github.repository }}
+  ISSUE: ${{ inputs.issue }}
+  RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+jobs:
+  # Only the owner and the factory's own runs may start a review. The queue is the ticket's, so a review
+  # waits for the build run that started it to end.
+  find:
+    if: github.actor == github.repository_owner || github.actor == 'github-actions[bot]'
+    concurrency:
+      group: factory-${{ inputs.issue }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      issues: read
+      pull-requests: read
+    outputs:
+      review: ${{ steps.find.outputs.review }}
+      pr: ${{ steps.find.outputs.pr }}
+      branch: ${{ steps.find.outputs.branch }}
+      sha: ${{ steps.find.outputs.sha }}
+    steps:
+      # A commit gets one review. A second run for the same commit, started by hand or twice by mistake,
+      # ends here.
+      # An explicit bash runs with pipefail, so a failed `gh` fails the step. Without it jq would read
+      # nothing, and the empty answer would pass for "no pull request" or "reviewed already".
+      - name: Find the ticket's pull request
+        id: find
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! [[ "$ISSUE" =~ ^[0-9]+$ ]]; then
+            echo "::error::the ticket must be a number"
+            exit 1
+          fi
+          found=$(gh pr list --state open --limit 200 --json number,headRefName,headRefOid,isCrossRepository \
+            | jq -r --arg prefix "factory/$ISSUE-" \
+              'map(select((.isCrossRepository | not) and (.headRefName | startswith($prefix))))[0] // empty | "\(.number) \(.headRefName) \(.headRefOid)"')
+          if [ -z "$found" ]; then
+            echo "ticket #$ISSUE has no open pull request from the factory"
+            exit 0
+          fi
+          read -r pr branch sha <<<"$found"
+          reviews=$(gh api --paginate --slurp "repos/$GH_REPO/issues/$pr/comments" \
+            | jq --arg bot "$BOT" --arg marker "<!-- factory:review $sha -->" \
+              '[.[][] | select(.user.login == $bot and (.body | startswith($marker)))] | length')
+          if [ "$reviews" != 0 ]; then
+            echo "commit $sha of PR #$pr already has a review"
+            exit 0
+          fi
+          {
+            echo "review=true"
+            echo "pr=$pr"
+            echo "branch=$branch"
+            echo "sha=$sha"
+          } >> "$GITHUB_OUTPUT"
+
+  # The model's job. GITHUB_TOKEN only reads here. The checkout is the pull request's commit, and nothing
+  # the model does to it leaves this runner: publish takes two files as text.
+  work:
+    needs: find
+    if: needs.find.outputs.review == 'true'
+    concurrency:
+      group: factory-${{ inputs.issue }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    env:
+      PR: ${{ needs.find.outputs.pr }}
+      BRANCH: ${{ needs.find.outputs.branch }}
+      SHA: ${{ needs.find.outputs.sha }}
+      BASE: ${{ github.event.repository.default_branch }}
+    steps:
+      # The whole history, so git finds the commit where the branch left the default branch.
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      # The glue and the prompt come from the default branch, not from the branch under review.
+      - name: Keep the default branch's glue
+        id: glue
+        run: |
+          cp -R .github/factory "$RUNNER_TEMP/factory"
+          echo "dir=$RUNNER_TEMP/factory" >> "$GITHUB_OUTPUT"
+
+      # The cache is read and never saved: the model can write to it, and CI restores the same cache.
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: true
+          save-cache: false
+
+      - name: Install packages
+        run: uv sync --locked
+
+      # Read on the default branch, as the build run does. The repo's rules come from the default branch
+      # too, so a branch cannot review itself against rules it changed.
+      - name: Write the ticket, the scope and the pull request's text
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FACTORY: ${{ steps.glue.outputs.dir }}
+        run: |
+          raw="$RUNNER_TEMP/raw"
+          mkdir -p "$raw" .factory
+          gh api "repos/$GH_REPO/issues/$ISSUE" > "$raw/issue.json"
+          gh api --paginate --slurp "repos/$GH_REPO/issues/$ISSUE/comments" > "$raw/comments.json"
+          gh api "repos/$GH_REPO/pulls/$PR" > "$raw/pull.json"
+          gh api --paginate --slurp "repos/$GH_REPO/pulls/$PR/reviews" > "$raw/reviews.json"
+          gh api --paginate --slurp "repos/$GH_REPO/pulls/$PR/comments" > "$raw/review_comments.json"
+          gh api --paginate --slurp "repos/$GH_REPO/issues/$PR/comments" > "$raw/pull_comments.json"
+          uv run python "$FACTORY/factory.py" extract "$raw/comments.json" "$BOT" "$RUNNER_TEMP/scope" > /dev/null
+          uv run python "$FACTORY/factory.py" ticket "$raw" > .factory/issue.md
+          cp -R "$RUNNER_TEMP/scope/." .factory/
+          jq -r '.body // ""' "$raw/pull.json" > .factory/pr-body.md
+          git show "origin/$BASE:CLAUDE.md" > .factory/standards.md
+
+      # The commit `find` saw, and no other: a branch that moved since then gets a new run.
+      - name: Check out the pull request's commit
+        run: |
+          git fetch origin "$BRANCH"
+          if [ "$(git rev-parse FETCH_HEAD)" != "$SHA" ]; then
+            echo "::error::$BRANCH moved since this run started, so this run reviews nothing"
+            exit 1
+          fi
+          git checkout --detach "$SHA"
+          fork=$(git merge-base "origin/$BASE" HEAD)
+          git diff "$fork" HEAD > .factory/diff.patch
+          git diff --name-status "$fork" HEAD > .factory/changed-files.txt
+
+      # Claude Code reads its instructions and settings from the checkout: CLAUDE.md in any folder,
+      # .claude/ and .mcp.json. Here they come from the default branch, so the branch under review cannot
+      # tell its reviewer what to say or give it a server to call. The diff above still shows what the
+      # branch did to them.
+      - name: Take the agent's instructions from the default branch
+        env:
+          NAMES: (^|/)(CLAUDE(\.local)?\.md|AGENTS\.md|\.mcp\.json|\.claude\.json)$|(^|/)\.claude(/|$)
+        run: |
+          git ls-files -z | grep -zE "$NAMES" | xargs -0 -r rm -f
+          find . -path ./.git -prune -o -path ./.venv -prune -o -name .claude -print0 | xargs -0 -r rm -rf
+          git ls-tree -r -z --name-only "origin/$BASE" | grep -zE "$NAMES" | xargs -0 -r git checkout "origin/$BASE" --
+
+      # The reviewer measures its own queries on the branch and on this tree. A correct query that both
+      # block is verielt's old fault, and one that only the branch blocks is the change's.
+      - name: Keep the default branch's code beside the branch
+        run: git worktree add --detach .factory/base "origin/$BASE"
+
+      - name: Read the prompt
+        id: prompt
+        env:
+          FACTORY: ${{ steps.glue.outputs.dir }}
+        run: |
+          {
+            echo "text<<FACTORY_PROMPT_END"
+            cat "$FACTORY/review.md"
+            echo
+            echo "## This run"
+            echo
+            echo "- Ticket: #$ISSUE"
+            echo "- Pull request: #$PR, branch \`$BRANCH\`, commit \`$SHA\`"
+            echo "FACTORY_PROMPT_END"
+          } >> "$GITHUB_OUTPUT"
+
+      # The files decide, not the model's exit: publish reads them even when this step fails.
+      # The build run starts this workflow with GITHUB_TOKEN, so the actor is a bot, and the action runs
+      # for no bot it is not told about. With a bot allowed it sets no permission mode, so the mode is
+      # given here.
+      - name: Review the change
+        id: claude
+        continue-on-error: true
+        timeout-minutes: 60
+        uses: anthropics/claude-code-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1.0.290
+        env:
+          CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1"
+          BASH_MAX_TIMEOUT_MS: "600000"
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          allowed_bots: github-actions[bot]
+          prompt: ${{ steps.prompt.outputs.text }}
+          claude_args: |
+            --model ${{ env.FACTORY_MODEL }}
+            --max-turns ${{ env.FACTORY_MAX_TURNS }}
+            --permission-mode auto
+            --allowedTools "Read,Grep,Glob,Edit,Write,Bash(uv run *)"
+            --disallowedTools "Bash(git push *),Bash(gh *),ScheduleWakeup,Monitor,CronCreate"
+
+      - name: Collect the review and the transcript
+        id: collect
+        if: always()
+        env:
+          MODEL_OUTCOME: ${{ steps.claude.outcome }}
+          EXECUTION_FILE: ${{ steps.claude.outputs.execution_file }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          FACTORY: ${{ steps.glue.outputs.dir }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/out" "$RUNNER_TEMP/transcript"
+          for file in verdict review.md; do
+            if [ -f ".factory/$file" ]; then cp ".factory/$file" "$RUNNER_TEMP/out/"; fi
+          done
+          {
+            echo "$MODEL_OUTCOME"
+            python3 -I "$FACTORY/factory.py" model-error "${EXECUTION_FILE:-/nonexistent}"
+          } > "$RUNNER_TEMP/out/model.txt"
+          if [ -d ~/.claude/projects ]; then cp -R ~/.claude/projects/. "$RUNNER_TEMP/transcript/"; fi
+          if [ -f "$EXECUTION_FILE" ]; then cp "$EXECUTION_FILE" "$RUNNER_TEMP/transcript/"; fi
+          python3 -I "$FACTORY/factory.py" scrub "$RUNNER_TEMP/transcript" CLAUDE_CODE_OAUTH_TOKEN
+          python3 -I "$FACTORY/factory.py" scrub "$RUNNER_TEMP/out" CLAUDE_CODE_OAUTH_TOKEN
+
+      # Only after the masks above ended well: a failed mask must not publish what it was meant to hide.
+      - uses: actions/upload-artifact@v7
+        if: always() && steps.collect.outcome == 'success'
+        with:
+          name: factory-review-${{ inputs.issue }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/transcript
+          include-hidden-files: true
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v7
+        if: always() && steps.collect.outcome == 'success'
+        with:
+          name: factory-review-${{ inputs.issue }}-${{ github.run_id }}-out
+          path: ${{ runner.temp }}/out
+          overwrite: true
+          retention-days: 7
+
+  # A fresh runner the model never touched. It runs the glue from the default branch with the system
+  # python, and reads the model's two files as text.
+  publish:
+    needs: [find, work]
+    if: always() && needs.find.outputs.review == 'true'
+    concurrency:
+      group: factory-${{ inputs.issue }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+      # To start the build run for a rework.
+      actions: write
+    env:
+      PR: ${{ needs.find.outputs.pr }}
+      BRANCH: ${{ needs.find.outputs.branch }}
+      SHA: ${{ needs.find.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: factory-review-${{ inputs.issue }}-${{ github.run_id }}-out
+          path: .factory
+
+      # Before anything is posted. The mask replaces the secret as written, and the leak check then looks
+      # for an encoded copy. A hit fails this step, so the report below posts none of the model's text.
+      - name: Scrub the review
+        id: scrub
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          python3 -I .github/factory/factory.py scrub .factory CLAUDE_CODE_OAUTH_TOKEN
+          find .factory -type f -print0 > "$RUNNER_TEMP/out-files"
+          python3 -I .github/factory/factory.py leaks "$RUNNER_TEMP/out-files" CLAUDE_CODE_OAUTH_TOKEN
+
+      # One clear word with a review behind it, or the run has no verdict and goes to the owner.
+      - name: Read the verdict
+        id: verdict
+        run: python3 -I .github/factory/factory.py verdict .factory >> "$GITHUB_OUTPUT"
+
+      # Counted before this run posts its own, so the count does not depend on how soon GitHub lists a
+      # new comment. It lives on the pull request, so no run has to remember it.
+      - name: Count the reviews that failed before this one
+        id: earlier
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate --slurp "repos/$GH_REPO/issues/$PR/comments" > "$RUNNER_TEMP/pull_comments.json"
+          python3 -I .github/factory/factory.py reviews "$RUNNER_TEMP/pull_comments.json" "$BOT" >> "$GITHUB_OUTPUT"
+
+      # The marker names the commit, which is how `find` knows a commit has its review.
+      - name: Post the review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERDICT: ${{ steps.verdict.outputs.verdict }}
+        run: |
+          {
+            echo "<!-- factory:review $SHA -->"
+            echo "## Automated review: $VERDICT"
+            echo
+            echo "Of commit \`${SHA:0:7}\`, read cold against the scope and \`CLAUDE.md\`. Review run: $RUN_URL"
+            echo
+            cat .factory/review.md
+          } > "$RUNNER_TEMP/review-comment.md"
+          gh pr comment "$PR" --body-file "$RUNNER_TEMP/review-comment.md"
+
+      # A failed review sends the change back to the build run, MAX_REWORKS times at most. Past that the
+      # factory stops and the owner decides: a loop with no cap would trade reviews and reworks for ever.
+      - name: Send a failed review back for rework, or stop at the cap
+        if: steps.verdict.outputs.verdict == 'fail'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EARLIER: ${{ steps.earlier.outputs.failed }}
+        run: |
+          if ! [[ "$EARLIER" =~ ^[0-9]+$ ]]; then
+            echo "::error::the count of earlier failed reviews is missing"
+            exit 1
+          fi
+          failed=$((EARLIER + 1))
+          if [ "$failed" -le "$MAX_REWORKS" ]; then
+            gh workflow run factory-build.yml -f issue="$ISSUE"
+            echo "review $failed of PR #$PR failed, so rework $failed of $MAX_REWORKS starts"
+          else
+            gh issue comment "$ISSUE" --body "The automated review of PR #$PR failed $failed times, and the factory reworks a change $MAX_REWORKS times at most. It stops here. The findings are on the pull request."
+            gh issue edit "$ISSUE" --add-label ready-for-human
+          fi
+
+      - name: Report a run that produced no review
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCRUBBED: ${{ steps.scrub.outcome }}
+        run: |
+          message="The review run of PR #$PR produced no valid review; see run $RUN_URL."
+          if [ "$SCRUBBED" = success ] && [ -s .factory/model.txt ] && [ "$(head -n 1 .factory/model.txt)" != success ]; then
+            message="$message The model step ended in $(tr '\n' ' ' < .factory/model.txt)."
+          fi
+          gh issue comment "$ISSUE" --body "$message"
+          gh issue edit "$ISSUE" --add-label ready-for-human

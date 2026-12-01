@@ -608,7 +608,16 @@ the SQL does not force every consumer to approve the contract again.
 uv run pytest
 uv run ruff check
 uv run ruff format --check
-uv run mypy src
+uv run mypy src evals tools .github/factory/factory.py
+uv run python -m evals
 ```
 
 `uv run pytest` skips one timing test. To run it, set `VERIELT_PERF=1`.
+
+`uv run python -m evals` scores verielt against the suites in `evals/suites/`. A
+suite is a contract and a folder of cases. A case is a query, `<id>.sql`, and
+its pin, `<id>.yaml`. The pin says whether the query is correct or buggy, and
+lists what the static rules and the fuzzer report for it. The command prints
+one row for each case, then how many of the bugs verielt caught and how many
+correct queries it blocked. It exits 1 when a measurement differs from its pin.
+So a change to what verielt blocks must change a pin in the same commit.
