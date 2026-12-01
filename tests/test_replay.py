@@ -10,6 +10,7 @@ from typing import Any
 import duckdb
 import hypothesis
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import pytest
 import yaml
@@ -21,6 +22,7 @@ from verielt.contracts import LoadedContract
 from verielt.errors import VerieltError
 from verielt.evidence import load_evidence
 from verielt.results import CounterexampleWitness, FuzzResult
+from verielt.runtime.attestation import KeyInfo
 from verielt.runtime.hashing import compute_table_digest
 from verielt.runtime.layout import run_artifacts
 from verielt.runtime.wap_runner import AuditOutcome
@@ -592,6 +594,88 @@ def test_published_output_that_is_not_the_signed_one_is_not_compared(
     assert names(report) == ["artifacts.output"]
     assert report.max_float_rel_diff is None
     assert "signed fingerprint" in report.differences[0].detail
+
+
+STAMPS_CONTRACT = """
+apiVersion: "verielt/v1"
+kind: "DataProductContract"
+metadata: { name: stamps, version: "1.0.0", owner: tests, description: Sightings by number. }
+inputs:
+  items:
+    path: ./items.parquet
+    grain: [item_id]
+    columns:
+      item_id: { type: BIGINT, nullable: false }
+      number: { type: BIGINT, nullable: false }
+transformation: { dialect: duckdb, sql_path: ./stamps.sql }
+output:
+  grain: [number]
+  columns:
+    number: { type: BIGINT, nullable: false }
+    seen: { type: "SEEN_TYPE", nullable: false }
+invariants: []
+"""
+
+
+def add_one_nanosecond(table: pa.Table) -> pa.Table:
+    index = table.schema.get_field_index("seen")
+    later = pc.add(table.column(index), pa.scalar(1, pa.duration("ns")))
+    return table.set_column(index, table.schema.field(index), later)
+
+
+def next_number(table: pa.Table) -> pa.Table:
+    return edited(table, "number", lambda values: [value + 1 for value in values])
+
+
+@pytest.mark.parametrize(
+    ("aggregate", "kind", "edit", "detail"),
+    [
+        pytest.param(
+            "MIN(seen)",
+            "TIMESTAMP_NS",
+            add_one_nanosecond,
+            "seen at number=1: replay '1970-01-01 00:00:00.000000002'; "
+            "signed '1970-01-01 00:00:00.000000001'",
+            id="compared as text",
+        ),
+        pytest.param(
+            "LIST(seen ORDER BY seen)",
+            "TIMESTAMP_NS[]",
+            next_number,
+            "cannot compare cells",
+            id="Python cannot hold",
+        ),
+    ],
+)
+def test_nanosecond_cells_give_a_difference_not_an_error(
+    tmp_path: Path,
+    keys: KeyInfo,
+    monkeypatch: pytest.MonkeyPatch,
+    aggregate: str,
+    kind: str,
+    edit: Callable[[pa.Table], pa.Table],
+    detail: str,
+) -> None:
+    contract = tmp_path / "contract.yaml"
+    contract.write_text(STAMPS_CONTRACT.replace("SEEN_TYPE", kind), encoding="utf-8")
+    (tmp_path / "stamps.sql").write_text(
+        f"SELECT number, {aggregate} AS seen FROM items GROUP BY number", encoding="utf-8"
+    )
+    seen = pa.array([1, 1000], pa.timestamp("ns"))
+    items = pa.table({"item_id": [1, 2], "number": [1, 1], "seen": seen})
+    pq.write_table(items, tmp_path / "items.parquet")
+    result = run_pipeline(contract, tmp_path / "publish", keys.private_path, run_fuzzer=False)
+    assert result.run_dir is not None, result
+    policy = write_policy("stamps", contract, keys.public_path, tmp_path / "policy.yaml")
+    monkeypatch.setattr(replay_module, "audit", drifting(edit))
+
+    report = replay_module.replay(
+        contract, run_artifacts(result.run_dir, "stamps").evidence, policy, accept_tolerance=1.0
+    )
+
+    assert report.outcome == "not_reproduced"
+    assert names(report) == ["artifacts.output"]
+    assert detail in report.differences[0].detail
 
 
 def add_to_first_gross_revenue(path: Path) -> None:

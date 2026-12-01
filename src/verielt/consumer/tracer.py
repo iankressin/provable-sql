@@ -6,6 +6,7 @@ from typing import Any
 import duckdb
 import pyarrow as pa
 
+from verielt.consumer.rows import python_rows
 from verielt.contracts import LoadedContract, load_contract
 from verielt.errors import MalformedEvidence, TraceError, VerieltError
 from verielt.evidence import EvidenceBundle, load_evidence
@@ -146,15 +147,10 @@ def _find_row(
 
 
 def _python_rows(table: pa.Table, source: Path) -> list[dict[str, Any]]:
-    # Without pandas, pyarrow cannot turn a nanosecond timestamp into a datetime.
-    for index, field in enumerate(table.schema):
-        if pa.types.is_timestamp(field.type) and field.type.unit == "ns":
-            table = table.set_column(index, field.name, table.column(index).cast(pa.string()))
     try:
-        rows: list[dict[str, Any]] = table.to_pylist()
-    except (ValueError, OverflowError) as exc:
-        raise TraceError(f"{source}: cannot read a value as Python data: {exc}") from exc
-    return rows
+        return python_rows(table)
+    except VerieltError as exc:
+        raise TraceError(f"{source}: {exc}") from exc
 
 
 def _require_exact_value(

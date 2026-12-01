@@ -2374,7 +2374,9 @@ the "Fail closed" rule requires.
         `rhs`. The relative difference of two floats is 0 when they are equal,
         else `|a − b| / max(|a|, |b|)`. `max_float_rel_diff` is the largest
         over output cells and check values, set only when every difference is
-        between two finite floats.
+        between two finite floats. Output cells are read with `python_rows`
+        (#34a), so a nanosecond timestamp is compared as text; a value that
+        Python cannot hold gives the difference "cannot compare cells".
     *   **Published files.** Replay reads the published output and sidecar
         from the evidence file's folder, at `artifacts.output.path` and
         `artifacts.provenance.path`, fingerprints each with `read_parquet` and
@@ -2410,6 +2412,15 @@ the "Fail closed" rule requires.
     `source_row_id` (#27) over the raw file. A nanosecond timestamp column
     comes back as text in `output_row` and `raw_rows`; any other value that
     Python cannot hold raises `TraceError`.
+
+#### 34a. `./src/verielt/consumer/rows.py` (Create)
+
+*   **Type / Scope**: Arrow rows as Python values, for `tracer.py` and
+    `replay.py`.
+*   **Proposed Changes**: `python_rows(table) -> list[dict]` casts each
+    nanosecond timestamp column to text, since pyarrow cannot turn one into a
+    `datetime` without pandas, then returns `table.to_pylist()`. Any other
+    value that Python cannot hold raises `VerieltError`.
 
 #### 35. `./src/verielt/consumer/reporter.py` (Create)
 

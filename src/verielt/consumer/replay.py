@@ -12,6 +12,7 @@ import hypothesis
 import pyarrow as pa
 from pydantic import BaseModel
 
+from verielt.consumer.rows import python_rows
 from verielt.consumer.verifier import check_product_and_contract, check_signature
 from verielt.contracts import LoadedPolicy, load_contract, load_policy
 from verielt.errors import VerieltError
@@ -266,7 +267,10 @@ def _join_on_grain(
     columns = _column_types(replayed), _column_types(published)
     if columns[0] != columns[1]:
         return Difference(name, f"columns differ; replay: {columns[0]}; signed: {columns[1]}")
-    ours, theirs = _rows_by_grain(replayed, grain), _rows_by_grain(published, grain)
+    try:
+        ours, theirs = _rows_by_grain(replayed, grain), _rows_by_grain(published, grain)
+    except VerieltError as exc:
+        return Difference(name, f"cannot compare cells: {exc}")
     for side, rows, table in (("replayed", ours, replayed), ("published", theirs, published)):
         if len(rows) != table.num_rows:
             return Difference(name, f"the grain does not identify each row of the {side} output")
@@ -302,7 +306,7 @@ def _column_types(table: pa.Table) -> dict[str, str]:
 def _rows_by_grain(
     table: pa.Table, grain: Sequence[str]
 ) -> dict[tuple[object, ...], dict[str, object]]:
-    return {tuple(row[column] for column in grain): row for row in table.to_pylist()}
+    return {tuple(row[column] for column in grain): row for row in python_rows(table)}
 
 
 def _sidecar_differences(
