@@ -1,0 +1,4 @@
+truth: buggy
+bug: RANK() = 1 keeps every refund tied for the largest amount, so the join counts the order twice.
+static: [SEM003_UNSAFE_JOIN_FANOUT]
+fuzz: []

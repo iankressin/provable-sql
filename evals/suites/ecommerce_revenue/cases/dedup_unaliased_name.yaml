@@ -1,0 +1,4 @@
+truth: buggy
+bug: WHERE rk = 1 filters on the RANK() that the unaliased (rk) is named after, so an order with tied refunds keeps two rows and the join counts it twice.
+static: [SEM003_UNSAFE_JOIN_FANOUT]
+fuzz: []

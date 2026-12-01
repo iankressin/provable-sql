@@ -1,0 +1,4 @@
+truth: buggy
+bug: rn <= 2 keeps two rows for an order with two refunds, so the join counts its amount twice.
+static: [SEM003_UNSAFE_JOIN_FANOUT]
+fuzz: [inv_money_conservation, inv_reference_equivalence]

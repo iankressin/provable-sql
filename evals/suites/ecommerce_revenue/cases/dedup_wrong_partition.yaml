@@ -1,0 +1,4 @@
+truth: buggy
+bug: It numbers rows within each refund, so rn = 1 keeps every refund and the join repeats the order.
+static: [SEM003_UNSAFE_JOIN_FANOUT]
+fuzz: [inv_money_conservation, inv_reference_equivalence]

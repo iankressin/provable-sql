@@ -1,0 +1,4 @@
+truth: buggy
+bug: The CTE keeps one row per distinct amount, and the join binds rt.order_id to the real order_id, so an order with two amounts counts twice.
+static: [SEM003_UNSAFE_JOIN_FANOUT]
+fuzz: [inv_money_conservation, inv_reference_equivalence]

@@ -1,0 +1,4 @@
+truth: buggy
+bug: rt.order_id binds to MIN(order_id) OVER (), the first column named order_id, so every refund row joins the first order and that order counts once per refunded order.
+static: [SEM003_UNSAFE_JOIN_FANOUT]
+fuzz: []

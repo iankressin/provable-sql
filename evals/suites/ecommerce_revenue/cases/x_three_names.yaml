@@ -1,0 +1,4 @@
+truth: buggy
+bug: WHERE rn_1 = 1 filters on the RANK() column that DuckDB renamed to rn_1, so an order with tied refunds keeps two rows and the join counts it twice.
+static: [SEM003_UNSAFE_JOIN_FANOUT]
+fuzz: []

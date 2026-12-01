@@ -51,10 +51,13 @@ class JoinSide:
     aliases: frozenset[str]
     keys: frozenset[str]
     grain: frozenset[str] | None
+    others: tuple[frozenset[str], ...] = ()
 
     @property
     def covered(self) -> bool:
-        return self.grain is not None and self.grain <= self.keys
+        return self.grain is not None and any(
+            grain <= self.keys for grain in (self.grain, *self.others)
+        )
 
 
 @dataclass(frozen=True)
@@ -71,9 +74,21 @@ class TableShape:
     repeated: dict[Fanout, frozenset[str]] = field(default_factory=dict)
     # Groups of columns that hold the same value on every row.
     equated: frozenset[frozenset[str]] = frozenset()
+    # Each column that holds ROW_NUMBER() OVER (PARTITION BY ...), with the names of the
+    # partition columns, so a scope that keeps only rows where it is 1 knows its grain.
+    numbered: dict[str, frozenset[str]] = field(default_factory=dict)
+    # Other column sets that also hold one row each, such as k in a scope that keeps
+    # ROW_NUMBER() OVER (PARTITION BY k) = 1. Set only when names_bind holds.
+    others: tuple[frozenset[str], ...] = ()
+    # Whether each name in columns binds, in DuckDB, to the column verielt reads under it.
+    names_bind: bool = True
+
+    @property
+    def grains(self) -> tuple[frozenset[str], ...]:
+        return self.others if self.grain is None else (self.grain, *self.others)
 
 
-UNSEEN = TableShape({}, None)
+UNSEEN = TableShape({}, None, names_bind=False)
 
 
 @dataclass(frozen=True)
@@ -186,7 +201,11 @@ def unsafe_join_fanout(context: Context) -> list[SemanticViolation]:
             inflated = _inflated_aggregate(scope, columns)
             if inflated is not None:
                 keyed = fanout.keyed
-                grain = _listed(keyed.grain) if keyed.grain is not None else "unknown"
+                grain = (
+                    "] or [".join(_listed(key) for key in (keyed.grain, *keyed.others))
+                    if keyed.grain is not None
+                    else "unknown"
+                )
                 message = (
                     f"joining {fanout.step.alias} on [{_listed(keyed.keys)}] of "
                     f"{_listed(keyed.aliases)} does not cover its grain [{grain}], so rows of "
@@ -312,18 +331,26 @@ def _sides(
         return
     # Until a join repeats the left side, each left row is one row of the first source.
     [first] = view.joins[0].before
-    grain = sources.get(first, UNSEEN).grain
+    grains = sources.get(first, UNSEEN).grains
     for step in view.joins:
         joined = frozenset({step.alias})
-        left = JoinSide(step.before, _join_keys(view, env, step, first, step.before), grain)
-        right = JoinSide(
+        left = _join_side(step.before, _join_keys(view, env, step, first, step.before), grains)
+        right = _join_side(
             joined,
             _join_keys(view, env, step, step.alias, joined),
-            sources.get(step.alias, UNSEEN).grain,
+            sources.get(step.alias, UNSEEN).grains,
         )
         yield step, left, right
         if not right.covered:
-            grain = None
+            grains = ()
+
+
+def _join_side(
+    aliases: frozenset[str], keys: frozenset[str], grains: tuple[frozenset[str], ...]
+) -> JoinSide:
+    if not grains:
+        return JoinSide(aliases, keys, None)
+    return JoinSide(aliases, keys, grains[0], grains[1:])
 
 
 def _scope_shape(
@@ -335,7 +362,7 @@ def _scope_shape(
     query = view.scope.expression
     if not isinstance(query, exp.Select):
         names = query.named_selects if isinstance(query, exp.Query) else []
-        return TableShape({name: OPAQUE for name in names}, None)
+        return TableShape({name: OPAQUE for name in names}, None, names_bind=False)
     named = [item for projection in view.projections for item in _expand(projection, env)]
     columns = {name: infer(node, env)[0] for name, node in named}
     exposed: dict[Varies, str] = {}
@@ -348,8 +375,15 @@ def _scope_shape(
         for name, meta in columns.items()
     }
     grain = _grain(view, named, sources, exposed)
+    names_bind = _names_bind(view, named, sources)
     return TableShape(
-        own, grain, _carried(view, env, named, repeated), _exposed_equal(env, exposed)
+        own,
+        grain,
+        _carried(view, env, named, repeated),
+        _exposed_equal(env, exposed),
+        _numbered(view, named, sources, env, exposed),
+        _other_keys(view, sources, env, exposed, grain) if names_bind else (),
+        names_bind,
     )
 
 
@@ -424,9 +458,7 @@ def _grain(
 def _source_grain(
     view: ScopeView, sources: Mapping[str, TableShape], exposed: Mapping[Varies, str]
 ) -> frozenset[str] | None:
-    # Filtering one source only drops rows, so its grain holds. UNNEST in the projection
-    # is a UDTF that repeats rows, and PIVOT reshapes them.
-    if view.joins or len(sources) != 1 or _collapses(view) or view.scope.find(exp.UDTF, exp.Pivot):
+    if not _filters_one_source(view, sources):
         return None
     [(alias, shape)] = sources.items()
     if shape.grain is None:
@@ -435,6 +467,138 @@ def _source_grain(
     if not all(column in exposed for column in columns):
         return None
     return frozenset(exposed[column] for column in columns)
+
+
+def _filters_one_source(view: ScopeView, sources: Mapping[str, TableShape]) -> bool:
+    # Filtering one source only drops rows, so its grain holds. UNNEST in the projection
+    # is a UDTF that repeats rows, and PIVOT reshapes them.
+    return not (
+        view.joins or len(sources) != 1 or _collapses(view) or view.scope.find(exp.UDTF, exp.Pivot)
+    )
+
+
+def _names_bind(
+    view: ScopeView, named: list[tuple[str, exp.Expr]], sources: Mapping[str, TableShape]
+) -> bool:
+    # DuckDB binds a name to the first column that has it, without regard to case, and renames
+    # the rest: rn and rn become rn and rn_1, and a later rn_1 becomes rn_1_1. A column list or
+    # a star's EXCLUDE, REPLACE or RENAME renames columns too, and an expression with no alias
+    # gets a name verielt does not read. A star brings in every name of its source, so a source
+    # whose names may not bind leaves this scope's in doubt too. In any of these cases a name
+    # may bind to a column other than the one verielt reads under it.
+    names = [name.lower() for name, _ in named]
+    selected = [node for node, _ in view.scope.selected_sources.values()]
+    return (
+        len(set(names)) == len(names)
+        and all(_plainly_named(projection) for projection in view.projections)
+        and not any(_column_list(node) for node in [view.scope.expression.parent, *selected])
+        and all(shape.names_bind for shape in sources.values())
+    )
+
+
+def _plainly_named(projection: exp.Expr) -> bool:
+    star = projection.this if isinstance(projection, exp.Column) else projection
+    if isinstance(star, exp.Star):
+        return not any(star.args.values())
+    return isinstance(projection, (exp.Alias, exp.Column)) and not projection.find(exp.Columns)
+
+
+def _column_list(node: exp.Expr | None) -> bool:
+    alias = node.args.get("alias") if node is not None else None
+    return isinstance(alias, exp.TableAlias) and bool(alias.columns)
+
+
+def _other_keys(
+    view: ScopeView,
+    sources: Mapping[str, TableShape],
+    env: Env,
+    exposed: Mapping[Varies, str],
+    grain: frozenset[str] | None,
+) -> tuple[frozenset[str], ...]:
+    # Beside its grain, a scope that filters one source keeps each other key of the source
+    # that it projects, and a ROW_NUMBER() = 1 filter adds its partition.
+    if not _filters_one_source(view, sources):
+        return ()
+    [(alias, shape)] = sources.items()
+    found = [frozenset(Varies(alias, column) for column in key) for key in shape.others]
+    keys = [] if grain is None else [grain]
+    for columns in [*found, *_deduplicated_partitions(view, sources, env)]:
+        if columns <= exposed.keys():
+            key = frozenset(exposed[column] for column in columns)
+            # A key that holds another key adds nothing.
+            if not any(known <= key for known in keys):
+                keys.append(key)
+    return tuple(keys if grain is None else keys[1:])
+
+
+def _deduplicated_partitions(
+    view: ScopeView, sources: Mapping[str, TableShape], env: Env
+) -> list[frozenset[Varies]]:
+    # ROW_NUMBER() = 1 keeps one row for each partition, so the partition columns are a key.
+    # RANK, DENSE_RANK and any filter but = 1 can keep more, so they give no key.
+    qualify = view.scope.expression.args.get("qualify")
+    condition = qualify.this if qualify is not None else None
+    partitions = [
+        _first_row_partition(term, sources, env)
+        for term in [*view.where_terms, *and_terms(condition)]
+    ]
+    return [partition for partition in partitions if partition is not None]
+
+
+def _first_row_partition(
+    term: exp.Expr, sources: Mapping[str, TableShape], env: Env
+) -> frozenset[Varies] | None:
+    if not isinstance(term, exp.EQ):
+        return None
+    for this, other in ((term.this, term.expression), (term.expression, term.this)):
+        if not _is_one(other.unnest()):
+            continue
+        node = this.unnest()
+        if isinstance(node, exp.Window):
+            return _row_number_partition(node, env)
+        if isinstance(node, exp.Column) and (found := env.resolve(node)):
+            alias, name = found
+            partition = sources.get(alias, UNSEEN).numbered.get(name)
+            if partition is not None:
+                return frozenset(Varies(alias, column) for column in partition)
+    return None
+
+
+def _numbered(
+    view: ScopeView,
+    named: list[tuple[str, exp.Expr]],
+    sources: Mapping[str, TableShape],
+    env: Env,
+    exposed: Mapping[Varies, str],
+) -> dict[str, frozenset[str]]:
+    if not _filters_one_source(view, sources):
+        return {}
+    numbered = {}
+    for name, node in named:
+        window = node.unalias()
+        if isinstance(window, exp.Window):
+            partition = _row_number_partition(window, env)
+            if partition is not None and partition <= exposed.keys():
+                numbered[name] = frozenset(exposed[column] for column in partition)
+    return numbered
+
+
+def _row_number_partition(window: exp.Window, env: Env) -> frozenset[Varies] | None:
+    # A named window (OVER w) hides its partition, so it stays unknown.
+    keys = window.args.get("partition_by") or []
+    if not isinstance(window.this, exp.RowNumber) or window.args.get("alias") or not keys:
+        return None
+    columns = set()
+    for key in keys:
+        found = env.resolve(key) if isinstance(key, exp.Column) else None
+        if found is None:
+            return None
+        columns.add(Varies(*found))
+    return frozenset(columns)
+
+
+def _is_one(node: exp.Expr) -> bool:
+    return isinstance(node, exp.Literal) and node.is_int and int(node.this) == 1
 
 
 def _join_terms(view: ScopeView) -> list[tuple[exp.Expr, Needs]]:
