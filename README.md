@@ -126,7 +126,6 @@ The other buggy queries fail the same way:
 
 | Query | Rules | Bug |
 | --- | --- | --- |
-| `buggy_fanout` | `SEM003` | It joins each order to its refunds, so an order with two refunds counts twice. |
 | `buggy_unit_mix` | `SEM002` | It subtracts refunds in USD from order amounts in the order's own currency. |
 | `buggy_unconverted_currency` | `SEM007` | It sums order amounts in USD, EUR and BRL without converting them. |
 | `buggy_sum_fx_rate` | `SEM001`, `SEM007` | It multiplies the sum of the amounts by the sum of the exchange rates. |
@@ -208,6 +207,9 @@ requirements:
   require_tuple_provenance: true
   max_age_hours: 24.0
 ```
+
+The policy approves the contract's current fingerprint and requires every
+invariant that the contract lists.
 
 ### Verify
 
@@ -403,9 +405,13 @@ The table lists what a consumer can and cannot prove from a run's evidence.
 | `report TARGET --policy FILE --out FILE [--evidence FILE]` | Verifies and writes the HTML summary. | It wrote the page, verified or not. |
 
 `TARGET` is a product folder, such as `published/mart_daily_revenue`, or a
-published Parquet file together with `--evidence`. A bad contract, policy, key
-or argument value prints `error: ...` and exits 1. `verify` reports a problem
-in the published files as a `FAIL` line. A wrong command line exits 2.
+published Parquet file together with `--evidence`. A bad contract, policy or
+key file, or an argument value the command checks itself, such as an unknown
+input name or a negative `--accept-tolerance`, prints `error: ...` and exits 1.
+`verify` reports a problem in the published files as a `FAIL` line. A wrong
+command line prints the usage line and exits 2: a missing or unknown option,
+`--fuzz-cases` below 1, a `NAME=PATH` or `COL=VALUE` with no `=`, or a name
+given twice in `--where`, `--raw` or `--input`.
 
 `replay` reports one of these outcomes:
 
@@ -413,7 +419,7 @@ in the published files as a `FAIL` line. A wrong command line exits 2.
 | --- | --- |
 | `reproduced` | The replay's own checks all passed, and its fingerprints and check results match the evidence. |
 | `reproduced_within_tolerance` | Only floats differ, by no more than `--accept-tolerance`. |
-| `not_reproduced` | Something else differs. Each difference is listed. |
+| `not_reproduced` | Any other difference, including floats beyond `--accept-tolerance` or with no tolerance set. Each difference is listed. |
 | `inconclusive` | The DuckDB version, or the Hypothesis version with `--fuzz`, differs from the evidence. |
 | `rejected` | The signature, product or contract approval failed, so nothing ran. |
 
@@ -566,6 +572,11 @@ The evidence file holds `schema_version`, `payload` and `signature`. The
 payload holds fingerprints of the inputs, the output, the provenance, the SQL
 and the contract. It also holds every check result, the provenance mode, and
 the versions of verielt, DuckDB, sqlglot and Python.
+
+The provenance file repeats the output grain and adds one `_prov_<input>`
+column for each input, which lists the IDs of the source rows that fed that
+output row; each ID comes from the input's grain columns. The provenance mode
+`tuple_level` means that verielt traced every output row this way.
 
 ## Policy reference
 

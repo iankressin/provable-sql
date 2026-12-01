@@ -2966,7 +2966,7 @@ the "Fail closed" rule requires.
 *   **Type / Scope**: Integration tests, WP-6.
 *   **Proposed Changes**: An untouched publish verifies, through both a product
     folder and explicit file paths. One test per reason code in the Layer 4
-    table, each producing the expected code: edited data row
+    table, each producing exactly the expected code: edited data row
     (`OUTPUT_DIGEST_MISMATCH`); evidence signed by `other_keys`
     (`UNTRUSTED_KEY`); `runtime_invariants[0].description` edited without
     re-signing (`SIGNATURE_INVALID`); wrong product; unapproved contract;
@@ -3042,7 +3042,9 @@ the "Fail closed" rule requires.
         the order and refund IDs; `report` writes the card.
     4.  Tampering: editing one row of the published Parquet makes `verify`
         exit 1 with `OUTPUT_DIGEST_MISMATCH`.
-    5.  Replay: `replay` exits 0 with "reproduced".
+    5.  Replay: `replay` exits 0 and its first line is `reproduced`; with
+        `--fuzz`, on a run that recorded no fuzz result, it also notes that
+        it skipped the fuzz comparison.
     6.  Broken assumption: data from `make_data(break_assumption=True)` makes
         `run` exit 1, naming `refunds_within_order`.
 
@@ -3050,8 +3052,9 @@ the "Fail closed" rule requires.
     tolerance and under an untrusted key; a fuzz failure that blocks `run`;
     `trace` with a changed raw file, without the contract, for a missing row
     and with raw paths but no contract; usage errors (exit 2); files and
-    folders that cannot be written or read (exit 1, no traceback); and control
-    characters in evidence printed as escapes.
+    folders that cannot be written or read (exit 1, no traceback); control
+    characters in evidence printed as escapes; and a newline in a check ID
+    printed as an escape on one line.
 
     One subprocess test runs `python -m verielt --help` to check the module
     entry point.
