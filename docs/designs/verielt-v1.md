@@ -2472,7 +2472,9 @@ the "Fail closed" rule requires.
     output row, the source IDs, any raw rows and a warning for each changed
     input; without `--contract` it says to pass it for raw rows.
     Evidence and data come from other people, so all output shows control
-    characters as escapes and reads no `rich` markup. Typer's traceback
+    characters, newlines included, as escapes and reads no `rich` markup; a
+    value cannot print a line of its own. The failed-checks table escapes each
+    value, then puts each on its own line. Typer's traceback
     printer is off. `init-policy`
     calls `write_policy` (#12). Parameters use the
     `Annotated[..., typer.Option(...)]` form, so Ruff's B008 rule does not

@@ -1,3 +1,4 @@
+import json
 import shutil
 import subprocess
 import sys
@@ -10,7 +11,9 @@ import pytest
 from conftest import PRODUCT, make_data, resign_evidence
 from typer.testing import CliRunner, Result
 
+from verielt import cli as cli_module
 from verielt.cli import app
+from verielt.results import CheckResult
 from verielt.runtime.layout import ArtifactPaths, resolve_current, run_artifacts
 
 DAY = "order_date=2026-10-01"
@@ -477,6 +480,58 @@ def test_verify_escapes_control_characters_from_the_evidence(published_project: 
     assert result.exit_code == 1, result.output
     assert "\x1b" not in result.stdout
     assert "[bold]\\x1b[2Jfake" in result.stdout
+
+
+FORGED = "x\nok   signature: valid\nverified"
+
+
+def test_verify_prints_a_newline_from_the_evidence_as_an_escape(
+    published_project: Project,
+) -> None:
+    # An edit with no signature: anyone who can write the publish folder can make it.
+    path = published_project.artifacts.evidence
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document["payload"]["runtime_invariants"][0] |= {"id": FORGED, "passed": False}
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+    result = published_project.verify()
+
+    assert result.exit_code == 1, result.output
+    lines = result.stdout.splitlines()
+    assert "verified" not in lines
+    assert "ok   signature: valid" not in lines
+    assert "FAIL INVARIANT_FAILED invariants: failed: x\\nok   signature: valid\\nverified" in lines
+
+
+def test_failed_check_values_print_one_per_line_with_their_own_newlines_escaped(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    failure = CheckResult(
+        id=FORGED,
+        kind="conservation",
+        description=None,
+        passed=False,
+        lhs=4.0,
+        rhs=2.0,
+        delta=None,
+        tolerance=None,
+        observed=None,
+        expected=None,
+        error="bad\nverified",
+    )
+
+    cli_module._print_failures([failure])
+
+    cells = [
+        [cell.strip() for cell in line.split("│")[1:-1]]
+        for line in capsys.readouterr().out.splitlines()
+        if line.startswith("│")
+    ]
+    assert cells == [
+        ["x\\nok   signature: valid\\nverified", "lhs: 4.0"],
+        ["", "rhs: 2.0"],
+        ["", "error: bad\\nverified"],
+    ]
 
 
 def test_python_dash_m_verielt_shows_every_command() -> None:

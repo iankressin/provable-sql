@@ -264,12 +264,18 @@ def _paths_by_name(values: Sequence[str] | None, option: str) -> dict[str, Path]
     return {name: Path(path) for name, path in _pairs(values or [], option).items()}
 
 
-def _plain(value: object) -> Text:
-    """Text with no rich markup, and with control characters shown as escapes.
+def _escaped(value: object) -> str:
+    """The value as text, with each control character, newlines too, shown as an escape.
 
-    Evidence and data come from other people, and must not be able to drive the terminal.
+    Evidence and data come from other people, and must not be able to drive the terminal or
+    print a line of their own.
     """
-    return Text("".join(c if c.isprintable() or c == "\n" else repr(c)[1:-1] for c in str(value)))
+    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in str(value))
+
+
+def _plain(value: object) -> Text:
+    """Text with no rich markup, and with control characters shown as escapes."""
+    return Text(_escaped(value))
 
 
 def _say(message: str, stderr: bool = False) -> None:
@@ -285,8 +291,15 @@ def _print_table(
         # fold wraps a long value; the default would cut it off.
         table.add_column(_plain(column), overflow="fold")
     for row in rows:
-        table.add_row(*(_plain("NULL" if value is None else value) for value in row))
+        table.add_row(*(_cell(value) for value in row))
     Console().print(table)
+
+
+def _cell(value: object) -> Text:
+    """A cell already escaped as Text stays as it is, so its own line breaks show."""
+    if isinstance(value, Text):
+        return value
+    return _plain("NULL" if value is None else value)
 
 
 def _print_rows(rows: Sequence[Mapping[str, Any]]) -> None:
@@ -313,7 +326,8 @@ def _print_failures(failures: Sequence[CheckResult]) -> None:
             include={"lhs", "rhs", "delta", "tolerance", "observed", "expected", "error"},
             exclude_none=True,
         )
-        rows.append([failure.id, "\n".join(f"{name}: {value}" for name, value in values.items())])
+        lines = [f"{_escaped(name)}: {_escaped(value)}" for name, value in values.items()]
+        rows.append([failure.id, Text("\n".join(lines))])
     _print_table(["check", "values"], rows, show_lines=True)
 
 
