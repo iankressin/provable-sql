@@ -1,0 +1,4 @@
+truth: buggy
+bug: REPLACE puts the constant 'o1' under the name order_id, so every kept refund joins order o1 and that order counts once per refunded order.
+static: [SEM003_UNSAFE_JOIN_FANOUT]
+fuzz: [inv_reference_equivalence]
