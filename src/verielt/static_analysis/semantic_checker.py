@@ -438,14 +438,26 @@ def _udtf_slots(query: exp.Expr) -> tuple[Slot, ...] | None:
             Slot(name, OPAQUE, constant=all(_is_filler(row[index]) for row in rows))
             for index, name in enumerate(names)
         )
-    if (
-        isinstance(query, exp.Unnest)
-        and len(query.expressions) == 1
-        and not query.args.get("offset")
-    ):
-        # UNNEST of one list gives one column, even for a list of structs.
-        return (Slot(next(iter(query.named_selects), "") or query.alias or "unnest", OPAQUE),)
+    if isinstance(query, exp.Unnest) and len(query.expressions) == 1:
+        return tuple(Slot(name, OPAQUE) for name in _unnest_names(query))
     return None
+
+
+def _unnest_names(unnest: exp.Unnest) -> list[str]:
+    # UNNEST of one list gives one column, even for a list of structs, and WITH ORDINALITY adds
+    # one that counts the elements. An alias list names them in order and DuckDB drops extra
+    # names. sqlglot keeps the list's last name in offset when WITH ORDINALITY is there.
+    alias = unnest.args.get("alias")
+    offset = unnest.args.get("offset")
+    listed = [column.name for column in alias.columns] if alias else []
+    if isinstance(offset, exp.Identifier):
+        listed.append(offset.name)
+    element = (listed or [unnest.alias or "unnest"])[0]
+    if not offset:
+        return [element]
+    # DuckDB names the count ordinality0 when the element already holds the name ordinality.
+    count = "ordinality0" if element.lower() == "ordinality" else "ordinality"
+    return [element, listed[1] if len(listed) > 1 else count]
 
 
 def _exposed_equal(env: Env, exposed: Mapping[Varies, str]) -> frozenset[frozenset[str]]:
