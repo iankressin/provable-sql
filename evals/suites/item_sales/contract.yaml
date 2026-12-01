@@ -1,0 +1,63 @@
+apiVersion: "verielt/v1"
+kind: "DataProductContract"
+metadata:
+  name: mart_item_sales
+  version: "1.0.0"
+  owner: sales-data-team
+  description: "Daily gross sales in USD: each item's quantity times its product's unit price."
+
+inputs:
+  order_items:
+    path: ./data/raw/order_items.parquet
+    grain: [item_id]
+    columns:
+      item_id:     { type: VARCHAR, nullable: false }
+      order_date:  { type: DATE,    nullable: false }
+      product_id:  { type: VARCHAR, nullable: false }
+      category_id: { type: VARCHAR, nullable: false }
+      quantity:    { type: DOUBLE,  nullable: false, additivity: additive }
+    relationships:
+      - columns: [product_id]
+        references: { input: products, columns: [product_id] }
+        cardinality: many_to_one
+    checks:
+      - { id: quantity_positive, sql: "quantity > 0" }
+
+  products:
+    path: ./data/raw/products.parquet
+    grain: [product_id]
+    columns:
+      product_id:   { type: VARCHAR, nullable: false }
+      category_id:  { type: VARCHAR, nullable: false }
+      unit_price:   { type: DOUBLE,  nullable: false, unit: USD, additivity: non_additive }
+      fixed_budget: { type: DOUBLE,  nullable: false, unit: USD, additivity: additive }
+    checks:
+      - { id: price_non_negative,  sql: "unit_price >= 0" }
+      - { id: budget_non_negative, sql: "fixed_budget >= 0" }
+
+transformation:
+  dialect: duckdb
+  sql_path: ./cases/item_sales.sql
+  allow_fanout: false
+  allow_mixed_units: false
+
+output:
+  grain: [order_date]
+  columns:
+    order_date:  { type: DATE,   nullable: false }
+    gross_sales: { type: DOUBLE, nullable: false, unit: USD, additivity: additive }
+
+invariants:
+  - id: inv_sales_conservation
+    description: "Gross sales over all days equal the sum of each item's quantity times its unit price."
+    type: conservation
+    lhs: "SELECT COALESCE(SUM(gross_sales), 0) FROM __output__"
+    rhs: >
+      SELECT COALESCE(SUM(oi.quantity * (SELECT p.unit_price FROM products p WHERE p.product_id = oi.product_id)), 0)
+      FROM order_items oi
+    tolerance: 0.01
+  - id: inv_reference_equivalence
+    description: "Matches a simple reference query, day by day."
+    type: reference_equivalence
+    reference_sql_path: ./cases/reference.sql
+    tolerance: 0.01

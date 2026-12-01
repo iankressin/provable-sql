@@ -1,0 +1,4 @@
+truth: buggy
+bug: It multiplies each item's quantity by its product's whole budget, which the join repeats for every item.
+static: [SEM003_UNSAFE_JOIN_FANOUT]
+fuzz: [inv_sales_conservation, inv_reference_equivalence]
