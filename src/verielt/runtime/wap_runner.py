@@ -109,8 +109,13 @@ def run_pipeline(
     if fuzz_result is not None and not fuzz_result.passed:
         return RunResult("blocked_fuzz", static, fuzz_result)
 
-    target = product_dir(Path(publish_dir), loaded.spec.metadata.name)
-    run_id, staging = new_staging_dir(target)
+    name = loaded.spec.metadata.name
+    try:
+        target = product_dir(Path(publish_dir), name)
+        run_id, staging = new_staging_dir(target)
+    except OSError as exc:
+        folder = Path(publish_dir) / name
+        raise VerieltError(f"{folder}: cannot create the staging folder: {exc}") from exc
     run = _StagedRun(loaded, Path(contract_path), static, fuzz_result, run_id, staging, timestamp)
     try:
         tables, inputs = read_inputs(loaded)
@@ -219,9 +224,24 @@ class _StagedRun:
         return run_artifacts(folder, self.loaded.spec.metadata.name)
 
 
-def read_inputs(loaded: LoadedContract) -> tuple[dict[str, pa.Table], dict[str, InputArtifact]]:
-    """Reads each input once, so the table fingerprinted is the table the SQL queries."""
-    tables = {name: read_parquet(loaded.input_path(name)) for name in loaded.spec.inputs}
+def read_inputs(
+    loaded: LoadedContract, paths: Mapping[str, Path] | None = None
+) -> tuple[dict[str, pa.Table], dict[str, InputArtifact]]:
+    """Reads each input once, so the table fingerprinted is the table the SQL queries.
+
+    paths names a file to read in place of the contract's path, by input name.
+    """
+    paths = paths or {}
+    unknown = sorted(set(paths) - set(loaded.spec.inputs))
+    if unknown:
+        raise VerieltError(
+            f"no input named {', '.join(map(repr, unknown))}; "
+            f"the contract's inputs are {', '.join(map(repr, loaded.spec.inputs))}"
+        )
+    tables = {
+        name: read_parquet(Path(paths[name]) if name in paths else loaded.input_path(name))
+        for name in loaded.spec.inputs
+    }
     inputs = {}
     for name, table in tables.items():
         row_count, digest = table_digest(table)

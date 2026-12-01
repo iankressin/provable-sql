@@ -148,7 +148,7 @@ def load_evidence(path: Path) -> tuple[EvidenceBundle, dict[str, Any]]:
     try:
         raw = json.loads(Path(path).read_text(encoding="utf-8"), parse_constant=_reject_constant)
         bundle = EvidenceBundle.model_validate(raw)
-    except (OSError, ValueError, ValidationError) as exc:
+    except (OSError, ValueError, RecursionError, ValidationError) as exc:
         raise MalformedEvidence(f"{path}: {exc}") from exc
     payload: dict[str, Any] = raw["payload"]
     return bundle, payload

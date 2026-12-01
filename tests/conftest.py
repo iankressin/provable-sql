@@ -1,14 +1,18 @@
+import base64
 import importlib.util
+import json
 import shutil
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from verielt import generate_keypair, run_pipeline, write_policy
-from verielt.runtime.attestation import KeyInfo
+from verielt.evidence import canonical_payload_bytes
+from verielt.runtime.attestation import KeyInfo, key_id_for, load_private_key, public_key_pem
 from verielt.runtime.layout import ArtifactPaths, run_artifacts
 from verielt.runtime.wap_runner import RunResult
 
@@ -139,3 +143,24 @@ def published_copy(tmp_path: Path, published: PublishedProduct) -> PublishedProd
     root = tmp_path / "published_copy"
     shutil.copytree(published.root, root)
     return PublishedProduct(root, published.result, published.key_id)
+
+
+def resign_evidence(
+    evidence_path: Path, mutate: Callable[[dict[str, Any]], None], private_key_path: Path
+) -> None:
+    """Edits the evidence payload and signs it again, as whoever holds the key could.
+
+    The new signature block names the signing key, so a key the policy does not list shows up
+    as that key, not as a bad signature under a trusted one.
+    """
+    document = json.loads(evidence_path.read_text(encoding="utf-8"))
+    mutate(document["payload"])
+    private_key = load_private_key(private_key_path)
+    signature = private_key.sign(canonical_payload_bytes(document["payload"]))
+    document["signature"] = {
+        "algorithm": "Ed25519",
+        "key_id": key_id_for(private_key.public_key()),
+        "public_key_pem": public_key_pem(private_key.public_key()),
+        "signature_b64": base64.b64encode(signature).decode("ascii"),
+    }
+    evidence_path.write_text(json.dumps(document, indent=2), encoding="utf-8")

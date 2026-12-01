@@ -1,4 +1,5 @@
 import hashlib
+import re
 import shutil
 from collections.abc import Callable
 from pathlib import Path
@@ -540,6 +541,20 @@ def test_write_policy_refuses_a_product_the_contract_does_not_name(
         write_policy("mart_weekly_revenue", contract_path, keys.public_path, out_path)
 
     assert not out_path.exists()
+
+
+@pytest.mark.parametrize(
+    "below", ["policy.yaml", "consumer/policy.yaml"], ids=["in a file", "under a file"]
+)
+def test_write_policy_into_a_folder_it_cannot_create_raises(
+    tmp_path: Path, contract_path: Path, keys: KeyInfo, below: str
+) -> None:
+    blocker = tmp_path / "blocker"
+    blocker.write_text("in the way", encoding="utf-8")
+    out_path = (blocker / below).resolve()
+
+    with pytest.raises(PolicyError, match=re.escape(f"{out_path}: cannot write the policy")):
+        write_policy("mart_daily_revenue", contract_path, keys.public_path, out_path)
 
 
 def test_write_policy_refuses_to_overwrite(

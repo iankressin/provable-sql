@@ -42,6 +42,13 @@ def public_key_pem(public_key: Ed25519PublicKey) -> str:
 
 def generate_keypair(out_dir: Path) -> KeyInfo:
     out_dir = Path(out_dir)
+    try:
+        return _generate_keypair(out_dir)
+    except OSError as exc:
+        raise KeyFileError(f"{out_dir}: cannot write the key pair: {exc}") from exc
+
+
+def _generate_keypair(out_dir: Path) -> KeyInfo:
     private_path = out_dir / PRIVATE_KEY_NAME
     public_path = out_dir / PUBLIC_KEY_NAME
     for path in (private_path, public_path):

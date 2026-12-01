@@ -92,7 +92,7 @@ def resolve_current(product_dir: Path) -> Path:
     if not run_id:
         raise VerieltError(f"{current}: empty; no run is live")
     run_dir = Path(product_dir) / RUNS / run_id
-    if not _is_run_id(run_id) or not run_dir.is_dir():
+    if not is_run_id(run_id) or not run_dir.is_dir():
         raise VerieltError(f"{current}: names {run_id!r}, which is not a published run")
     return run_dir
 
@@ -117,7 +117,7 @@ def _sidecar(data: Path) -> Path:
     return data.with_name(f"{data.stem}.provenance.parquet")
 
 
-def _is_run_id(text: str) -> bool:
+def is_run_id(text: str) -> bool:
     try:
         parsed = uuid.UUID(text)
     except ValueError:

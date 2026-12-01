@@ -17,7 +17,7 @@ import yaml
 from conftest import FIXED_NOW, PRODUCT, PublishedProduct, make_data
 
 import verielt
-from verielt import check_sql, fuzz, load_contract
+from verielt import check_sql, fuzz, load_contract, verify_dataset, write_policy
 from verielt.contracts import LoadedContract
 from verielt.errors import ContractError, KeyFileError, VerieltError
 from verielt.evidence import EvidencePayload, FailedRun, Product, load_evidence
@@ -46,6 +46,22 @@ def filtered_sql(example_dir: Path, name: str, where: str) -> Path:
     path = models / name
     path.write_text(f"SELECT * FROM ({correct}) WHERE {where}", encoding="utf-8")
     return path
+
+
+def test_a_publish_folder_that_cannot_be_created_raises(
+    tmp_path: Path, contract_path: Path, keys: KeyInfo
+) -> None:
+    blocker = tmp_path / "blocker"
+    blocker.write_text("in the way", encoding="utf-8")
+    publish_dir = blocker / "published"
+
+    with pytest.raises(VerieltError) as raised:
+        run_pipeline(contract_path, publish_dir, keys.private_path, run_fuzzer=False)
+
+    assert str(raised.value).startswith(
+        f"{publish_dir / PRODUCT}: cannot create the staging folder"
+    )
+    assert blocker.read_text(encoding="utf-8") == "in the way"
 
 
 def test_static_failure_writes_nothing(
@@ -184,13 +200,18 @@ def test_success_publishes_three_files_and_points_current_at_them(
     assert list((published.product_dir / ".staging").iterdir()) == []
 
 
-def test_evidence_is_signed_and_fingerprints_the_files(published: PublishedProduct) -> None:
+def test_evidence_is_signed_and_fingerprints_the_files(
+    published: PublishedProduct, tmp_path: Path
+) -> None:
     bundle, raw = load_evidence(published.artifacts.evidence)
     artifacts = bundle.payload.artifacts
     loaded = load_contract(published.contract_path)
+    policy = write_policy(
+        PRODUCT, published.contract_path, published.keys.public_path, tmp_path / "policy.yaml"
+    )
 
-    # WP-6: also assert that verify_dataset accepts this evidence.
     assert verify_bundle_signature(bundle, load_public_key(published.keys.public_path), raw)
+    assert verify_dataset(published.product_dir, policy, now=FIXED_NOW).verified
     assert bundle.signature.key_id == published.keys.key_id
     assert (artifacts.output.row_count, artifacts.output.logical_digest_sha256) == (
         compute_table_digest(published.artifacts.data)
