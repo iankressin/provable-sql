@@ -1,6 +1,6 @@
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from functools import cached_property, partial
 
 from sqlglot import exp
@@ -67,17 +67,62 @@ class Fanout:
 
 
 @dataclass(frozen=True)
+class Slot:
+    name: str
+    meta: ColumnMeta
+    # The fan-outs that can repeat this column's values.
+    repeats: frozenset[Fanout] = frozenset()
+    # A literal or NULL on every row, such as a 0.0 that fills a column for the other branches
+    # of a set operation. It has no unit.
+    constant: bool = False
+
+
+@dataclass(frozen=True)
 class TableShape:
-    columns: dict[str, ColumnMeta]
+    # The columns by position. A set operation matches its branches by position, and a name
+    # can repeat, as in SELECT 0.0, 0.0, so a mapping by name would lose columns.
+    slots: tuple[Slot, ...]
+    # The grain and the equal groups name columns as a query that reads the table does.
     grain: frozenset[str] | None
-    repeated: dict[Fanout, frozenset[str]] = field(default_factory=dict)
     # Groups of columns that hold the same value on every row.
     equated: frozenset[frozenset[str]] = frozenset()
-    # False when columns may miss some of the table's columns, as for a star over VALUES.
+    # False when slots may miss some of the table's columns, as for a star over a source the
+    # checker cannot list.
     exact: bool = True
 
+    @cached_property
+    def names(self) -> list[str]:
+        """The names a query that reads this table sees, one for each slot."""
+        return _read_names(slot.name for slot in self.slots)
 
-UNSEEN = TableShape({}, None, exact=False)
+    @cached_property
+    def columns(self) -> dict[str, ColumnMeta]:
+        return {name: slot.meta for name, slot in zip(self.names, self.slots, strict=True)}
+
+    @cached_property
+    def repeated(self) -> dict[Fanout, frozenset[str]]:
+        found: defaultdict[Fanout, set[str]] = defaultdict(set)
+        for name, slot in zip(self.names, self.slots, strict=True):
+            for fanout in slot.repeats:
+                found[fanout].add(name)
+        return {fanout: frozenset(names) for fanout, names in found.items()}
+
+
+def _read_names(names: Iterable[str]) -> list[str]:
+    # DuckDB renames a repeated name x to x_1, x_2 and so on, skipping a name already taken.
+    seen: set[str] = set()
+    found = []
+    for name in names:
+        read, count = name, 0
+        while read in seen:
+            count += 1
+            read = f"{name}_{count}"
+        seen.add(read)
+        found.append(read)
+    return found
+
+
+UNSEEN = TableShape((), None, exact=False)
 
 
 @dataclass(frozen=True)
@@ -176,7 +221,8 @@ def unit_mismatch(context: Context) -> list[SemanticViolation]:
         for node in scope.view.clauses
         for item in infer(node, scope.env)[1]
     ]
-    for name, meta in context.root.shape.columns.items():
+    for slot in context.root.shape.slots:
+        name, meta = slot.name, slot.meta
         expected = context.output.columns.get(name, OPAQUE).unit
         if _known(meta) and not isinstance(expected, Unknown) and meta.unit != expected:
             message = f"output column {name} is in {meta.unit}, but the contract says {expected}"
@@ -216,7 +262,9 @@ def cross_join(context: Context) -> list[SemanticViolation]:
 
 
 def output_schema_mismatch(context: Context) -> list[SemanticViolation]:
-    actual, expected = set(context.root.shape.columns), set(context.output.columns)
+    # The output keeps a repeated name as it is. Only a query that reads a table renames it.
+    actual = {slot.name for slot in context.root.shape.slots}
+    expected = set(context.output.columns)
     parts = [
         f"{label} {', '.join(sorted(names))}"
         for label, names in (("missing", expected - actual), ("extra", actual - expected))
@@ -282,9 +330,11 @@ def _unique(violations: Iterable[SemanticViolation]) -> list[SemanticViolation]:
 
 
 def _table_shape(spec: OutputSpec) -> TableShape:
-    columns = {name.lower(): column_meta(SELF, column) for name, column in spec.columns.items()}
+    slots = tuple(
+        Slot(name.lower(), column_meta(SELF, column)) for name, column in spec.columns.items()
+    )
     grain = frozenset(name.lower() for name in spec.grain) if spec.grain else None
-    return TableShape(columns, grain)
+    return TableShape(slots, grain)
 
 
 def _lift(alias: str, shape: TableShape) -> dict[str, ColumnMeta]:
@@ -340,33 +390,62 @@ def _scope_shape(
     repeated: Mapping[Fanout, set[tuple[str, str]]],
 ) -> TableShape:
     query = view.scope.expression
+    if (listed := _udtf_slots(query)) is not None:
+        return TableShape(listed, None)
     if not isinstance(query, exp.Select):
         names = query.named_selects if isinstance(query, exp.Query) else []
-        return TableShape({name: OPAQUE for name in names}, None, exact=False)
+        return TableShape(tuple(Slot(name, OPAQUE) for name in names), None, exact=False)
     named = [item for projection in view.projections for item in _expand(projection, env)]
     exact = all(
         sources.get(alias, UNSEEN).exact
         for projection in view.projections
         for alias in _starred(projection, env) or []
     )
-    columns = {name: infer(node, env)[0] for name, node in named}
+    # Named as a query that reads this scope sees them, for the grain, the equal groups and units.
+    read = [
+        (name, node)
+        for name, (_, node) in zip(_read_names(name for name, _ in named), named, strict=True)
+    ]
     exposed: dict[Varies, str] = {}
-    for name, node in named:
+    for name, node in read:
         column = node.unalias()
         if isinstance(column, exp.Column) and (found := env.resolve(column)):
             exposed.setdefault(Varies(*found), name)
-    own = {
-        name: meta.map_varies(lambda unit: Varies(SELF, exposed.get(unit, unit.column)))
-        for name, meta in columns.items()
-    }
-    grain = _grain(view, named, sources, exposed)
-    return TableShape(
-        own,
-        grain,
-        _carried(view, env, named, repeated),
-        _exposed_equal(env, exposed),
-        exact,
+    slots = tuple(
+        Slot(
+            name,
+            infer(node, env)[0].map_varies(
+                lambda unit: Varies(SELF, exposed.get(unit, unit.column))
+            ),
+            repeats,
+            _constant(node, env, sources),
+        )
+        for (name, node), repeats in zip(named, _carried(view, env, named, repeated), strict=True)
     )
+    grain = _grain(view, read, sources, exposed)
+    return TableShape(slots, grain, _exposed_equal(env, exposed), exact)
+
+
+def _udtf_slots(query: exp.Expr) -> tuple[Slot, ...] | None:
+    # The columns of VALUES and of UNNEST, named as DuckDB names those an alias does not list.
+    if isinstance(query, exp.Values):
+        rows = [
+            row.expressions if isinstance(row, exp.Tuple) else [row] for row in query.expressions
+        ]
+        listed = query.named_selects
+        names = [*listed, *(f"col{index}" for index in range(len(listed), len(rows[0])))]
+        return tuple(
+            Slot(name, OPAQUE, constant=all(_is_filler(row[index]) for row in rows))
+            for index, name in enumerate(names)
+        )
+    if (
+        isinstance(query, exp.Unnest)
+        and len(query.expressions) == 1
+        and not query.args.get("offset")
+    ):
+        # UNNEST of one list gives one column, even for a list of structs.
+        return (Slot(next(iter(query.named_selects), "") or query.alias or "unnest", OPAQUE),)
+    return None
 
 
 def _exposed_equal(env: Env, exposed: Mapping[Varies, str]) -> frozenset[frozenset[str]]:
@@ -385,53 +464,74 @@ def _set_operation_shape(scope: Scope, shapes: Mapping[Scope, TableShape]) -> Ta
     branches = scope.set_operation_scopes
     if not isinstance(query, exp.Union):
         branches = branches[:1]
-    found = [(branch.expression, shapes.get(branch, UNSEEN)) for branch in branches]
+    found = [shapes.get(branch, UNSEEN) for branch in branches]
     by_name = bool(query.args.get("by_name"))
     # Without ALL, duplicate rows are removed, as SELECT DISTINCT does, so no row repeats.
     dedup = query.args.get("distinct") is True
     if by_name:
-        names = list(dict.fromkeys(name for _, shape in found for name in shape.columns))
-        exact = all(shape.exact for _, shape in found)
+        names = list(dict.fromkeys(slot.name for shape in found for slot in shape.slots))
+        exact = all(shape.exact for shape in found)
+    elif found[0].exact and found[0].slots:
+        # The result takes the first branch's names, and the other branches match by position.
+        names = [slot.name for slot in found[0].slots]
+        exact = True
+    elif any(_marked(shape, dedup) for shape in found):
+        # The result takes the first branch's names, and the checker cannot list them. Another
+        # branch's names say nothing, so passing would lose a fan-out or a unit.
+        raise ValueError(
+            "cannot name the columns of a set operation that carries a fan-out or a unit"
+        )
     else:
-        # The result takes the left branch's names. When the checker cannot list them, as for
-        # a star over VALUES, it takes them by position from the first branch it can list.
-        names = next((list(shape.columns) for _, shape in found if shape.exact), [])
-        exact = found[0][1].exact
-    if not names and not dedup and any(shape.repeated for _, shape in found):
-        # A branch's rows can repeat, and no column is known to put the marks on. Raising
-        # blocks the query, where passing would lose the fan-out.
-        raise ValueError("cannot list the columns of a set operation whose rows can repeat")
-    names = names or list(query.named_selects)
-    matched = True
-    columns: dict[str, list[ColumnMeta]] = {name: [] for name in names}
-    carried: defaultdict[Fanout, set[str]] = defaultdict(set)
-    for branch, shape in found:
+        return TableShape(
+            tuple(Slot(name, OPAQUE) for name in query.named_selects), None, exact=False
+        )
+    read = _read_names(names)
+    metas: list[list[ColumnMeta]] = [[] for _ in names]
+    repeats: list[set[Fanout]] = [set() for _ in names]
+    constant = [True for _ in names]
+    vouched = exact
+    for shape in found:
         marks = {} if dedup else shape.repeated
-        matched = matched and shape.exact
-        if by_name:
-            rename = {name: name for name in shape.columns}
-        elif shape.exact and len(shape.columns) == len(names):
-            rename = dict(zip(shape.columns, names, strict=True))
-        else:
+        positions = _positions(shape, names, by_name)
+        if positions is None:
             # This branch's columns cannot be matched, so each of its marks may sit on any column.
-            matched = False
-            for fanout in marks:
-                carried[fanout].update(names)
+            vouched = False
+            for spread in repeats:
+                spread.update(marks)
             continue
-        for index, (name, meta) in enumerate(shape.columns.items()):
+        # A unit named by a column of this branch is named by the result's column at its place.
+        target = {name: read[at] for name, at in zip(shape.names, positions, strict=True)}
+        for slot, at in zip(shape.slots, positions, strict=True):
             # A constant such as 0.0 fills a column for the other branches and has no unit.
-            if not _is_constant(branch, index):
-                columns[rename[name]].append(meta.map_varies(partial(_renamed, rename)))
-        for fanout, repeats in marks.items():
-            carried[fanout].update(rename[name] for name in repeats)
+            if not slot.constant:
+                constant[at] = False
+                metas[at].append(slot.meta.map_varies(partial(_renamed, target)))
+            if not dedup:
+                repeats[at].update(slot.repeats)
     # When a branch cannot be matched, no unit is vouched for.
-    merged = {name: _merged(metas) if matched else OPAQUE for name, metas in columns.items()}
-    marked = {fanout: frozenset(repeats) for fanout, repeats in carried.items()}
-    return TableShape(merged, None, marked, exact=exact)
+    slots = tuple(
+        Slot(name, _merged(merged) if vouched else OPAQUE, frozenset(marked), vouched and flag)
+        for name, merged, marked, flag in zip(names, metas, repeats, constant, strict=True)
+    )
+    return TableShape(slots, None, exact=exact)
 
 
-def _renamed(rename: Mapping[str, str], unit: Varies) -> Varies:
-    return Varies(SELF, rename.get(unit.column, unit.column))
+def _positions(shape: TableShape, names: list[str], by_name: bool) -> list[int] | None:
+    if by_name:
+        return [names.index(slot.name) for slot in shape.slots]
+    if shape.exact and len(shape.slots) == len(names):
+        return list(range(len(names)))
+    return None
+
+
+def _marked(shape: TableShape, dedup: bool) -> bool:
+    return any(
+        (slot.repeats and not dedup) or isinstance(slot.meta.unit, Varies) for slot in shape.slots
+    )
+
+
+def _renamed(target: Mapping[str, str], unit: Varies) -> Varies:
+    return Varies(SELF, target.get(unit.column, unit.column))
 
 
 def _merged(metas: list[ColumnMeta]) -> ColumnMeta:
@@ -445,19 +545,21 @@ def _merged(metas: list[ColumnMeta]) -> ColumnMeta:
     return ColumnMeta(unit, _combined([meta.additivity for meta in metas]), converts)
 
 
-def _is_constant(query: exp.Expr, index: int) -> bool:
-    if isinstance(query, exp.SetOperation):
-        # BY NAME branches do not line up by position, so the index says nothing.
-        if query.args.get("by_name"):
-            return False
-        return _is_constant(query.this, index) and (
-            not isinstance(query, exp.Union) or _is_constant(query.expression, index)
+def _constant(node: exp.Expr, env: Env, sources: Mapping[str, TableShape]) -> bool:
+    if _is_filler(node):
+        return True
+    column = node.unalias()
+    if isinstance(column, exp.Column) and (found := env.resolve(column)):
+        shape = sources.get(found[0], UNSEEN)
+        return any(
+            name == found[1] and slot.constant
+            for name, slot in zip(shape.names, shape.slots, strict=True)
         )
-    if not isinstance(query, exp.Select) or any(
-        isinstance(node, exp.Star) or isinstance(node.this, exp.Star) for node in query.expressions
-    ):
-        return False
-    node = query.expressions[index].unalias()
+    return False
+
+
+def _is_filler(node: exp.Expr) -> bool:
+    node = node.unalias()
     while isinstance(node, exp.Cast):
         node = node.this
     return isinstance(node.unnest(), exp.Null) or _is_literal(node)
@@ -468,18 +570,17 @@ def _carried(
     env: Env,
     named: list[tuple[str, exp.Expr]],
     repeated: Mapping[Fanout, set[tuple[str, str]]],
-) -> dict[Fanout, frozenset[str]]:
+) -> list[frozenset[Fanout]]:
     if _collapses(view):
-        return {}
-    carried = {
-        fanout: frozenset(
-            name
-            for name, node in named
+        return [frozenset()] * len(named)
+    return [
+        frozenset(
+            fanout
+            for fanout, columns in repeated.items()
             if _reads(node, columns, env) and not _priced(node, columns, repeated, env)
         )
-        for fanout, columns in repeated.items()
-    }
-    return {fanout: names for fanout, names in carried.items() if names}
+        for _, node in named
+    ]
 
 
 def _collapses(view: ScopeView) -> bool:

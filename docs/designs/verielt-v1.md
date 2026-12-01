@@ -575,14 +575,11 @@ DuckDB to confirm whether its answer is right. These wrong queries pass:
     does. Removing duplicate rows does not undo a fan-out when the repeated
     rows differ in another column, such as `refund_id`, so a later `SUM`
     passes.
-*   When the first branch of a `UNION ALL` is a star the checker cannot
-    list, such as `SELECT * FROM (VALUES ...) AS v(d, a, x)`, the result
-    takes its column names from the next branch. If the real names differ, a
-    later `SUM` misses the marks.
 *   A `UNION ALL` of converted and unconverted amounts gives no SEM007 when a
-    branch is a star the checker cannot list, or when the unconverted branch
-    keeps one currency, such as `currency = 'EUR'`. The result then vouches
-    for no unit.
+    later branch is a star the checker cannot list, such as one over
+    `UNNEST(...) WITH ORDINALITY`, or when the unconverted branch keeps one
+    currency, such as `currency = 'EUR'`. The result then vouches for no
+    unit.
 *   A CTE with `GROUP BY` and `UNNEST` in its projection keeps its
     `GROUP BY` grain, though `UNNEST` repeats its rows.
 *   With three comma-joined sources, a `WHERE` equality with the third can
@@ -607,6 +604,11 @@ These correct queries fail:
 *   Narrowing reads only top-level `WHERE` terms, so
     `CASE WHEN currency = 'USD' THEN gross_amount ELSE gross_amount * fx_rate END`
     fires SEM002.
+*   A `UNION ALL` takes its column names from its first branch. When that
+    branch is a star the checker cannot list, such as one over
+    `UNNEST(...) WITH ORDINALITY`, and another branch carries repeated-row
+    marks or a unit that varies, every rule reports SEM000, even when the
+    query is right.
 
 `allow_fanout: true` turns SEM003 off for a query hit by one of the SEM003
 cases. Nothing turns SEM002 off for the `CASE` case.

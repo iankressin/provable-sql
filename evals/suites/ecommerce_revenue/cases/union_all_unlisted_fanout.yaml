@@ -1,4 +1,4 @@
 truth: buggy
 bug: The fanned CTE joins each order to its refunds, so an order with two refunds counts its amount twice.
-static: [SEM000_CHECKER_ERROR, SEM000_CHECKER_ERROR, SEM000_CHECKER_ERROR, SEM000_CHECKER_ERROR, SEM000_CHECKER_ERROR, SEM000_CHECKER_ERROR]
+static: [SEM003_UNSAFE_JOIN_FANOUT]
 fuzz: [inv_money_conservation, inv_reference_equivalence]
