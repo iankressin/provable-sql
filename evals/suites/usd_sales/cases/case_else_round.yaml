@@ -1,0 +1,4 @@
+truth: buggy
+bug: Its ELSE branch rounds the non-USD amounts but never converts them, so gross revenue adds them to USD as they are.
+static: [SEM007_MIXED_UNIT_AGG]
+fuzz: [inv_gross_conservation, inv_reference_equivalence]

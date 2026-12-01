@@ -9,6 +9,7 @@ from verielt.results import SemanticViolation, Severity
 from verielt.static_analysis.lineage import DIALECT, and_terms
 
 UNIT_MISMATCH = "SEM002_UNIT_MISMATCH"
+MIXED_UNIT_AGG = "SEM007_MIXED_UNIT_AGG"
 SELF = ""
 
 
@@ -58,19 +59,16 @@ class ColumnMeta:
     unit: Unit = UNKNOWN
     additivity: Additivity = Additivity.UNKNOWN
     converts: Conversion | None = None
-    # The unit columns that a test such as `currency = 'USD'` fixed to this value's unit on the
-    # rows it comes from. On those rows the value is also in the unit each of them names. An
-    # aggregate's result has none, since one group can hold rows on both sides of the test.
-    pinned: frozenset[Varies] = frozenset()
+    # True when the unit is known only because a part whose unit verielt cannot tell, such as
+    # ROUND(amount, 2), was taken to fit it.
+    guessed: bool = False
 
     def map_varies(self, change: Callable[[Varies], Varies | Fixed]) -> "ColumnMeta":
         unit = change(self.unit) if isinstance(self.unit, Varies) else self.unit
         converts = self.converts
         if converts is not None and isinstance(converts.source, Varies):
             converts = Conversion(change(converts.source), converts.to)
-        # Pins name one scope's aliases, so the result drops them and a scope's output never
-        # carries them out. Env.narrowed adds them back within the scope.
-        return ColumnMeta(unit, self.additivity, converts)
+        return replace(self, unit=unit, converts=converts)
 
 
 OPAQUE = ColumnMeta()
@@ -97,6 +95,9 @@ class Env:
     grouped: frozenset[Varies] = frozenset()
     mixed_units_allowed: bool = False
     links: tuple[Link, ...] = ()
+    # Whether a test such as `currency = 'USD'` in a WHEN, an IF or a FILTER fixes the unit of the
+    # values it guards. A scope's WHERE fixes it either way, in build_env.
+    narrows: bool = True
 
     def resolve(self, column: exp.Column) -> tuple[str, str] | None:
         name, table = column.name, column.table
@@ -117,7 +118,10 @@ class Env:
         if not fixed:
             return self
         sources = {
-            alias: {name: _pin(meta, fixed) for name, meta in columns.items()}
+            alias: {
+                name: meta.map_varies(lambda unit: fixed.get(unit, unit))
+                for name, meta in columns.items()
+            }
             for alias, columns in self.sources.items()
         }
         return replace(self, sources=sources)
@@ -201,7 +205,25 @@ def finding(rule_id: str, message: str, node: exp.Expr | None) -> SemanticViolat
     )
 
 
+def mixed_units(aggregate: exp.Expr, unit: Unit) -> SemanticViolation:
+    message = (
+        f"{aggregate.key.upper()} over values in {unit}, which changes from row to row; "
+        "convert them, filter to one unit, or group by the unit column"
+    )
+    return finding(MIXED_UNIT_AGG, message, aggregate)
+
+
 def infer(expression: exp.Expr, env: Env) -> tuple[ColumnMeta, list[SemanticViolation]]:
+    meta, found = _read(expression, env)
+    if env.narrows and (isinstance(meta.unit, Unknown) or meta.guessed):
+        # A test in a WHEN, an IF or a FILTER may only make verielt surer of a unit. Where
+        # reading it gives no unit, or one that rests on a guess, verielt reads this part as it
+        # did before it read those tests, so it still blocks what it blocked then.
+        return _read(expression, replace(env, narrows=False))
+    return meta, found
+
+
+def _read(expression: exp.Expr, env: Env) -> tuple[ColumnMeta, list[SemanticViolation]]:
     match expression:
         case exp.Paren() | exp.Alias() | exp.Cast():
             return infer(expression.this, env)
@@ -235,7 +257,7 @@ def infer(expression: exp.Expr, env: Env) -> tuple[ColumnMeta, list[SemanticViol
             branches = [(expression.args["true"], _when(env, expression.this))]
             branches += [(node, env) for node in _present(expression.args.get("false"))]
             return _shared(expression, branches, [expression.this], env)
-        case exp.Filter():
+        case exp.Filter() if env.narrows:
             meta, found = infer(expression.this, filtered(env, expression))
             return meta, found + _findings([expression.expression], env)
         case exp.Mul():
@@ -244,12 +266,19 @@ def infer(expression: exp.Expr, env: Env) -> tuple[ColumnMeta, list[SemanticViol
             return _divide(expression, env)
         case exp.Sum() | exp.Avg():
             meta, found = infer(aggregate_argument(expression), env)
-            unit = UNKNOWN if env.mixes_units(meta.unit) else meta.unit
+            unit = meta.unit
+            if env.mixes_units(unit):
+                if not env.narrows:
+                    # mixed_unit_agg reads each aggregate on its own, with its FILTER. Where
+                    # infer reads this one without narrowing, it reports what that reading
+                    # finds, as verielt did before it read the tests.
+                    found = [*found, mixed_units(expression, unit)]
+                unit = UNKNOWN
             additivity = _AGGREGATE_ADDITIVITY[type(expression)]
-            return ColumnMeta(unit, additivity), found
+            return ColumnMeta(unit, additivity, guessed=meta.guessed), found
         case exp.Min() | exp.Max():
             meta, found = infer(aggregate_argument(expression), env)
-            return ColumnMeta(meta.unit, Additivity.UNKNOWN), found
+            return ColumnMeta(meta.unit, Additivity.UNKNOWN, guessed=meta.guessed), found
         case exp.Count():
             _, found = infer(aggregate_argument(expression), env)
             return ColumnMeta(UNKNOWN, Additivity.ADDITIVE), found
@@ -268,7 +297,7 @@ def filtered(env: Env, node: exp.Expr | None) -> Env:
 
 
 def _when(env: Env, condition: exp.Expr) -> Env:
-    return env.narrowed(and_terms(condition))
+    return env.narrowed(and_terms(condition)) if env.narrows else env
 
 
 def _shared(
@@ -280,39 +309,18 @@ def _shared(
     inferred = [infer(value, value_env) for value, value_env in values]
     found = [item for _, items in inferred for item in items] + _findings(conditions, env)
     metas = [meta for meta, _ in inferred]
-    additivity = _combined([meta.additivity for meta in metas])
-    known = [meta for meta in metas if not isinstance(meta.unit, Unknown)]
-    units = list(dict.fromkeys(meta.unit for meta in known))
-    if len(units) == 1:
-        pinned = known[0].pinned.intersection(*(meta.pinned for meta in known[1:]))
-        unread = [
-            value
-            for (value, _), meta in zip(values, metas, strict=True)
-            if isinstance(meta.unit, Unknown) and not _is_constant(value)
-        ]
-        if pinned and unread:
-            # A branch verielt cannot read, such as ROUND(o.gross_amount, 2) in the ELSE, may
-            # still hold amounts in the unit the pinned column names. Only a constant is safe
-            # to read as the narrowed unit.
-            free = [column for column in pinned if column not in env.grouped]
-            varying = min(free or pinned, key=lambda item: (item.alias, item.column))
-            return ColumnMeta(varying, additivity), found
-        return ColumnMeta(units[0], additivity, pinned=pinned), found
-    column = _named_by_all(known)
-    if len(units) > 1 and column is None:
+    units = list(dict.fromkeys(meta.unit for meta in metas if not isinstance(meta.unit, Unknown)))
+    unit: Unit = units[0] if len(units) == 1 else UNKNOWN
+    if len(units) > 1:
         mixed = " with ".join(str(item) for item in units)
         found.append(finding(UNIT_MISMATCH, f"mixes {mixed}", node))
-    return ColumnMeta(column or UNKNOWN, additivity), found
-
-
-def _named_by_all(metas: list[ColumnMeta]) -> Varies | None:
-    """The one unit column that names every value's unit. A value in USD where o.currency = 'USD'
-    is in the unit o.currency names, as is o.gross_amount where no test fixed o.currency."""
-    columns = {
-        unit for meta in metas for unit in (meta.unit, *meta.pinned) if isinstance(unit, Varies)
-    }
-    shared = [c for c in columns if all(meta.unit == c or c in meta.pinned for meta in metas)]
-    return shared[0] if len(shared) == 1 else None
+    # A part whose unit verielt cannot tell is taken to fit the others. Only a constant is sure to.
+    guessed = any(
+        meta.guessed or (isinstance(meta.unit, Unknown) and not _is_constant(value))
+        for (value, _), meta in zip(values, metas, strict=True)
+    )
+    additivity = _combined([meta.additivity for meta in metas])
+    return ColumnMeta(unit, additivity, guessed=guessed), found
 
 
 def _multiply(node: exp.Mul, env: Env) -> tuple[ColumnMeta, list[SemanticViolation]]:
@@ -328,7 +336,7 @@ def _multiply(node: exp.Mul, env: Env) -> tuple[ColumnMeta, list[SemanticViolati
     reads = _source(node.left, env) | _source(node.right, env)
     for amount, rate in ((left, right), (right, left)):
         if rate.converts is not None and env.same_unit(amount.unit, rate.converts.source, reads):
-            return ColumnMeta(rate.converts.to, amount.additivity), found
+            return ColumnMeta(rate.converts.to, amount.additivity, guessed=amount.guessed), found
     return OPAQUE, found
 
 
@@ -361,12 +369,6 @@ def _combined(additivities: list[Additivity]) -> Additivity:
 
 def _findings(nodes: Iterable[exp.Expr], env: Env) -> list[SemanticViolation]:
     return [item for node in nodes for item in infer(node, env)[1]]
-
-
-def _pin(meta: ColumnMeta, fixed: Mapping[Varies, Fixed]) -> ColumnMeta:
-    narrowed = meta.map_varies(lambda unit: fixed.get(unit, unit))
-    pins = {meta.unit} if isinstance(meta.unit, Varies) and meta.unit in fixed else set()
-    return replace(narrowed, pinned=meta.pinned | pins)
 
 
 def _narrowings(env: Env, terms: Iterable[exp.Expr]) -> Iterator[tuple[Varies, Fixed]]:

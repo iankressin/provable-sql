@@ -20,6 +20,7 @@ from verielt.static_analysis.lineage import (
     scope_views,
 )
 from verielt.static_analysis.units import (
+    MIXED_UNIT_AGG,
     OPAQUE,
     SELF,
     UNIT_MISMATCH,
@@ -36,6 +37,7 @@ from verielt.static_analysis.units import (
     filtered,
     finding,
     infer,
+    mixed_units,
 )
 
 CHECKER_ERROR = "SEM000_CHECKER_ERROR"
@@ -44,7 +46,6 @@ UNSAFE_JOIN_FANOUT = "SEM003_UNSAFE_JOIN_FANOUT"
 CROSS_JOIN = "SEM004_CROSS_JOIN"
 OUTPUT_SCHEMA_MISMATCH = "SEM005_OUTPUT_SCHEMA_MISMATCH"
 UNKNOWN_INPUT = "SEM006_UNKNOWN_INPUT"
-MIXED_UNIT_AGG = "SEM007_MIXED_UNIT_AGG"
 
 
 @dataclass(frozen=True)
@@ -164,12 +165,7 @@ def non_additive_agg(context: Context) -> list[SemanticViolation]:
 
 
 def unit_mismatch(context: Context) -> list[SemanticViolation]:
-    found = [
-        item
-        for scope in context.scopes
-        for node in scope.view.clauses
-        for item in infer(node, scope.env)[1]
-    ]
+    found = [item for scope in context.scopes for item in _clause_findings(scope, UNIT_MISMATCH)]
     for name, meta in context.root.shape.columns.items():
         expected = context.output.columns.get(name, OPAQUE).unit
         if _known(meta) and not isinstance(expected, Unknown) and meta.unit != expected:
@@ -237,11 +233,8 @@ def mixed_unit_agg(context: Context) -> list[SemanticViolation]:
             env = filtered(scope.env, aggregate.parent)
             meta, _ = infer(aggregate_argument(aggregate), env)
             if env.mixes_units(meta.unit):
-                message = (
-                    f"{aggregate.key.upper()} over values in {meta.unit}, which changes from row "
-                    "to row; convert them, filter to one unit, or group by the unit column"
-                )
-                found.append(finding(MIXED_UNIT_AGG, message, aggregate))
+                found.append(mixed_units(aggregate, meta.unit))
+        found += _clause_findings(scope, MIXED_UNIT_AGG)
     return found
 
 
@@ -259,6 +252,17 @@ _CANNOT_AGGREGATE: dict[type[exp.Expr], set[Additivity]] = {
     exp.Sum: {Additivity.NON_ADDITIVE, Additivity.SEMI_ADDITIVE},
     exp.Avg: {Additivity.NON_ADDITIVE},
 }
+
+
+def _clause_findings(scope: CheckedScope, rule_id: str) -> list[SemanticViolation]:
+    # infer reports SEM002, and SEM007 for an aggregate it reads without narrowing. Each rule
+    # takes its own, so the findings keep the order the rules run in.
+    return [
+        item
+        for node in scope.view.clauses
+        for item in infer(node, scope.env)[1]
+        if item.rule_id == rule_id
+    ]
 
 
 def _guarded(rule: Rule, context: Context) -> list[SemanticViolation]:

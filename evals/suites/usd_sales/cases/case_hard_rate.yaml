@@ -1,0 +1,4 @@
+truth: buggy
+bug: It converts the orders in neither USD nor EUR with a hard-coded rate of 1.1, not their own fx_rate.
+static: [SEM002_UNIT_MISMATCH]
+fuzz: [inv_gross_conservation, inv_reference_equivalence]
