@@ -569,10 +569,18 @@ example contract, with its output cut to `order_date` and `amount` and a
 `customers` input added for the lookup case. Each SEM003 case was also run in
 DuckDB to confirm whether its answer is right. These wrong queries pass:
 
-*   A join CTE read through `UNION ALL` loses its repeated-row marks, since a
-    set operation passes on only its column names. A later `SUM` passes.
-*   A `UNION ALL` of converted and unconverted amounts, then a `SUM`, gives
-    no SEM002 or SEM007, for the same reason.
+*   `UNION` without `ALL` drops the repeated-row marks, as `SELECT DISTINCT`
+    does. Removing duplicate rows does not undo a fan-out when the repeated
+    rows differ in another column, such as `refund_id`, so a later `SUM`
+    passes.
+*   When the first branch of a `UNION ALL` is a star the checker cannot
+    list, such as `SELECT * FROM (VALUES ...) AS v(d, a, x)`, the result
+    takes its column names from the next branch. If the real names differ, a
+    later `SUM` misses the marks.
+*   A `UNION ALL` of converted and unconverted amounts gives no SEM007 when a
+    branch is a star the checker cannot list, or when the unconverted branch
+    keeps one currency, such as `currency = 'EUR'`. The result then vouches
+    for no unit.
 *   A CTE with `GROUP BY` and `UNNEST` in its projection keeps its
     `GROUP BY` grain, though `UNNEST` repeats its rows.
 *   With three comma-joined sources, a `WHERE` equality with the third can

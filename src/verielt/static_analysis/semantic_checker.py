@@ -69,9 +69,11 @@ class TableShape:
     columns: dict[str, ColumnMeta]
     grain: frozenset[str] | None
     repeated: dict[Fanout, frozenset[str]] = field(default_factory=dict)
+    # False when columns may miss some of the table's columns, as for a star over VALUES.
+    exact: bool = True
 
 
-UNSEEN = TableShape({}, None)
+UNSEEN = TableShape({}, None, exact=False)
 
 
 @dataclass(frozen=True)
@@ -334,8 +336,13 @@ def _scope_shape(
     query = view.scope.expression
     if not isinstance(query, exp.Select):
         names = query.named_selects if isinstance(query, exp.Query) else []
-        return TableShape({name: OPAQUE for name in names}, None)
+        return TableShape({name: OPAQUE for name in names}, None, exact=False)
     named = [item for projection in view.projections for item in _expand(projection, env)]
+    exact = all(
+        sources.get(alias, UNSEEN).exact
+        for projection in view.projections
+        for alias in _starred(projection, env) or []
+    )
     columns = {name: infer(node, env)[0] for name, node in named}
     exposed: dict[Varies, str] = {}
     for name, node in named:
@@ -347,7 +354,7 @@ def _scope_shape(
         for name, meta in columns.items()
     }
     grain = _grain(view, named, sources, exposed)
-    return TableShape(own, grain, _carried(view, env, named, repeated))
+    return TableShape(own, grain, _carried(view, env, named, repeated), exact)
 
 
 def _set_operation_shape(scope: Scope, shapes: Mapping[Scope, TableShape]) -> TableShape:
@@ -357,43 +364,49 @@ def _set_operation_shape(scope: Scope, shapes: Mapping[Scope, TableShape]) -> Ta
     branches = scope.set_operation_scopes
     if not isinstance(query, exp.Union):
         branches = branches[:1]
-    found = [(branch.expression, shapes.get(branch)) for branch in branches]
-    known = [(branch, shape) for branch, shape in found if shape is not None]
+    found = [(branch.expression, shapes.get(branch, UNSEEN)) for branch in branches]
     by_name = bool(query.args.get("by_name"))
-    # The left branch's shape has a star expanded, which named_selects does not.
-    names = (
-        list(dict.fromkeys(name for _, shape in known for name in shape.columns))
-        if by_name
-        else list(known[0][1].columns)
-        if known
-        else []
-    ) or list(query.named_selects)
     # Without ALL, duplicate rows are removed, as SELECT DISTINCT does, so no row repeats.
     dedup = query.args.get("distinct") is True
-    matched = len(known) == len(found)
+    if by_name:
+        names = list(dict.fromkeys(name for _, shape in found for name in shape.columns))
+        exact = all(shape.exact for _, shape in found)
+    else:
+        # The result takes the left branch's names. When the checker cannot list them, as for
+        # a star over VALUES, it takes them by position from the first branch it can list.
+        names = next((list(shape.columns) for _, shape in found if shape.exact), [])
+        exact = found[0][1].exact
+    if not names and not dedup and any(shape.repeated for _, shape in found):
+        # A branch's rows can repeat, and no column is known to put the marks on. Raising
+        # blocks the query, where passing would lose the fan-out.
+        raise ValueError("cannot list the columns of a set operation whose rows can repeat")
+    names = names or list(query.named_selects)
+    matched = True
     columns: dict[str, list[ColumnMeta]] = {name: [] for name in names}
     carried: defaultdict[Fanout, set[str]] = defaultdict(set)
-    for branch, shape in known:
-        if not by_name and len(shape.columns) != len(names):
-            # This branch's columns cannot be matched, so every column keeps its fan-out.
+    for branch, shape in found:
+        marks = {} if dedup else shape.repeated
+        matched = matched and shape.exact
+        if by_name:
+            rename = {name: name for name in shape.columns}
+        elif shape.exact and len(shape.columns) == len(names):
+            rename = dict(zip(shape.columns, names, strict=True))
+        else:
+            # This branch's columns cannot be matched, so each of its marks may sit on any column.
             matched = False
-            for fanout in {} if dedup else shape.repeated:
+            for fanout in marks:
                 carried[fanout].update(names)
             continue
-        rename = (
-            {name: name for name in shape.columns}
-            if by_name
-            else dict(zip(shape.columns, names, strict=True))
-        )
         for index, (name, meta) in enumerate(shape.columns.items()):
             # A constant such as 0.0 fills a column for the other branches and has no unit.
             if not _is_constant(branch, index):
                 columns[rename[name]].append(meta.map_varies(partial(_renamed, rename)))
-        for fanout, repeats in ({} if dedup else shape.repeated).items():
+        for fanout, repeats in marks.items():
             carried[fanout].update(rename[name] for name in repeats)
     # When a branch cannot be matched, no unit is vouched for.
     merged = {name: _merged(metas) if matched else OPAQUE for name, metas in columns.items()}
-    return TableShape(merged, None, {fanout: frozenset(n) for fanout, n in carried.items()})
+    marked = {fanout: frozenset(repeats) for fanout, repeats in carried.items()}
+    return TableShape(merged, None, marked, exact)
 
 
 def _renamed(rename: Mapping[str, str], unit: Varies) -> Varies:
@@ -458,17 +471,25 @@ def _collapses(view: ScopeView) -> bool:
 
 
 def _expand(projection: exp.Expr, env: Env) -> list[tuple[str, exp.Expr]]:
-    if isinstance(projection, exp.Star):
-        sources = list(env.sources)
-    elif isinstance(projection, exp.Column) and isinstance(projection.this, exp.Star):
-        sources = [projection.table]
-    else:
+    sources = _starred(projection, env)
+    if sources is None:
         return [(projection.alias_or_name or projection.sql(dialect=DIALECT), projection)]
+    star = projection if isinstance(projection, exp.Star) else projection.this
+    excluded = {(column.table, column.name) for column in star.args.get("except_") or []}
     return [
         (name, exp.column(name, table=alias))
         for alias in sources
         for name in env.sources.get(alias, {})
+        if not {(alias, name), ("", name)} & excluded
     ]
+
+
+def _starred(projection: exp.Expr, env: Env) -> list[str] | None:
+    if isinstance(projection, exp.Star):
+        return list(env.sources)
+    if isinstance(projection, exp.Column) and isinstance(projection.this, exp.Star):
+        return [projection.table]
+    return None
 
 
 def _grain(
