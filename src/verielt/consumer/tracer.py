@@ -10,7 +10,13 @@ from verielt.consumer.rows import python_rows
 from verielt.contracts import LoadedContract, load_contract
 from verielt.errors import MalformedEvidence, TraceError, VerieltError
 from verielt.evidence import EvidenceBundle, load_evidence
-from verielt.runtime.engine import column_types, connect, load_tables, quote_identifier
+from verielt.runtime.engine import (
+    column_types,
+    connect,
+    load_tables,
+    lock_down,
+    quote_identifier,
+)
 from verielt.runtime.hashing import read_parquet, table_digest
 from verielt.runtime.layout import RUNS, is_run_id, product_dir, resolve_current, run_artifacts
 from verielt.runtime.provenance import SOURCE_ALIAS, prov_column, source_row_id
@@ -134,6 +140,7 @@ def _find_row(
             f"it names {', '.join(grain_filter) or 'none'}"
         )
     with connect() as conn:
+        lock_down(conn)
         load_tables(conn, {"output": output, "sidecar": sidecar})
         types = column_types(conn, "output")
         for column in grain:
@@ -221,6 +228,7 @@ def _raw_rows(
     row_id = source_row_id(SOURCE_ALIAS, grain).sql(dialect=DIALECT)
     matched = f"FROM raw AS {SOURCE_ALIAS} WHERE {row_id} IN (SELECT id FROM wanted)"
     with connect() as conn:
+        lock_down(conn)
         load_tables(conn, {"raw": table, "wanted": pa.table({"id": pa.array(ids, pa.string())})})
         total = conn.execute(f"SELECT COUNT(*) {matched}").fetchall()[0][0]
         rows = conn.sql(

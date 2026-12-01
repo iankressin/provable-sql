@@ -1,5 +1,6 @@
 import hashlib
 import html
+import importlib
 import json
 import math
 import re
@@ -9,6 +10,7 @@ from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+import duckdb
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
@@ -23,6 +25,8 @@ from verielt.evidence import load_evidence
 from verielt.runtime.attestation import KeyInfo
 from verielt.runtime.hashing import compute_table_digest
 from verielt.runtime.wap_runner import RunResult
+
+tracer_module = importlib.import_module("verielt.consumer.tracer")
 
 DAY = {"order_date": "2026-10-01"}
 # make_data spreads 1,000 orders over 30 days in turn, so the first day holds every 30th one.
@@ -435,6 +439,28 @@ def test_a_contract_input_the_evidence_lacks_raises(published_copy: PublishedPro
 def test_a_run_id_that_names_no_run_raises(published: PublishedProduct, run_id: str) -> None:
     with pytest.raises(TraceError, match="run"):
         trace(published, run_id=run_id)
+
+
+def test_trace_loads_data_only_into_locked_down_connections(
+    published: PublishedProduct, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_load_tables = tracer_module.load_tables
+    settings: list[Any] = []
+
+    def load_tables(conn: duckdb.DuckDBPyConnection, tables: dict[str, pa.Table]) -> None:
+        query = (
+            "SELECT current_setting('enable_external_access'), "
+            "current_setting('lock_configuration')"
+        )
+        settings.append(conn.execute(query).fetchall())
+        real_load_tables(conn, tables)
+
+    monkeypatch.setattr(tracer_module, "load_tables", load_tables)
+
+    trace(published, contract_path=published.contract_path)
+
+    # One connection finds the output row, then one for each input's raw rows.
+    assert settings == [[(False, True)]] * 3
 
 
 def test_a_bad_product_name_raises(published: PublishedProduct) -> None:

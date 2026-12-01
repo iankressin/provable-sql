@@ -2412,7 +2412,9 @@ the "Fail closed" rule requires.
     of the sidecar, or the contract declares an input the evidence lacks.
     A bad product name or `CURRENT` raises `VerieltError` from `layout` (#29),
     and a bad contract file `ContractError`. Raw rows are found by computing
-    `source_row_id` (#27) over the raw file. A nanosecond timestamp column
+    `source_row_id` (#27) over the raw file, on a DuckDB connection locked
+    down by `lock_down` (#25), as is the one that finds the output row,
+    although no contract SQL runs on either. A nanosecond timestamp column
     comes back as text in `output_row` and `raw_rows`; any other value that
     Python cannot hold raises `TraceError`.
 
