@@ -116,9 +116,6 @@ class Context:
                 [*_using_links(view, sources), *_carried_links(sources)],
                 view.group_by,
                 self.contract.transformation.allow_mixed_units,
-                frozenset(
-                    alias for alias, source in view.sources.items() if not isinstance(source, Scope)
-                ),
             )
             repeated = _repeated(view, sources, env)
             shape = _scope_shape(view, sources, env, repeated)
@@ -459,7 +456,7 @@ def _using_links(view: ScopeView, sources: Mapping[str, TableShape]) -> list[Lin
             owners = [alias for alias in step.before if name in sources[alias].columns]
             if len(owners) == 1:
                 columns = frozenset({Varies(owners[0], name), Varies(step.alias, name)})
-                links.append(Link(columns, True, _padded(step)))
+                links.append(Link(columns, _padded(step)))
     return links
 
 
@@ -477,7 +474,7 @@ def _padded(step: JoinStep) -> Needs:
 
 def _carried_links(sources: Mapping[str, TableShape]) -> list[Link]:
     return [
-        Link(frozenset(Varies(alias, name) for name in names), True)
+        Link(frozenset(Varies(alias, name) for name in names))
         for alias, shape in sources.items()
         for names in shape.equated
     ]

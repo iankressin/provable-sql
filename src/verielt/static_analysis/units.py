@@ -76,10 +76,9 @@ Needs = tuple[frozenset[str], ...]
 
 @dataclass(frozen=True)
 class Link:
-    """The columns one join or filter condition reads, and whether it makes them equal."""
+    """The columns one join or filter condition makes equal."""
 
     columns: frozenset[Varies]
-    equal: bool
     needs: Needs = ()
 
     def holds(self, reads: Set[str]) -> bool:
@@ -92,8 +91,6 @@ class Env:
     grouped: frozenset[Varies] = frozenset()
     mixed_units_allowed: bool = False
     links: tuple[Link, ...] = ()
-    # Aliases that read a contract input, not a CTE or subquery.
-    inputs: frozenset[str] = frozenset()
 
     def resolve(self, column: exp.Column) -> tuple[str, str] | None:
         name, table = column.name, column.table
@@ -109,17 +106,6 @@ class Env:
     def aliases(self, node: exp.Expr) -> set[str]:
         return {found[0] for column in node.find_all(exp.Column) if (found := self.resolve(column))}
 
-    def candidates(self, column: exp.Column) -> list[Varies]:
-        if found := self.resolve(column):
-            return [Varies(*found)]
-        if column.table:
-            return []
-        return [
-            Varies(alias, column.name)
-            for alias, names in self.sources.items()
-            if column.name in names
-        ]
-
     def equated(self, reads: Set[str]) -> dict[Varies, Varies]:
         """Maps each column that a condition holding on the read sources equates to one root."""
         parent: dict[Varies, Varies] = {}
@@ -130,7 +116,7 @@ class Env:
             return unit
 
         for link in self.links:
-            if link.equal and link.holds(reads):
+            if link.holds(reads):
                 first, *rest = link.columns
                 for unit in rest:
                     parent[root(unit)] = root(first)
@@ -141,26 +127,6 @@ class Env:
             equated = self.equated(reads)
             return equated.get(one, one) == equated.get(other, other)
         return one == other
-
-    def unrelated(self, amount: Unit, rate: Unit, reads: Set[str]) -> bool:
-        """Whether no condition ties the rate's unit column to the amount's source at all."""
-        if not (isinstance(amount, Varies) and isinstance(rate, Varies)):
-            return False
-        # A CTE or subquery may have tied its columns in a way that does not carry out of it,
-        # and a condition may tie the rate's unit through another source, as a join back on
-        # the amount's key does. Either may make the two equal, so only their absence counts.
-        visible = all(unit.column in self.sources.get(unit.alias, {}) for unit in (amount, rate))
-        return (
-            visible
-            and amount.alias != rate.alias
-            and {amount.alias, rate.alias} <= self.inputs
-            and not any(
-                link.holds(reads)
-                and rate in link.columns
-                and any(unit.alias != rate.alias for unit in link.columns)
-                for link in self.links
-            )
-        )
 
     def mixes_units(self, unit: Unit) -> bool:
         return (
@@ -189,7 +155,6 @@ def build_env(
     links: Iterable[Link],
     group_by: Iterable[exp.Expr],
     mixed_units_allowed: bool,
-    inputs: frozenset[str],
 ) -> Env:
     where_terms = list(where_terms)
     visible = Env(sources)
@@ -207,8 +172,9 @@ def build_env(
         if isinstance(key, exp.Column) and (found := visible.resolve(key))
     )
     conditions = [(term, ()) for term in where_terms] + list(join_terms)
-    every = [*links, *(_link(visible, term, needs) for term, needs in conditions)]
-    return Env(narrowed, grouped, mixed_units_allowed, tuple(every), inputs)
+    equalities = (_link(visible, term, needs) for term, needs in conditions)
+    every = (*links, *(link for link in equalities if link is not None))
+    return Env(narrowed, grouped, mixed_units_allowed, every)
 
 
 def aggregate_argument(aggregate: exp.Expr) -> exp.Expr:
@@ -297,25 +263,13 @@ def _multiply(node: exp.Mul, env: Env) -> tuple[ColumnMeta, list[SemanticViolati
         return ColumnMeta(UNKNOWN, left.additivity), found
     if _is_literal(node.left):
         return ColumnMeta(UNKNOWN, right.additivity), found
-    pairs = ((left, right), (right, left))
     # An outer join's condition holds on the product's rows only when a NULL in the padded
     # source makes the product NULL. That is sure only for a source of the amount or rate
     # column itself, not for a column read in a CASE condition or a COALESCE.
     reads = _source(node.left, env) | _source(node.right, env)
-    for amount, rate in pairs:
+    for amount, rate in ((left, right), (right, left)):
         if rate.converts is not None and env.same_unit(amount.unit, rate.converts.source, reads):
             return ColumnMeta(rate.converts.to, amount.additivity), found
-    for amount, rate in pairs:
-        source = rate.converts.source if rate.converts is not None else UNKNOWN
-        # Both unit columns are in scope, so the query could have tied them and did not:
-        # each amount may meet the rate of another unit.
-        if env.unrelated(amount.unit, source, reads):
-            message = (
-                f"multiplies a value in {amount.unit} by a rate that converts from {source}, "
-                "but no join or filter makes the two equal"
-            )
-            found.append(finding(UNIT_MISMATCH, message, node))
-            break
     return OPAQUE, found
 
 
@@ -364,16 +318,13 @@ def _narrowings(env: Env, terms: Iterable[exp.Expr]) -> Iterator[tuple[Varies, F
                 yield Varies(*found), Fixed(value.this)
 
 
-def _link(env: Env, term: exp.Expr, needs: Needs) -> Link:
+def _link(env: Env, term: exp.Expr, needs: Needs) -> Link | None:
     if isinstance(term, exp.EQ):
         this, other = term.this.unnest(), term.expression.unnest()
         if isinstance(this, exp.Column) and isinstance(other, exp.Column):
             if (one := env.resolve(this)) and (two := env.resolve(other)):
-                return Link(frozenset({Varies(*one), Varies(*two)}), True, needs)
-    columns = frozenset(
-        unit for column in term.find_all(exp.Column) for unit in env.candidates(column)
-    )
-    return Link(columns, False, needs)
+                return Link(frozenset({Varies(*one), Varies(*two)}), needs)
+    return None
 
 
 def _is_literal(node: exp.Expr) -> bool:
