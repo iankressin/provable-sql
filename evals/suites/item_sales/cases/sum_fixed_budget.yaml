@@ -1,0 +1,4 @@
+truth: buggy
+bug: It adds each product's budget once for every item of that product.
+static: [SEM003_UNSAFE_JOIN_FANOUT]
+fuzz: [inv_sales_conservation, inv_reference_equivalence]
