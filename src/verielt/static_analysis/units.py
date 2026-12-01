@@ -1,5 +1,5 @@
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 
 from sqlglot import exp
@@ -58,12 +58,18 @@ class ColumnMeta:
     unit: Unit = UNKNOWN
     additivity: Additivity = Additivity.UNKNOWN
     converts: Conversion | None = None
+    # The unit columns that a test such as `currency = 'USD'` fixed to this value's unit on the
+    # rows it comes from. On those rows the value is also in the unit each of them names. An
+    # aggregate's result has none, since one group can hold rows on both sides of the test.
+    pinned: frozenset[Varies] = frozenset()
 
     def map_varies(self, change: Callable[[Varies], Varies | Fixed]) -> "ColumnMeta":
         unit = change(self.unit) if isinstance(self.unit, Varies) else self.unit
         converts = self.converts
         if converts is not None and isinstance(converts.source, Varies):
             converts = Conversion(change(converts.source), converts.to)
+        # Pins name one scope's aliases, so the result drops them and a scope's output never
+        # carries them out. Env.narrowed adds them back within the scope.
         return ColumnMeta(unit, self.additivity, converts)
 
 
@@ -95,10 +101,7 @@ class Env:
         if not fixed:
             return self
         sources = {
-            alias: {
-                name: meta.map_varies(lambda unit: fixed.get(unit, unit))
-                for name, meta in columns.items()
-            }
+            alias: {name: _pin(meta, fixed) for name, meta in columns.items()}
             for alias, columns in self.sources.items()
         }
         return Env(sources, self.grouped, self.mixed_units_allowed)
@@ -233,12 +236,27 @@ def _shared(
     inferred = [infer(value, value_env) for value, value_env in values]
     found = [item for _, items in inferred for item in items] + _findings(conditions, env)
     metas = [meta for meta, _ in inferred]
-    units = list(dict.fromkeys(meta.unit for meta in metas if not isinstance(meta.unit, Unknown)))
-    unit: Unit = units[0] if len(units) == 1 else UNKNOWN
-    if len(units) > 1:
+    additivity = _combined([meta.additivity for meta in metas])
+    known = [meta for meta in metas if not isinstance(meta.unit, Unknown)]
+    units = list(dict.fromkeys(meta.unit for meta in known))
+    if len(units) == 1:
+        pinned = known[0].pinned.intersection(*(meta.pinned for meta in known[1:]))
+        return ColumnMeta(units[0], additivity, pinned=pinned), found
+    column = _named_by_all(known)
+    if len(units) > 1 and column is None:
         mixed = " with ".join(str(item) for item in units)
         found.append(finding(UNIT_MISMATCH, f"mixes {mixed}", node))
-    return ColumnMeta(unit, _combined([meta.additivity for meta in metas])), found
+    return ColumnMeta(column or UNKNOWN, additivity), found
+
+
+def _named_by_all(metas: list[ColumnMeta]) -> Varies | None:
+    """The one unit column that names every value's unit. A value in USD where o.currency = 'USD'
+    is in the unit o.currency names, as is o.gross_amount where no test fixed o.currency."""
+    columns = {
+        unit for meta in metas for unit in (meta.unit, *meta.pinned) if isinstance(unit, Varies)
+    }
+    shared = [c for c in columns if all(meta.unit == c or c in meta.pinned for meta in metas)]
+    return shared[0] if len(shared) == 1 else None
 
 
 def _multiply(node: exp.Mul, env: Env) -> tuple[ColumnMeta, list[SemanticViolation]]:
@@ -275,6 +293,12 @@ def _combined(additivities: list[Additivity]) -> Additivity:
 
 def _findings(nodes: Iterable[exp.Expr], env: Env) -> list[SemanticViolation]:
     return [item for node in nodes for item in infer(node, env)[1]]
+
+
+def _pin(meta: ColumnMeta, fixed: Mapping[Varies, Fixed]) -> ColumnMeta:
+    narrowed = meta.map_varies(lambda unit: fixed.get(unit, unit))
+    pins = {meta.unit} if isinstance(meta.unit, Varies) and meta.unit in fixed else set()
+    return replace(narrowed, pinned=meta.pinned | pins)
 
 
 def _narrowings(env: Env, terms: Iterable[exp.Expr]) -> Iterator[tuple[Varies, Fixed]]:

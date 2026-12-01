@@ -1,0 +1,4 @@
+truth: buggy
+bug: It sums the EUR orders' amounts, unconverted, as USD sales.
+static: [SEM002_UNIT_MISMATCH]
+fuzz: [inv_usd_sales_conservation, inv_reference_equivalence]

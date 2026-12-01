@@ -517,8 +517,14 @@ by the same row's `currency`), or unknown (fits anything).
 Where not every part is additive, the result is non-additive if any part is,
 else semi-additive if any part is, else unknown.
 
-A column whose unit varies by `currency` becomes fixed inside a scope whose
-`WHERE` has `currency = '<literal>'` as a top-level `AND` term. Two varying
+A column whose unit varies by `currency` becomes fixed where a test
+`currency = '<literal>'` holds, when the test is a top-level `AND` term of a
+scope's `WHERE`, of a searched `CASE`'s `WHEN` (for its own `THEN`), of the
+condition of `IF` (for its true branch), or of an aggregate's
+`FILTER (WHERE ...)` (for that aggregate). A value fixed this way is still in
+the unit `currency` names, so
+`CASE WHEN currency = 'USD' THEN gross_amount ELSE gross_amount END` varies by
+`currency`, and does not mix two units. Two varying
 units are equal only when they vary by the same column of the same table
 alias. A unit that varies by row leaves a CTE or subquery varying by the name
 the unit column is projected as, so an outer scope can group by that name.
@@ -594,8 +600,9 @@ These correct queries fail:
     lookup table on its full grain. So does one that casts a grain column,
     even to its own type. A `SUM` over the other side of a later join to it
     fires SEM003.
-*   Narrowing reads only top-level `WHERE` terms, so
-    `CASE WHEN currency = 'USD' THEN gross_amount ELSE gross_amount * fx_rate END`
+*   Narrowing reads only `=` tests, not a simple `CASE currency WHEN ...`,
+    `<>`, `NOT` or `IN`, so
+    `CASE currency WHEN 'USD' THEN gross_amount ELSE gross_amount * fx_rate END`
     fires SEM002.
 
 `allow_fanout: true` turns SEM003 off for a query hit by one of the SEM003
