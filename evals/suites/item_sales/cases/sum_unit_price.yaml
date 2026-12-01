@@ -1,0 +1,4 @@
+truth: buggy
+bug: It adds the product's unit price once per item and ignores the quantity.
+static: [SEM001_NON_ADDITIVE_AGG, SEM003_UNSAFE_JOIN_FANOUT]
+fuzz: [inv_sales_conservation, inv_reference_equivalence]
