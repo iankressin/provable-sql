@@ -454,7 +454,7 @@ verielt adds these checks to every run:
 | `SEM006_UNKNOWN_INPUT` | The query reads a table that is neither an input nor one of its own CTEs. |
 | `SEM007_MIXED_UNIT_AGG` | `SUM` or `AVG` runs over values whose unit changes from row to row, and the query does not group by the unit column. |
 
-A test such as `currency = 'USD'` fixes the unit of `currency` to `USD` where it holds. verielt reads it in a `WHERE` term, in the `WHEN` of a `CASE WHEN`, which fixes only its own `THEN` value, in the first argument of `IF`, which fixes only the true branch, and in an aggregate's `FILTER (WHERE ...)`, which fixes only that aggregate. It does not read `!=`, `NOT`, an `IN` list or a simple `CASE currency WHEN 'USD' ...`.
+A test such as `currency = 'USD'` fixes the unit of `currency` to `USD` where it holds. verielt reads it in a `WHERE` term, in the `WHEN` of a `CASE WHEN`, which fixes only its own `THEN` value, in the first argument of `IF`, which fixes only the true branch, and in an aggregate's `FILTER (WHERE ...)`, which fixes only that aggregate. It does not read `!=`, `NOT`, an `IN` list or a simple `CASE currency WHEN 'USD' ...`. When another branch is neither a constant nor `NULL` and verielt cannot tell its unit, such as `ROUND(gross_amount, 2)` in the `ELSE`, the whole `CASE` keeps the unit that `currency` names.
 
 ## Python API
 

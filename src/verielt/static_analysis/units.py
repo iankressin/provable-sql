@@ -241,6 +241,18 @@ def _shared(
     units = list(dict.fromkeys(meta.unit for meta in known))
     if len(units) == 1:
         pinned = known[0].pinned.intersection(*(meta.pinned for meta in known[1:]))
+        unread = [
+            value
+            for (value, _), meta in zip(values, metas, strict=True)
+            if isinstance(meta.unit, Unknown) and not _is_constant(value)
+        ]
+        if pinned and unread:
+            # A branch verielt cannot read, such as ROUND(o.gross_amount, 2) in the ELSE, may
+            # still hold amounts in the unit the pinned column names. Only a constant is safe
+            # to read as the narrowed unit.
+            free = [column for column in pinned if column not in env.grouped]
+            varying = min(free or pinned, key=lambda item: (item.alias, item.column))
+            return ColumnMeta(varying, additivity), found
         return ColumnMeta(units[0], additivity, pinned=pinned), found
     column = _named_by_all(known)
     if len(units) > 1 and column is None:
@@ -320,6 +332,10 @@ def _is_literal(node: exp.Expr) -> bool:
     if isinstance(node, exp.Neg):
         node = node.this.unnest()
     return isinstance(node, exp.Literal)
+
+
+def _is_constant(node: exp.Expr) -> bool:
+    return _is_literal(node) or isinstance(node.unnest(), exp.Null)
 
 
 def _present(node: exp.Expr | None) -> list[exp.Expr]:
