@@ -176,9 +176,11 @@ evidence about itself.
     encoding. v1's verifier is Python.
 *   **Managed keys.** Keys are local PEM files. No KMS, Sigstore, key rotation or
     revocation.
-*   **Currency conversion through a join.** v1 recognises a conversion only when
-    the amount and the rate come from the same input row. Converting through a
-    joined FX table needs `allow_mixed_units: true`.
+*   **Other ways to tie a rate to its amount.** v1 recognises a conversion when
+    the amount and the rate come from the same input row, or when a join or
+    filter makes their unit columns equal with `a = b` or `USING`. Any other tie,
+    such as a `CAST`, an `IN` or a `CASE`, leaves the product's unit unknown. A
+    rate join that ties nothing gets no static finding; the fuzzer catches it.
 *   **Clickable tracing in the HTML card.** The card is static. An engineer runs
     `verielt trace` for the stakeholder.
 *   **Generating contracts from data.** No `init --from-parquet` or
@@ -503,7 +505,7 @@ by the same row's `currency`), or unknown (fits anything).
 | literal | unknown | unknown |
 | `a + b`, `a - b` | the shared unit; SEM002 if they differ | additive only if both are |
 | `a * k`, `a / k` with `k` a literal | unknown | that of `a` |
-| `a * r` where `r` is a `converts` column from the same row whose `unit_column` matches `a`'s | fixed: the `to` unit | that of `a` |
+| `a * r` where `r` is a `converts` column whose `unit_column` is `a`'s unit column, or equals it by a join or filter that holds on the row | fixed: the `to` unit | that of `a` |
 | other `a * b` | unknown | unknown |
 | `a / b` with `b` a column | unknown | non-additive |
 | `SUM(x)` | that of `x` | additive |

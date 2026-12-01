@@ -26,6 +26,8 @@ from verielt.static_analysis.units import (
     Additivity,
     ColumnMeta,
     Env,
+    Link,
+    Needs,
     Unknown,
     Varies,
     aggregate_argument,
@@ -70,6 +72,8 @@ class TableShape:
     columns: dict[str, ColumnMeta]
     grain: frozenset[str] | None
     repeated: dict[Fanout, frozenset[str]] = field(default_factory=dict)
+    # Groups of columns that hold the same value on every row.
+    equated: frozenset[frozenset[str]] = frozenset()
     # Each column that holds ROW_NUMBER() OVER (PARTITION BY ...), with the names of the
     # partition columns, so a scope that keeps only rows where it is 1 knows its grain.
     numbered: dict[str, frozenset[str]] = field(default_factory=dict)
@@ -121,6 +125,8 @@ class Context:
             env = build_env(
                 {alias: _lift(alias, shape) for alias, shape in sources.items()},
                 view.where_terms,
+                _join_terms(view),
+                [*_using_links(view, sources), *_carried_links(sources)],
                 view.group_by,
                 self.contract.transformation.allow_mixed_units,
             )
@@ -367,11 +373,23 @@ def _scope_shape(
         for name, meta in columns.items()
     }
     grains = _grains(view, named, sources, env, exposed)
-    numbered = _numbered(view, named, sources, env, exposed)
-    carried = _carried(view, env, named, repeated)
-    if not grains:
-        return TableShape(own, None, carried, numbered)
-    return TableShape(own, grains[0], carried, numbered, grains[1:])
+    return TableShape(
+        own,
+        grains[0] if grains else None,
+        _carried(view, env, named, repeated),
+        _exposed_equal(env, exposed),
+        _numbered(view, named, sources, env, exposed),
+        grains[1:],
+    )
+
+
+def _exposed_equal(env: Env, exposed: Mapping[Varies, str]) -> frozenset[frozenset[str]]:
+    # Only conditions that hold on every row, whatever the row reads, carry out of the scope.
+    roots = env.equated(frozenset())
+    groups: defaultdict[Varies, set[str]] = defaultdict(set)
+    for column, name in exposed.items():
+        groups[roots.get(column, column)].add(name)
+    return frozenset(frozenset(names) for names in groups.values() if len(names) > 1)
 
 
 def _carried(
@@ -550,6 +568,49 @@ def _row_number_partition(window: exp.Window, env: Env) -> frozenset[Varies] | N
 
 def _is_one(node: exp.Expr) -> bool:
     return isinstance(node, exp.Literal) and node.is_int and int(node.this) == 1
+
+
+def _join_terms(view: ScopeView) -> list[tuple[exp.Expr, Needs]]:
+    return [
+        (term, _padded(step))
+        for step in view.joins
+        if step.join.kind not in ("SEMI", "ANTI")
+        for term in and_terms(step.join.args.get("on"))
+    ]
+
+
+def _using_links(view: ScopeView, sources: Mapping[str, TableShape]) -> list[Link]:
+    links = []
+    for step in view.joins:
+        if step.join.kind in ("SEMI", "ANTI"):
+            continue
+        for identifier in step.join.args.get("using") or []:
+            name = identifier.name
+            owners = [alias for alias in step.before if name in sources[alias].columns]
+            if len(owners) == 1:
+                columns = frozenset({Varies(owners[0], name), Varies(step.alias, name)})
+                links.append(Link(columns, _padded(step)))
+    return links
+
+
+def _padded(step: JoinStep) -> Needs:
+    # An outer join keeps unmatched rows of one side, so on them its ON condition need not
+    # hold. Those rows have NULL in every column of the other side.
+    side = step.join.side
+    needs = []
+    if side in ("RIGHT", "FULL"):
+        needs.append(step.before)
+    if side in ("LEFT", "FULL"):
+        needs.append(frozenset({step.alias}))
+    return tuple(needs)
+
+
+def _carried_links(sources: Mapping[str, TableShape]) -> list[Link]:
+    return [
+        Link(frozenset(Varies(alias, name) for name in names))
+        for alias, shape in sources.items()
+        for names in shape.equated
+    ]
 
 
 def _join_keys(
