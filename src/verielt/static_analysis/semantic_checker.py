@@ -429,7 +429,7 @@ def _grains(
         # Each source key the scope projects still holds, and a ROW_NUMBER() = 1 filter adds
         # one more, so a join on any of them counts as covered.
         grains = list(_source_grains(view, sources, exposed))
-        deduplicated = _deduplicated_grain(view, sources, env, exposed)
+        deduplicated = _deduplicated_grain(view, sources, env, _unshared(named, exposed))
         # A key that holds another key adds nothing.
         if deduplicated is not None and not any(grain <= deduplicated for grain in grains):
             grains.append(deduplicated)
@@ -505,14 +505,33 @@ def _numbered(
 ) -> dict[str, frozenset[str]]:
     if not _filters_one_source(view, sources):
         return {}
+    shared = _shared_names(named)
+    exposed = _unshared(named, exposed)
     numbered = {}
     for name, node in named:
         window = node.unalias()
-        if isinstance(window, exp.Window):
+        if isinstance(window, exp.Window) and name.lower() not in shared:
             partition = _row_number_partition(window, env)
             if partition is not None and partition <= exposed.keys():
                 numbered[name] = frozenset(exposed[column] for column in partition)
     return numbered
+
+
+def _shared_names(named: list[tuple[str, exp.Expr]]) -> set[str]:
+    # DuckDB binds a name that two projections share to the first and renames the second,
+    # and it matches names without regard to case. Such a name cannot carry a key.
+    seen: set[str] = set()
+    shared: set[str] = set()
+    for name, _ in named:
+        (shared if name.lower() in seen else seen).add(name.lower())
+    return shared
+
+
+def _unshared(
+    named: list[tuple[str, exp.Expr]], exposed: Mapping[Varies, str]
+) -> dict[Varies, str]:
+    shared = _shared_names(named)
+    return {column: name for column, name in exposed.items() if name.lower() not in shared}
 
 
 def _row_number_partition(window: exp.Window, env: Env) -> frozenset[Varies] | None:
