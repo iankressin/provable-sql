@@ -23,8 +23,11 @@ def render_card(
     # select_autoescape() would not escape a .html.j2 file, and descriptions are untrusted text.
     environment = Environment(loader=PackageLoader("verielt", "templates"), autoescape=True)
     signed = report.evidence is not None
+    # A failed key or signature check means nobody the policy trusts signed the evidence.
+    trusted = all(item.passed for item in report.items if item.name in ("key", "signature"))
     page = environment.get_template("verification_card.html.j2").render(
         report=report,
+        trusted=trusted,
         checked_at=f"{moment.astimezone(UTC):%Y-%m-%dT%H:%M:%SZ}",
         command=_verify_command(target, policy_path, evidence_path),
         evidence_sha256=_evidence_sha256(target, evidence_path) if signed else None,

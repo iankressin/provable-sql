@@ -614,6 +614,63 @@ def test_a_tampered_dataset_gets_the_unverified_badge_and_its_reason_codes(
     assert row_for(page, ReasonCode.OUTPUT_DIGEST_MISMATCH)[1] == "output_digest"
 
 
+def sign_with_another_key(product: PublishedProduct, other_keys: KeyInfo) -> None:
+    resign_evidence(product.artifacts.evidence, lambda payload: None, other_keys.private_path)
+
+
+def edit_without_signing(product: PublishedProduct, other_keys: KeyInfo) -> None:
+    edit_evidence(product, lambda artifacts: artifacts["inputs"]["orders"].update(row_count=1))
+
+
+@pytest.mark.parametrize(
+    ("break_trust", "code"),
+    [
+        pytest.param(sign_with_another_key, ReasonCode.UNTRUSTED_KEY, id="untrusted key"),
+        pytest.param(edit_without_signing, ReasonCode.SIGNATURE_INVALID, id="bad signature"),
+    ],
+)
+def test_evidence_nobody_trusted_signed_shows_its_results_as_claims(
+    published_copy: PublishedProduct,
+    policy: Path,
+    other_keys: KeyInfo,
+    tmp_path: Path,
+    break_trust: Callable[[PublishedProduct, KeyInfo], None],
+    code: ReasonCode,
+) -> None:
+    break_trust(published_copy, other_keys)
+    key_id = load_evidence(published_copy.artifacts.evidence)[0].signature.key_id
+
+    report, page = card(published_copy, policy, tmp_path / "card.html")
+
+    assert not report.verified
+    assert row_for(page, code)[0] == code
+    text = text_of(page)
+    assert "signed evidence" not in text
+    assert "Nobody the policy trusts signed the evidence below" in text
+    assert f"Signing key ID: {key_id} (not trusted)" in text
+    assert report.evidence is not None
+    for check in report.evidence.payload.runtime_invariants:
+        assert row_for(page, str(check.description))[-1] == "claimed to pass"
+    assert row_for(page, "gross_non_negative") == ["gross_non_negative", "claimed to pass"]
+    assert "Static checks: claimed to pass" in text
+    assert "Fuzz checks: claimed to pass." in text
+    assert "passed" not in text
+
+
+def test_the_badge_prints_as_black_text_in_a_black_border(
+    published: PublishedProduct, policy: Path, tmp_path: Path
+) -> None:
+    """Browsers drop background colours when printing, which would leave white text on white."""
+    _, page = card(published, policy, tmp_path / "card.html")
+
+    [rule] = re.findall(r"@media print\s*{\s*\.badge\s*{([^}]*)}\s*}", page)
+    declarations = dict(
+        (name.strip(), value.strip())
+        for name, value in (part.split(":") for part in rule.split(";") if part.strip())
+    )
+    assert declarations == {"color": "#000", "background": "none", "border": "2px solid #000"}
+
+
 def test_without_readable_evidence_the_card_shows_only_the_failures(
     published_copy: PublishedProduct, policy: Path, tmp_path: Path
 ) -> None:

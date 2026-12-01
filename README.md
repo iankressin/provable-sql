@@ -302,8 +302,10 @@ verified
 
 `card.html` is one page with no scripts or external links. It shows the result
 of `verify`, each invariant with its values, and the checks the run recorded.
-It is a summary and proves nothing on its own. `report` exits 0 once it has
-written the page, even when the page says `Not verified`.
+It is a summary and proves nothing on its own. When nobody the policy trusts
+signed the evidence, the page says so and shows each result as a claim.
+`report` exits 0 once it has written the page, even when the page says
+`Not verified`.
 
 ### Replay the run
 

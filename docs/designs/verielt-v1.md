@@ -1168,7 +1168,10 @@ table; static and fuzz summaries; the signing key ID; the SHA-256 of the
 evidence file; the git commit and dirty flag, when recorded; and the
 `verielt verify` command that re-checks the data. A fixed line states that the
 page is a summary of signed evidence and is not proof on its own, since anyone
-can edit an HTML file. A check that records `observed` and `expected` instead
+can edit an HTML file. When the `key` or `signature` check failed, that line
+says instead that nobody the policy trusts signed the evidence, so each result
+is only a claim; the key ID is marked "not trusted", and each result reads
+"claimed to pass" or "claimed to fail" in place of "passed" or "failed". A check that records `observed` and `expected` instead
 of two sides shows them in the side columns, and a missing value shows as a
 dash. When the evidence cannot be read, the page shows only the unverified
 badge and the failed checks. `report` therefore takes the data as well as the
@@ -2439,7 +2442,8 @@ the "Fail closed" rule requires.
     surrogate in evidence text is written as `?`. The Jinja environment is
     `Environment(loader=PackageLoader("verielt", "templates"), autoescape=True)`:
     `select_autoescape()` would not escape a `.html.j2` file, and contract
-    descriptions are untrusted free text. It writes one file.
+    descriptions are untrusted free text. It writes one file. It passes the
+    template `trusted`, false when the `key` or `signature` item failed.
 
 #### 36. `./src/verielt/templates/verification_card.html.j2` (Create)
 
@@ -2455,7 +2459,10 @@ the "Fail closed" rule requires.
     result), apart from the inputs, since a `CheckResult` names no input;
     static and fuzz summaries, including violations, discarded cases and shrink
     runs; the key ID; the evidence SHA-256; the git commit and dirty flag, when
-    recorded.
+    recorded. Without `trusted`, the page uses the wording in Layer 4 for
+    evidence nobody the policy trusts signed. A print style gives the badge
+    black text, no background and a solid black border, since browsers drop
+    background colours when printing.
 
 #### 37. `./src/verielt/cli.py` (Create)
 

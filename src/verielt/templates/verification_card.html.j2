@@ -1,5 +1,8 @@
+{% macro verdict(passed) -%}
+{% if trusted %}{{ "passed" if passed else "failed" }}{% else %}claimed to {{ "pass" if passed else "fail" }}{% endif %}
+{%- endmacro -%}
 {% macro result(check) -%}
-{% if check.passed %}passed{% else %}<span class="failed">failed{% if check.error %}: {{ check.error }}{% endif %}</span>{% endif %}
+{% if check.passed %}{{ verdict(true) }}{% else %}<span class="failed">{{ verdict(false) }}{% if check.error %}: {{ check.error }}{% endif %}</span>{% endif %}
 {%- endmacro -%}
 {% macro side(value, label, other) -%}
 {% if value is not none %}{{ value }}{% elif other is not none %}{{ label }} {{ other }}{% else %}&mdash;{% endif %}
@@ -27,6 +30,7 @@
   .verified { background: #17692f; }
   .unverified { background: #a61b1b; }
   .failed { color: #a61b1b; font-weight: 700; }
+  @media print { .badge { color: #000; background: none; border: 2px solid #000; } }
 </style>
 </head>
 <body>
@@ -47,7 +51,11 @@
 
 {% if payload %}
 <p>Checked at {{ checked_at }} (UTC). Run {{ report.run_id }}.</p>
+{% if trusted %}
 <p><strong>This page is a summary of signed evidence. It is not proof on its own, since anyone can edit an HTML file.</strong> To check the data again, run:</p>
+{% else %}
+<p><strong>Nobody the policy trusts signed the evidence below, so each result on this page is only a claim. The page is not proof on its own either, since anyone can edit an HTML file.</strong> To check the data again, run:</p>
+{% endif %}
 <code class="command">{{ command }}</code>
 
 <h2>Invariants</h2>
@@ -82,7 +90,7 @@
 </table>
 
 <h2>Static and fuzz checks</h2>
-<p>Static checks: {{ "passed" if payload.static_checks.passed else "failed" }}</p>
+<p>Static checks: {{ verdict(payload.static_checks.passed) }}</p>
 {% if payload.static_checks.violations %}
 <ul>
   {% for violation in payload.static_checks.violations %}
@@ -92,13 +100,13 @@
 {% endif %}
 {% set fuzz = payload.fuzz_checks %}
 {% if fuzz %}
-<p>Fuzz checks: {{ "passed" if fuzz.passed else "failed" }}. {{ fuzz.checked }} of {{ fuzz.num_cases }} cases checked, {{ fuzz.examples_run }} examples run, {{ fuzz.discarded }} discarded, {{ fuzz.shrink_runs }} of {{ fuzz.max_shrink_runs }} shrink runs, seed {{ fuzz.seed }}.</p>
+<p>Fuzz checks: {{ verdict(fuzz.passed) }}. {{ fuzz.checked }} of {{ fuzz.num_cases }} cases checked, {{ fuzz.examples_run }} examples run, {{ fuzz.discarded }} discarded, {{ fuzz.shrink_runs }} of {{ fuzz.max_shrink_runs }} shrink runs, seed {{ fuzz.seed }}.</p>
 {% else %}
 <p>Fuzz checks: not run</p>
 {% endif %}
 
 <h2>Signature and source</h2>
-<p>Signing key ID: <code>{{ report.evidence.signature.key_id }}</code></p>
+<p>Signing key ID: <code>{{ report.evidence.signature.key_id }}</code>{% if not trusted %} (not trusted){% endif %}</p>
 <p>Evidence file SHA-256: <code>{{ evidence_sha256 }}</code></p>
 {% set env = payload.execution_env %}
 {% if env.git_commit is not none %}
