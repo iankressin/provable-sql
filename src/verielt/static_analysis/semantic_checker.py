@@ -374,7 +374,11 @@ def _carried(
     if _collapses(view):
         return {}
     carried = {
-        fanout: frozenset(name for name, node in named if _reads(node, columns, env))
+        fanout: frozenset(
+            name
+            for name, node in named
+            if _reads(node, columns, env) and not _priced(node, columns, repeated, env)
+        )
         for fanout, columns in repeated.items()
     }
     return {fanout: names for fanout, names in carried.items() if names}
@@ -506,9 +510,40 @@ def _inflated_aggregate(scope: CheckedScope, columns: set[tuple[str, str]]) -> e
         if isinstance(aggregate.this, exp.Distinct):
             continue
         argument = aggregate_argument(aggregate)
-        if isinstance(argument, exp.Star) or _reads(argument, columns, scope.env):
+        if isinstance(argument, exp.Star):
+            return aggregate
+        if _reads(argument, columns, scope.env) and not (
+            isinstance(aggregate, exp.Sum | exp.Avg)
+            and _priced(argument, columns, scope.repeated, scope.env)
+        ):
             return aggregate
     return None
+
+
+def _priced(
+    node: exp.Expr,
+    columns: set[tuple[str, str]],
+    repeated: Mapping[Fanout, set[tuple[str, str]]],
+    env: Env,
+) -> bool:
+    # amount * lookup, where the join repeats the lookup's rows but not the amount's: each
+    # amount row meets one lookup row, so a price or rate read from it counts once per amount.
+    # The lookup must be non-additive, since a per-row total would be wrong to multiply by.
+    product = node.unalias().unnest()
+    if not isinstance(product, exp.Mul):
+        return False
+    everywhere = set().union(*repeated.values())
+    for amount, lookup in ((product.left, product.right), (product.right, product.left)):
+        rate = lookup.unnest()
+        if (
+            isinstance(rate, exp.Column)
+            and env.resolve(rate) in columns
+            and env.lookup(rate).additivity is Additivity.NON_ADDITIVE
+            and infer(amount, env)[0].additivity is Additivity.ADDITIVE
+            and not _reads(amount, everywhere, env)
+        ):
+            return True
+    return False
 
 
 def _reads(node: exp.Expr, columns: set[tuple[str, str]], env: Env) -> bool:
