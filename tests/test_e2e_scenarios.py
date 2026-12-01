@@ -203,14 +203,22 @@ def test_editing_a_published_row_fails_verify_but_report_still_writes(
 
 
 def test_replay_reproduces_a_publish(published_project: Project) -> None:
-    replayed = ok(*published_project.replay_args("--fuzz", "--accept-tolerance", "1e-9"))
+    replayed = ok(*published_project.replay_args()).splitlines()
 
-    assert "reproduced" in replayed
-    assert "not_reproduced" not in replayed
-    assert "duckdb" in replayed
-    assert "git commit" in replayed
+    assert replayed[0] == "reproduced"
+    assert replayed[1].startswith("duckdb: ")
+    assert replayed[2].startswith("git commit: ")
+
+
+def test_replay_with_fuzz_says_when_the_run_recorded_no_fuzz_result(
+    published_project: Project,
+) -> None:
+    replayed = ok(*published_project.replay_args("--fuzz")).splitlines()
+
+    assert replayed[0] == "reproduced"
     # The run used --no-fuzz, so there is nothing for --fuzz to compare with.
-    assert "skipped the fuzz comparison" in replayed
+    note = "note: the evidence records no fuzz run, so replay skipped the fuzz comparison"
+    assert replayed[1] == note
 
 
 def test_replay_of_changed_input_is_not_reproduced(
